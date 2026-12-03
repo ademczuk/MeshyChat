@@ -225,3 +225,19 @@ def test_a_variable_program_is_listed_with_a_note_about_whose_environment(monkey
     reason = ct.window_reason("%RUNNER%", "/c x")
     assert "cmd.exe" in reason and "this check's environment" in reason
     assert "environment" not in ct.window_reason(CMD, "/c x")
+
+
+def test_conhost_headless_counts_among_its_options_and_not_in_the_hosted_command():
+    assert ct.window_reason("conhost.exe", "--width 80 --height 25 --headless cmd.exe /d /c exit 0") is None
+    assert ct.window_reason("conhost.exe", "--headless cmd.exe /c x") is None
+    assert ct.window_reason("conhost.exe", "--width 80 cmd.exe /c x --headless") is not None
+    assert ct.window_reason("conhost.exe", "-- cmd.exe --headless") is not None
+
+
+def test_only_percent_variables_are_expanded_in_the_program(monkeypatch):
+    """Task Scheduler expands %NAME%; a $NAME in a file name is just part of the name."""
+    monkeypatch.setenv("RUNNER", "cmd")
+    assert ct.program_name("C:\\Jobs\\$RUNNER.exe") == "$runner.exe"
+    assert ct.window_reason("C:\\Jobs\\$RUNNER.exe", "") is None
+    assert ct.program_name("C:\\Jobs\\%RUNNER%.exe") == "cmd.exe"
+    assert ct.program_name("%NO_SUCH_VARIABLE_HERE%") == "%no_such_variable_here%.exe"

@@ -25,8 +25,9 @@ can be put back, and run the task once. Two things to know when you do:
     quoting and spacing, which a program that reads its command line as text (cmd, a .cmd file,
     wsl, a Cygwin or MSYS shell) can see; put such a command in a .cmd file and run the file;
   * the wrapper ends whatever the command started when the command ends (the job that lets
-    Stop-ScheduledTask stop everything; if Windows refuses the job, the command still runs,
-    without that tie), so a task whose command leaves a process running, such
+    Stop-ScheduledTask stop everything; if Windows refuses the job, the command still runs
+    without that tie, and a process the command starts in its first instant, before it is in
+    the job, is not covered), so a task whose command leaves a process running, such
     as a launcher that starts a daemon, must stay as it is.
 
 What it can and cannot see. It names only programs it knows are console programs; other
@@ -44,6 +45,7 @@ import argparse
 import json
 import ntpath
 import os
+import re
 import subprocess
 import sys
 
@@ -75,10 +77,26 @@ PS_LIST = (
 )
 
 
+def _expand_percent(text):
+    """%NAME% replaced from the environment, as Task Scheduler does; a $NAME is left as it is."""
+    return re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), text)
+
+
+def _conhost_headless(arguments):
+    """True when --headless is among conhost's own options, before the command it hosts."""
+    tokens = (arguments or "").lower().split()
+    i = 0
+    while i < len(tokens) and tokens[i].startswith("--") and tokens[i] != "--":
+        if tokens[i] == "--headless":
+            return True
+        i += 2 if tokens[i] in ("--width", "--height", "--signal", "--server", "--feature") else 1
+    return False
+
+
 def program_name(execute):
     """The lower-case file name of a task action's program, with %VARIABLES% expanded as Task
     Scheduler does (%ComSpec% is cmd.exe) and without quotes."""
-    text = ntpath.expandvars((execute or "").strip().strip('"').strip())
+    text = _expand_percent((execute or "").strip().strip('"').strip())
     name = ntpath.basename(text.replace("/", "\\")).lower()
     if name and "." not in name:
         name += ".exe"       # "cmd", "pythonw" and "python" are found on PATH as .exe
@@ -97,7 +115,7 @@ def _program_reason(execute, arguments=""):
         return None
     if name.endswith(CONSOLE_SCRIPTS):
         return "a %s script runs in a new cmd window" % name.rsplit(".", 1)[1]
-    if name == "conhost.exe" and args.split()[:1] == ["--headless"]:
+    if name == "conhost.exe" and _conhost_headless(arguments):
         return None
     if name in ("powershell.exe", "pwsh.exe") and "-windowstyle hidden" in " ".join(args.split()):
         return "%s opens a console first; -WindowStyle Hidden hides it only after it has flashed" % name

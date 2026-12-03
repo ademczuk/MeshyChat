@@ -163,8 +163,8 @@ then says so.
 
 Write the new action by hand, then run the task once and compare its result with the old one:
 
-- Give the old program as a full path, in quotes. The wrapper looks in its own folder and the working
-  directory before `System32` and `PATH`, so a bare `powershell.exe` could turn out to be another file.
+- Give the old program as a full path, in quotes. For a bare name Windows looks in the folder of
+  `pythonw.exe` and the working directory before `System32` and `PATH`, so a bare `powershell.exe` could turn out to be another file.
 - Use a 64-bit `pythonw.exe`; a 32-bit one sees `System32` as `SysWOW64`.
 - Keep the working directory, which `check` prints, and any other actions of the task.
 - The wrapper parses the arguments and builds the command line again, so its text can differ in
@@ -174,9 +174,10 @@ Write the new action by hand, then run the task once and compare its result with
   command in a `.cmd` file and run the file.
 - Do not move a task whose command leaves a process running after it ends, such as a
   `pm2 resurrect` at logon. The wrapper runs the command in a job that closes with it, which is
-  what lets `Stop-ScheduledTask` stop everything, so whatever the command started ends when the
-  command does (`tests/test_backup_run_hidden.py`). If Windows refuses the job, the wrapper still
-  runs the command, without that tie.
+  what lets `Stop-ScheduledTask` stop everything, so what the command started ends when the command
+  does (`tests/test_backup_run_hidden.py`). Two exceptions: if Windows refuses the job, the wrapper
+  still runs the command without that tie, and a process the command starts in its first instant,
+  before the wrapper has put it in the job, is not covered.
 
 A task created from an elevated prompt refuses `Set-ScheduledTask` from a normal one ("Access is
 denied"); change those from an elevated prompt.
