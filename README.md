@@ -145,42 +145,34 @@ command with `CREATE_NO_WINDOW`, and the task's result is still the command's ex
 (`tests/test_backup_run_hidden.py`).
 
 ```powershell
-# one line per desktop task that opens a window, each with the action that runs it hidden
+# list the desktop tasks whose action opens a console window
 python -m tools.windows.console_tasks check
-# then, per task: keep the old definition, set the action check printed
+# then, per task: keep the old definition, and start the same command through the wrapper
 Export-ScheduledTask -TaskName <name> | Out-File <name>.before.xml -Encoding unicode
-Set-ScheduledTask -TaskName <name> -Action (New-ScheduledTaskAction -Execute <fix: program> -Argument '<fix: arguments>' -WorkingDirectory <the old one, if any>)
+Set-ScheduledTask -TaskName <name> -Action (New-ScheduledTaskAction -Execute '<python dir>\pythonw.exe' -Argument '"<repo>\tools\backup\run_hidden.py" <old program, full path> <old arguments>' -WorkingDirectory <the old one, if any>)
 ```
 
-`check` changes nothing. It exits 1 when it lists a task, 0 when no desktop task runs a program it
-knows is a console program, and 2 when the task list could not be read. Other programs are counted
-as unclassified and not listed, so 0 does not prove that no window ever appears. Tasks that run
-whether the user is logged on or not (S4U, a stored password, a service account) start in session
-0, show nothing and are not listed. Keep the action's working directory, which `check` prints, and
-any other actions of the task. `check` prints a fix only where the wrapper runs the same command: the program is a full path
-with no `%VARIABLE%` (the task's own environment expands it, and a bare name could be found in
-another folder first); no `%` in the arguments (it would be expanded to text `check` has not
-seen); no quoted `*` or `?` (it would reach the program unquoted); no blank at the
-start or end of arguments that hold a quote (inside an unclosed quote that blank is part of an
-argument, and the wrapper drops it); the wrapped line stays under Windows' limit of 32,767
-characters; and for any program other than `python.exe`, `powershell.exe` and `pwsh.exe`, which
-split their command line into arguments by the C runtime's rules, the arguments rebuild to exactly
-the same text: no quote, `%`, tab, extra or trailing space, or `& | < > ^`, since cmd, conhost, wsl,
-Cygwin or MSYS shells and the py launcher can read the command line as text. Otherwise it prints
-the reason; for a cmd line, put it in a `.cmd` file and run the file. It prints no fix at all unless
-the runner is a full path to a 64-bit `pythonw.exe` it can read (a 32-bit one sees `System32` as
-`SysWOW64`) and `run_hidden.py` exists at the absolute path it prints, with no `%` in it. It does not look at
-whether the program exists (a missing one fails either way, then with the wrapper's result 1 in
-place of Task Scheduler's own error), and a script that asks Windows for its raw command line
-itself can still see a difference in spacing. It goes by the program's file name, so another
-program saved under the name `python.exe` is treated as Python, and it assumes `pythonw.exe` starts
-in the task's own environment (a `PYTHONHOME` set only there would stop it).
+`check` changes nothing and prints no new action. It exits 1 when it lists a task, 0 when no desktop
+task runs a program it knows is a console program, and 2 when the task list could not be read.
+Other programs are counted as unclassified and not listed, so 0 does not prove that no window ever
+appears. Tasks that run whether the user is logged on or not (S4U, a stored password, a service
+account) start in session 0, show nothing and are not listed.
 
-Do not move a task whose command leaves a process running after it ends, such as a `pm2 resurrect`
-at logon. The wrapper runs the command in a job that closes with it, which is what lets
-`Stop-ScheduledTask` stop everything, so whatever the command started ends when the command does
-(`tests/test_backup_run_hidden.py`). `check` cannot tell such a task from the others and lists it
-like any console task.
+Write the new action by hand, then run the task once and compare its result with the old one:
+
+- Give the old program as a full path. The wrapper looks in its own folder and the working
+  directory before `System32` and `PATH`, so a bare `powershell.exe` could turn out to be another file.
+- Use a 64-bit `pythonw.exe`; a 32-bit one sees `System32` as `SysWOW64`.
+- Keep the working directory, which `check` prints, and any other actions of the task.
+- The wrapper parses the arguments and builds the command line again, so its text can differ in
+  quoting and spacing. Most programs read their arguments the same either way. One that reads its
+  command line as text (`cmd.exe`, a `.cmd` file, `wsl.exe`, a Cygwin or MSYS shell) can behave
+  differently when the arguments hold quotes, `%`, tabs, runs of spaces or `& | < > ^`: put such a
+  command in a `.cmd` file and run the file.
+- Do not move a task whose command leaves a process running after it ends, such as a
+  `pm2 resurrect` at logon. The wrapper runs the command in a job that closes with it, which is
+  what lets `Stop-ScheduledTask` stop everything, so whatever the command started ends when the
+  command does (`tests/test_backup_run_hidden.py`).
 
 A task created from an elevated prompt refuses `Set-ScheduledTask` from a normal one ("Access is
 denied"); change those from an elevated prompt.
