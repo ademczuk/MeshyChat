@@ -159,12 +159,14 @@ whether the user is logged on or not (S4U, a stored password, a service account)
 0, show nothing and are not listed. Keep the action's working directory, which `check` prints, and
 any other actions of the task. `check` prints a fix only where the wrapper runs the same command: the program is a full path
 with no `%VARIABLE%` (the task's own environment expands it, and a bare name could be found in
-another folder first); no quoted `*` or `?` (it would reach the program unquoted); and for a
-program that reads its command line as text (`cmd.exe`, a `.cmd` or `.bat` file, `conhost.exe`,
-`wsl.exe`, Cygwin or MSYS `bash.exe` and `sh.exe`) the arguments rebuild to exactly the same
-text: no quote, `%`, tab, extra or trailing space, or `& | < > ^`. Otherwise it prints the reason;
+another folder first); no quoted `*` or `?` (it would reach the program unquoted); and for any
+program other than `python.exe`, `powershell.exe` and `pwsh.exe`, which split their command line
+into arguments by the C runtime's rules, the arguments rebuild to exactly the same text: no
+quote, `%`, tab, extra or trailing space, or `& | < > ^`, since cmd, conhost, wsl, Cygwin or MSYS
+shells and the py launcher can read the command line as text. Otherwise it prints the reason;
 for a cmd line, put it in a `.cmd` file and run the file. It prints no fix at all unless the
-runner is a 64-bit `pythonw.exe` it can read (a 32-bit one sees `System32` as `SysWOW64`). A task created from an elevated prompt refuses `Set-ScheduledTask` from a
+runner is a full path to a 64-bit `pythonw.exe` it can read (a 32-bit one sees `System32` as
+`SysWOW64`) and `run_hidden.py` exists at the absolute path it prints. A task created from an elevated prompt refuses `Set-ScheduledTask` from a
 normal one ("Access is denied"); change those from an elevated prompt.
 
 

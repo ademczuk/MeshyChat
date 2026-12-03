@@ -27,9 +27,11 @@ check prints an action only where the rebuilt command is the same one:
   * the program is a full path with no %VARIABLE% (Task Scheduler expands those in the task's
     own environment, and a bare name could be found in another folder first, since the wrapper
     searches its own folder and the working directory before System32 and PATH);
-  * for a program that reads its command line as text, not as an argument list (cmd.exe, a
-    .cmd or .bat file, conhost.exe, wsl.exe), the arguments rebuild to exactly the same text:
-    no quote, %, tab, run of spaces, leading or trailing space, or & | < > ^.
+  * for a program other than python.exe, powershell.exe and pwsh.exe (which split their command
+    line into argv by the C runtime's rules), the arguments rebuild to exactly the same text: no
+    quote, %, tab, run of spaces, leading or trailing space, or & | < > ^, since cmd, conhost,
+    wsl, Cygwin or MSYS shells and the py launcher can read the command line as text;
+  * no quoted * or ?, and the runner is a full path to a 64-bit pythonw.exe.
 Otherwise check prints the reason instead of an action; for a cmd line, put it in a .cmd file
 and run the file.
 
@@ -61,9 +63,11 @@ CMD_SPECIALS = set('"&|<>^')
 # refused in the arguments of a program that reads its command line as text: cmd's special
 # characters, and % (Task Scheduler expands it before the wrapper parses the line)
 RAW_ARG_REFUSED = CMD_SPECIALS | {"%"}
-# programs that read their command line as text rather than as an argument list
-# (bash.exe and sh.exe: Cygwin and MSYS build argv themselves, and may expand wildcards)
-RAW_COMMAND_LINE_PROGRAMS = frozenset({"cmd.exe", "conhost.exe", "wsl.exe", "bash.exe", "sh.exe"})
+# Programs known to split their command line into argv by the C runtime's rules, which
+# list2cmdline inverts, and to use only argv: for these the wrapper keeps argv. Every other
+# program may read its command line as text (cmd, conhost, wsl, Cygwin and MSYS shells, the py
+# launcher forwarding to a shebang), so it gets a fix only when the text comes out identical.
+ARGV_PROGRAMS = frozenset({"python.exe", "powershell.exe", "pwsh.exe"})
 X64_MACHINES = frozenset({0x8664, 0xAA64})
 BLANKS = " \t"          # what Windows splits arguments on; a no-break space is part of an argument
 CONSOLE_SCRIPTS = (".cmd", ".bat")
@@ -130,8 +134,11 @@ def _quote(text):
 
 
 def reads_raw_command_line(execute):
-    name = program_name(execute)
-    return name in RAW_COMMAND_LINE_PROGRAMS or name.endswith(CONSOLE_SCRIPTS)
+    return program_name(execute) not in ARGV_PROGRAMS
+
+
+def is_full_path(path):
+    return bool(re.match(r"^[A-Za-z]:\\", path or "")) or (path or "").startswith("\\\\")
 
 
 def no_fix_reason(execute, arguments):
@@ -139,7 +146,7 @@ def no_fix_reason(execute, arguments):
     program = (execute or "").strip(BLANKS).strip('"')
     if "%" in program:
         return "the program path holds a %VARIABLE%; give the expanded full path"
-    if not (re.match(r"^[A-Za-z]:\\", program) or program.startswith("\\\\")):
+    if not is_full_path(program):
         return "the program has no full path, and the wrapper could find another one first; give its full path"
     if CMD_SPECIALS & set(program):
         return "the program path holds a quote or one of & | < > ^"
@@ -150,7 +157,7 @@ def no_fix_reason(execute, arguments):
     if reads_raw_command_line(execute):
         rebuilt = subprocess.list2cmdline(re.split(r"[ \t]+", args.strip(BLANKS))) if args.strip(BLANKS) else ""
         if RAW_ARG_REFUSED & set(args) or rebuilt != args:
-            return ("%s reads its command line as text, and the wrapper would rebuild this one differently "
+            return ("%s may read its command line as text, and the wrapper would rebuild this one differently "
                     "(a quote, %%, & | < > ^, a tab or extra spaces); put it in a .cmd file and run the file"
                     % program_name(execute))
     return None
@@ -256,8 +263,8 @@ def runner_problem(pythonw):
     A 32-bit pythonw sees C:\\Windows\\System32 as SysWOW64, so the command would run the 32-bit
     copy of a system program and see the 32-bit registry view; a %VARIABLE% would be expanded
     by Task Scheduler to a file this check has not read; any other program may have a console."""
-    if program_name(pythonw) != "pythonw.exe" or "%" in (pythonw or ""):
-        return "the runner %s is not a plain path to pythonw.exe; give one with --pythonw" % pythonw
+    if program_name(pythonw) != "pythonw.exe" or "%" in (pythonw or "") or not is_full_path(pythonw):
+        return "the runner %s is not a full plain path to pythonw.exe; give one with --pythonw" % pythonw
     machine = pe_machine(pythonw)
     if machine not in X64_MACHINES:
         return ("the runner %s is %s; give a 64-bit pythonw.exe with --pythonw"
@@ -282,9 +289,10 @@ def main(argv=None):
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:   # UnicodeDecodeError is a ValueError
         print("could not read the task list: %s" % exc, file=sys.stderr)
         return 2
-    run_hidden = a.run_hidden or default_run_hidden()
+    run_hidden = os.path.abspath(a.run_hidden or default_run_hidden())   # the task's directory is not ours
     pythonw = a.pythonw or default_pythonw()
-    withheld = runner_problem(pythonw)
+    withheld = runner_problem(pythonw) or (None if os.path.isfile(run_hidden) else
+                                           "run_hidden.py not found at %s; give it with --run-hidden" % run_hidden)
     rows = []
     for task, index, action in _desktop_actions(tasks, a.include_disabled):
         reason = window_reason(action.get("Execute"), action.get("Arguments"))

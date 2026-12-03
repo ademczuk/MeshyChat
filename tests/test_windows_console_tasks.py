@@ -275,7 +275,7 @@ def test_no_fix_is_printed_with_a_32_bit_pythonw(monkeypatch, capsys, tmp_path):
     assert rows and all(r["hidden_execute"] is None and "32-bit" in r["no_fix_reason"] for r in rows)
     (tmp_path / "x64").mkdir()
     pw64 = _fake_exe(tmp_path / "x64" / "pythonw.exe", 0x8664)
-    assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", pw64]) == 1
+    assert ct.main(["check", "--json", "--run-hidden", RUN_HIDDEN, "--pythonw", pw64]) == 1
     rows = json.loads(capsys.readouterr().out)["listed"]
     assert any(r["hidden_execute"] == pw64 for r in rows)
 
@@ -313,6 +313,35 @@ def test_a_quoted_wildcard_gets_no_fix_and_msys_shells_read_text():
     assert ct.hidden_action(PYTHON, "job.py *.txt", "r.py", "pw.exe") is not None   # unquoted stays unquoted
     assert ct.hidden_action(bash, "C:/jobs/probe.sh  x", "r.py", "pw.exe") is None   # text: spacing kept
     assert ct.hidden_action(bash, "C:/jobs/probe.sh x", "r.py", "pw.exe") is not None
+
+
+# Sixth review (Codex, 3 Dec 2026), one test each.
+
+def test_programs_not_known_to_parse_argv_get_the_exact_text_check():
+    launcher = "C:\\Windows\\py.exe"           # forwards its command line to a shebang interpreter
+    assert ct.hidden_action(launcher, 'C:\\jobs\\probe.cmd "x&whoami"', "r.py", "pw.exe") is None
+    schtasks = "C:\\Windows\\System32\\schtasks.exe"
+    assert ct.hidden_action(schtasks, "/change /tn Drops /disable", "r.py", "pw.exe") is not None
+    assert ct.hidden_action(schtasks, "/change /tn  Drops /disable", "r.py", "pw.exe") is None
+    assert ct.hidden_action(POWERSHELL, '-File "C:\\a b\\x.ps1"  -X 1', "r.py", "pw.exe") is not None
+
+
+def test_runner_and_wrapper_paths_are_absolute(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(ct.os, "name", "nt")
+    monkeypatch.setattr(ct, "read_tasks", lambda: WS1)
+    (tmp_path / "x64").mkdir()
+    pw64 = _fake_exe(tmp_path / "x64" / "pythonw.exe", 0x8664)
+    monkeypatch.chdir(tmp_path)
+    assert ct.runner_problem("x64\\pythonw.exe")                    # relative: the task resolves it elsewhere
+    rel = os.path.relpath(RUN_HIDDEN, str(tmp_path)) if os.path.splitdrive(RUN_HIDDEN)[0].lower() == \
+        os.path.splitdrive(str(tmp_path))[0].lower() else RUN_HIDDEN
+    assert ct.main(["check", "--json", "--run-hidden", rel, "--pythonw", pw64]) == 1
+    rows = [r for r in json.loads(capsys.readouterr().out)["listed"] if r["hidden_execute"]]
+    assert rows and all(os.path.isabs(r["hidden_arguments"].split('"')[1] if r["hidden_arguments"].startswith('"')
+                                      else r["hidden_arguments"].split(" ")[0]) for r in rows)
+    assert ct.main(["check", "--json", "--run-hidden", str(tmp_path / "none.py"), "--pythonw", pw64]) == 1
+    rows = json.loads(capsys.readouterr().out)["listed"]
+    assert all(r["hidden_execute"] is None and "run_hidden.py not found" in r["no_fix_reason"] for r in rows)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd is a Windows thing")
