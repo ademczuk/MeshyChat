@@ -11,13 +11,21 @@ opens a window. Measured on HQB, 2026-09-27, with a throwaway task per arm:
     returned, which hides the result codes the offsite-copy section tells you to alert on;
   * pythonw.exe plus this file shows none and keeps the command's exit code (3 in, 3 recorded).
 pythonw.exe has no console, and the child is started with CREATE_NO_WINDOW, which gives it a
-console that has no window; everything the child starts in turn shares that hidden console, so
-nothing below it can open one either.
+console that has no window; what the child starts in turn shares that hidden console, unless it
+asks Windows for a new one of its own (CREATE_NEW_CONSOLE, or cmd's start).
 
 Stopping the task (Stop-ScheduledTask, or its time limit) terminates only this process. So on
 Windows the child is put in a job that is killed when this process ends; without it the
 measured result was the export server still listening after Stop-ScheduledTask. A venv
 launcher child keeps its own job for the interpreter it starts, so that one ends too.
+
+Windows closes that job when this process ends, which as a script is right after the command
+does (a program that imports this file and calls main() keeps the job open for as long as it
+lives), and closing it ends the processes in the job. A process outside the job is not ended:
+one another service starts for the command, one started before the job was in place, or any
+process if the job could not be set up (the command still runs then). So do not run a
+command through this file whose purpose is to leave a process running after it, such as a
+launcher that starts a daemon (pm2 resurrect at logon): that process ends with the command.
 
 The child's stdin is empty and its output is discarded, unless --log FILE is given, in which case
 stdout and stderr are appended to FILE. The exit code is the child's; 2 is a usage error here.
@@ -86,6 +94,8 @@ def main(argv):
         job = _end_with_this_process(proc)
         code = proc.wait()
         del job
+        if os.name == "nt" and code > 0x7FFFFFFF:
+            code -= 0x100000000      # sys.exit takes a signed C long; -2 exits as 0xFFFFFFFE
         return code
 
 

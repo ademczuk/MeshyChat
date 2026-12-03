@@ -126,6 +126,66 @@ every `.py` file directly in `tools/postbox/` (what `git ls-tree --name-only HEA
 message. `docs/client-update.md` has the loop that compares an installed folder with a commit and copies what
 changed.
 
+## On Windows: scheduled jobs without a console window
+
+A scheduled task that runs as the logged-on user starts its action on that user's desktop. If
+the action is a console program, every run opens a console window that takes the keyboard and
+mouse focus until the command ends:
+
+- a `.cmd` or `.bat` file, or `cmd.exe`, opens a blank cmd window when the script redirects
+  its output (one job that ran every 30 minutes held the focus for 19 s per run);
+- `python.exe`, a venv's `Scripts\python.exe` too, opens a Python console;
+- `powershell.exe` and `pwsh.exe` open one even with `-WindowStyle Hidden`, which hides the
+  window only after it exists, so it still flashes and takes the focus.
+
+macOS and Linux schedulers open no window, so this shows up on Windows only. Keep the command and
+change how it starts: the action runs `pythonw.exe`, which has no console, with
+`tools\backup\run_hidden.py` and the old command as its arguments. `run_hidden.py` starts the
+command with `CREATE_NO_WINDOW`, and the task's result is still the command's exit code
+(`tests/test_backup_run_hidden.py`).
+
+```powershell
+# list the desktop tasks whose action opens a console window
+python -m tools.windows.console_tasks check
+```
+
+`check` changes nothing and prints no new action. It exits 1 when it lists a task, 0 when no desktop
+task runs a program it knows is a console program, and 2 when the task list could not be read.
+Other programs are counted as unclassified and not listed, so 0 does not prove that no window ever
+appears. Tasks that run whether the user is logged on or not (S4U, a stored password, a service
+account) start in session 0, show nothing and are not listed. A program path with a `%VARIABLE%` is
+read with the variables of the account that runs `check`, which may not be the task's; the reason
+then says so. `check` does not read `conhost.exe`'s options, so it lists a conhost action even when
+`--headless` gives it no window.
+
+To run a listed task with no window, export it first (`Export-ScheduledTask`) so it can be put
+back. Then change that one action, in Task Scheduler or with `Set-ScheduledTask`: the program
+becomes `<python dir>\pythonw.exe`, and the arguments become `"<repo>\tools\backup\run_hidden.py"`,
+then the old program as a full path in quotes, then the old arguments. Leave the working directory
+and the task's other actions as they are. Run the task once and compare its result with the old
+one. What to watch for:
+
+- A bare program name. Windows then looks in the folder of `pythonw.exe` and the working directory
+  before `System32` and `PATH`, so `powershell.exe` could turn out to be another file; hence the
+  full path.
+- A 32-bit `pythonw.exe` sees `System32` as `SysWOW64`. Use a 64-bit one.
+- The wrapper parses the arguments and builds the command line again, so its text can differ in
+  quoting and spacing. Most programs read their arguments the same either way. One that reads its
+  command line as text (`cmd.exe`, a `.cmd` file, `wsl.exe`, a Cygwin or MSYS shell) can behave
+  differently when the arguments hold quotes, `%`, tabs, runs of spaces or `& | < > ^`: put such a
+  command in a `.cmd` file and run the file.
+- The wrapper puts the command in a job that Windows closes when the wrapper process ends, and
+  closing it ends the processes in that job (`tests/test_backup_run_hidden.py`). So do not move a
+  task whose command is meant to leave a process running, such as a `pm2 resurrect` at logon: that
+  process would end right after the command. A process outside the job is not ended: one that
+  Task Scheduler or another service starts for the command, one started before the job was in
+  place, or any process if Windows refused the job.
+
+A task created from an elevated prompt refuses `Set-ScheduledTask` from a normal one ("Access is
+denied"); change those from an elevated prompt. A task that stores a password needs it given again
+when it is changed.
+
+
 ## More
 
 [docs/DETAILS.md](docs/DETAILS.md) has the rest:
