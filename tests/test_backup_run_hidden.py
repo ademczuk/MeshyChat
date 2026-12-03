@@ -29,6 +29,15 @@ RUN_HIDDEN = str(ROOT / "tools" / "backup" / "run_hidden.py")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def _system_cmd():
+    """cmd.exe in the system directory, by full path: a bare name could be another file in the
+    folder the tests are run from."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260)
+    return os.path.join(buf.value, "cmd.exe")
+
+
 def _wrap(*args: str, **kw) -> subprocess.CompletedProcess:
     kw.setdefault("creationflags", NO_WINDOW)
     return subprocess.run([sys.executable, RUN_HIDDEN, *args], capture_output=True, text=True,
@@ -102,8 +111,8 @@ def test_command_ends_when_the_wrapper_is_killed(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="unsigned 32-bit exit codes are a Windows thing")
 def test_a_high_bit_exit_code_comes_back_unchanged():
     """cmd's exit -2 is 0xFFFFFFFE; sys.exit takes a signed long, so the wrapper must pass -2."""
-    direct = subprocess.run(["cmd.exe", "/d", "/c", "exit -2"], creationflags=NO_WINDOW)
-    wrapped = _wrap("cmd.exe", "/d", "/c", "exit -2")
+    direct = subprocess.run([_system_cmd(), "/d", "/c", "exit -2"], creationflags=NO_WINDOW)
+    wrapped = _wrap(_system_cmd(), "/d", "/c", "exit -2")
     assert direct.returncode == 0xFFFFFFFE
     assert wrapped.returncode == direct.returncode
 
@@ -116,5 +125,5 @@ def test_main_returns_a_high_bit_code_as_the_signed_value_sys_exit_needs():
     spec = importlib.util.spec_from_file_location("run_hidden_under_test", RUN_HIDDEN)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.main(["cmd.exe", "/d", "/c", "exit -2"]) == -2
-    assert mod.main(["cmd.exe", "/d", "/c", "exit 3"]) == 3
+    assert mod.main([_system_cmd(), "/d", "/c", "exit -2"]) == -2
+    assert mod.main([_system_cmd(), "/d", "/c", "exit 3"]) == 3
