@@ -175,8 +175,20 @@ def decode_output(raw):
     return raw.decode("utf-8-sig")
 
 
+def powershell_path():
+    """Windows PowerShell in the system directory, by full path: a bare name could be another file
+    in the folder check is run from."""
+    system = ""
+    if os.name == "nt":
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260):
+            system = buf.value
+    return ntpath.join(system or "C:\\Windows\\System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
 def read_tasks():
-    p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PS_LIST],
+    p = subprocess.run([powershell_path(), "-NoProfile", "-NonInteractive", "-Command", PS_LIST],
                        capture_output=True, stdin=subprocess.DEVNULL, timeout=120, creationflags=NO_WINDOW)
     if p.returncode != 0:
         err = p.stderr.decode("utf-8", "replace").strip()[:400]

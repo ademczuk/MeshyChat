@@ -8,6 +8,7 @@ session 0 (service account, S4U). No test here starts a task or needs Windows.
 """
 import io
 import json
+import ntpath
 import sys
 
 import pytest
@@ -254,3 +255,20 @@ def test_a_task_name_the_output_encoding_lacks_is_escaped_not_a_crash(monkeypatc
     out.flush()
     text = out.buffer.getvalue().decode("cp1252")
     assert "\\u591c\\u9593 (Ready), action 0" in text and "prints no new action" in text
+
+
+def test_the_task_list_is_read_by_the_system_powershell_by_full_path(monkeypatch):
+    """A bare powershell.exe could be another file in the folder check is run from, and its
+    answer would be taken as the task list."""
+    seen = {}
+
+    class Done:
+        returncode, stdout, stderr = 0, b"[]", b""
+
+    def fake_run(argv, **kw):
+        seen["argv"] = argv
+        return Done()
+    monkeypatch.setattr(ct.subprocess, "run", fake_run)
+    assert ct.read_tasks() == []
+    exe = seen["argv"][0]
+    assert ntpath.isabs(exe) and ntpath.basename(exe).lower() == "powershell.exe", exe
