@@ -126,6 +126,39 @@ every `.py` file directly in `tools/postbox/` (what `git ls-tree --name-only HEA
 message. `docs/client-update.md` has the loop that compares an installed folder with a commit and copies what
 changed.
 
+## On Windows: scheduled jobs without a console window
+
+A scheduled task that runs as the logged-on user starts its action on that user's desktop. If
+the action is a console program, every run opens a console window that takes the keyboard and
+mouse focus until the command ends:
+
+- a `.cmd` or `.bat` file, or `cmd.exe`, opens a blank cmd window when the script redirects
+  its output (a `board-queue refresh` every 30 minutes held the focus for 19 s per run);
+- `python.exe`, a venv's `Scripts\python.exe` too, opens a Python console;
+- `powershell.exe` and `pwsh.exe` open one even with `-WindowStyle Hidden`, which hides the
+  window only after it exists, so it still flashes and takes the focus.
+
+macOS and Linux schedulers open no window, so this shows up on Windows only. Keep the command and
+change how it starts: the action runs `pythonw.exe`, which has no console, with
+`tools\backup\run_hidden.py` and the old command as its arguments. `run_hidden.py` starts the
+command with `CREATE_NO_WINDOW`, and the task's result is still the command's exit code
+(`tests/test_backup_run_hidden.py`).
+
+```powershell
+# one line per desktop task that opens a window, each with the action that runs it hidden
+python -m tools.windows.console_tasks check
+# then, per task: keep the old definition, set the action check printed
+Export-ScheduledTask -TaskName <name> | Out-File <name>.before.xml -Encoding unicode
+Set-ScheduledTask -TaskName <name> -Action (New-ScheduledTaskAction -Execute <fix: program> -Argument '<fix: arguments>' -WorkingDirectory <the old one, if any>)
+```
+
+`check` changes nothing. It exits 0 when no such task exists, 1 when it lists one, and 2 when the
+task list could not be read. Tasks in session 0 (a service account, S4U, a stored password) show
+nothing and are not listed. A task created from an elevated prompt refuses `Set-ScheduledTask` from
+a normal one ("Access is denied"); change those from an elevated prompt. A `cmd /c "..."` action
+with quotes or redirection inside is clearer as a `.cmd` file that `run_hidden.py` starts.
+
+
 ## More
 
 [docs/DETAILS.md](docs/DETAILS.md) has the rest:

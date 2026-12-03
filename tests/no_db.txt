@@ -137,4 +137,5 @@ tests/test_transcript_cards_seat_file.py
 tests/test_transcript_cards_single_seat_dir.py
 tests/test_transcript_cards_tool_fixtures.py
 tests/test_transcript_cards_vanished_pin.py
+tests/test_windows_console_tasks.py
 tests/test_worktrees_tool.py
