@@ -119,8 +119,8 @@ def test_a_high_bit_exit_code_comes_back_unchanged():
 
 @pytest.mark.skipif(os.name != "nt", reason="unsigned 32-bit exit codes are a Windows thing")
 def test_main_returns_a_high_bit_code_as_the_signed_value_sys_exit_needs():
-    """Python 3.12's sys.exit(4294967294) exits 0xFFFFFFFF (measured on WS1, 3 Dec 2026); 3.13 keeps
-    it. Task Scheduler starts the 3.12 pythonw on WS1, so main must hand sys.exit the signed -2."""
+    """Python 3.12's sys.exit(4294967294) exits 0xFFFFFFFF (measured on a Windows workstation, 3 Dec 2026); 3.13 keeps
+    it. Task Scheduler starts the 3.12 pythonw there, so main must hand sys.exit the signed -2."""
     import importlib.util
     spec = importlib.util.spec_from_file_location("run_hidden_under_test", RUN_HIDDEN)
     mod = importlib.util.module_from_spec(spec)

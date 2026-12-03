@@ -1,6 +1,6 @@
 """tools/windows/console_tasks.py: which scheduled task actions open a console window on Windows.
 
-The cases are the task actions found on WS1 on 3 Dec 2026, where a blank cmd window and Python
+The cases are the task actions found on a workstation on 3 Dec 2026, where a blank cmd window and Python
 and PowerShell consoles kept taking the focus: a .cmd file, python.exe started directly, and
 powershell.exe and pwsh.exe with -WindowStyle Hidden. The control cases are the actions that
 showed nothing there: pythonw.exe (with and without run_hidden.py), wscript.exe, and any task in
@@ -17,7 +17,7 @@ from tools.windows import console_tasks as ct
 
 CMD = "C:\\Windows\\System32\\cmd.exe"
 
-WS1 = [
+FOUND = [
     {"TaskPath": "\\", "TaskName": "QueueView-Refresh", "State": "Ready", "LogonType": "Interactive",
      "Actions": [{"Execute": "C:\\Users\\u\\.seat\\queue-view-refresh.cmd", "Arguments": None}]},
     {"TaskPath": "\\", "TaskName": "SlotTar", "State": "Ready", "LogonType": "Interactive",
@@ -50,16 +50,16 @@ def names(found):
 
 
 def test_lists_exactly_the_four_actions_that_opened_a_window_on_ws1():
-    assert names(ct.find_offenders(WS1)) == ["KeepSync", "LowDisk", "QueueView-Refresh", "SlotTar"]
+    assert names(ct.find_offenders(FOUND)) == ["KeepSync", "LowDisk", "QueueView-Refresh", "SlotTar"]
 
 
 def test_disabled_tasks_are_listed_only_when_asked():
-    assert "DisabledCmd" not in names(ct.find_offenders(WS1))
-    assert "DisabledCmd" in names(ct.find_offenders(WS1, include_disabled=True))
+    assert "DisabledCmd" not in names(ct.find_offenders(FOUND))
+    assert "DisabledCmd" in names(ct.find_offenders(FOUND, include_disabled=True))
 
 
 def test_session_0_tasks_are_never_listed():
-    found = names(ct.find_offenders(WS1, include_disabled=True))
+    found = names(ct.find_offenders(FOUND, include_disabled=True))
     assert "ServiceCmd" not in found and "S4UScript" not in found
 
 
@@ -68,7 +68,7 @@ def test_reasons_name_the_mechanism():
     assert "cmd window" in ct.window_reason("x.BAT")
     assert "Hidden" in ct.window_reason("powershell.exe", "-WindowStyle Hidden -File a.ps1")
     assert "console program" in ct.window_reason("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\"", "-File a.ps1")
-    assert "console program" in ct.window_reason("C:\\venv\\Scripts\\python.exe", "-m tools.meshy_node board-queue refresh")
+    assert "console program" in ct.window_reason("C:\\venv\\Scripts\\python.exe", "-m tools.meshy_node inbox")
     assert "console program" in ct.window_reason("cmd", "/c x")          # found on PATH as cmd.exe
 
 
@@ -86,7 +86,7 @@ def test_logon_type_as_number_string_or_name():
 
 
 def test_an_action_written_as_the_readme_describes_is_itself_not_listed():
-    for task, action, _reason in ct.find_offenders(WS1):
+    for task, action, _reason in ct.find_offenders(FOUND):
         wrapped = '"C:\\r\\run_hidden.py" %s %s' % (action["Execute"], action.get("Arguments") or "")
         fixed = dict(task, Actions=[{"Execute": "C:\\py\\pythonw.exe", "Arguments": wrapped}])
         assert ct.find_offenders([fixed]) == [], task["TaskName"]
@@ -94,18 +94,18 @@ def test_an_action_written_as_the_readme_describes_is_itself_not_listed():
 
 
 def test_parse_task_list_accepts_one_object_or_a_list():
-    assert ct.parse_task_list(json.dumps(WS1[0])) == [WS1[0]]
-    assert ct.parse_task_list(json.dumps(WS1)) == WS1
+    assert ct.parse_task_list(json.dumps(FOUND[0])) == [FOUND[0]]
+    assert ct.parse_task_list(json.dumps(FOUND)) == FOUND
     assert ct.parse_task_list("") == []
 
 
 def test_check_exit_codes(monkeypatch, capsys):
     monkeypatch.setattr(ct.os, "name", "nt")
-    monkeypatch.setattr(ct, "read_tasks", lambda: WS1)
+    monkeypatch.setattr(ct, "read_tasks", lambda: FOUND)
     assert ct.main(["check", "--json"]) == 1
     out = json.loads(capsys.readouterr().out)
-    assert out["tasks_read"] == len(WS1) and len(out["listed"]) == 4
-    monkeypatch.setattr(ct, "read_tasks", lambda: WS1[4:])
+    assert out["tasks_read"] == len(FOUND) and len(out["listed"]) == 4
+    monkeypatch.setattr(ct, "read_tasks", lambda: FOUND[4:])
     assert ct.main(["check"]) == 0
 
     def broken():
@@ -138,7 +138,7 @@ def test_more_console_programs_are_listed():
 
 
 def test_unclassified_actions_are_counted_not_listed():
-    tasks = WS1 + [{"TaskPath": "\\", "TaskName": "Gui", "State": "Ready", "LogonType": "Interactive",
+    tasks = FOUND + [{"TaskPath": "\\", "TaskName": "Gui", "State": "Ready", "LogonType": "Interactive",
                     "Actions": [{"Execute": "C:\\Program Files\\App\\app.exe", "Arguments": ""}]}]
     assert "Gui" not in names(ct.find_offenders(tasks))
     assert ct.count_unclassified(tasks) == 1
@@ -146,7 +146,7 @@ def test_unclassified_actions_are_counted_not_listed():
 
 def test_check_reports_working_directory_action_index_and_unclassified(monkeypatch, capsys):
     monkeypatch.setattr(ct.os, "name", "nt")
-    monkeypatch.setattr(ct, "read_tasks", lambda: WS1)
+    monkeypatch.setattr(ct, "read_tasks", lambda: FOUND)
     assert ct.main(["check", "--json"]) == 1
     out = json.loads(capsys.readouterr().out)
     slot = [r for r in out["listed"] if r["task"] == "\\SlotTar"][0]
@@ -192,7 +192,7 @@ def test_a_variable_program_is_never_taken_as_windowless(monkeypatch):
 
 
 def test_logon_type_6_reason_says_it_is_windowless_while_logged_off(monkeypatch, capsys):
-    task = dict(WS1[1], TaskName="Type6", LogonType="InteractiveOrPassword")
+    task = dict(FOUND[1], TaskName="Type6", LogonType="InteractiveOrPassword")
     monkeypatch.setattr(ct.os, "name", "nt")
     monkeypatch.setattr(ct, "read_tasks", lambda: [task])
     assert ct.main(["check", "--json"]) == 1
@@ -207,7 +207,7 @@ def test_check_lists_the_task_and_prints_no_new_action(monkeypatch, capsys):
     line, so check names the task, its action and the reason, and leaves the new action to the
     person: no rebuilt command in either output, and no option that asks for one."""
     monkeypatch.setattr(ct.os, "name", "nt")
-    monkeypatch.setattr(ct, "read_tasks", lambda: WS1)
+    monkeypatch.setattr(ct, "read_tasks", lambda: FOUND)
     assert ct.main(["check", "--json"]) == 1
     for row in json.loads(capsys.readouterr().out)["listed"]:
         assert set(row) == {"task", "state", "logon", "action_index", "execute", "arguments",
@@ -246,7 +246,7 @@ def test_only_percent_variables_are_expanded_in_the_program(monkeypatch):
 
 
 def test_a_task_name_the_output_encoding_lacks_is_escaped_not_a_crash(monkeypatch):
-    task = dict(WS1[0], TaskName="\u591c\u9593")
+    task = dict(FOUND[0], TaskName="\u591c\u9593")
     out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="")
     monkeypatch.setattr(ct.os, "name", "nt")
     monkeypatch.setattr(ct, "read_tasks", lambda: [task])

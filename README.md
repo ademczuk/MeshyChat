@@ -133,7 +133,7 @@ the action is a console program, every run opens a console window that takes the
 mouse focus until the command ends:
 
 - a `.cmd` or `.bat` file, or `cmd.exe`, opens a blank cmd window when the script redirects
-  its output (a `board-queue refresh` every 30 minutes held the focus for 19 s per run);
+  its output (one job that ran every 30 minutes held the focus for 19 s per run);
 - `python.exe`, a venv's `Scripts\python.exe` too, opens a Python console;
 - `powershell.exe` and `pwsh.exe` open one even with `-WindowStyle Hidden`, which hides the
   window only after it exists, so it still flashes and takes the focus.
