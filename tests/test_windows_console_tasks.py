@@ -6,7 +6,9 @@ powershell.exe and pwsh.exe with -WindowStyle Hidden. The control cases are the 
 showed nothing there: pythonw.exe (with and without run_hidden.py), wscript.exe, and any task in
 session 0 (service account, S4U). No test here starts a task or needs Windows.
 """
+import io
 import json
+import sys
 
 import pytest
 
@@ -240,3 +242,15 @@ def test_only_percent_variables_are_expanded_in_the_program(monkeypatch):
     assert ct.window_reason("C:\\Jobs\\$RUNNER.exe", "") is None
     assert ct.program_name("C:\\Jobs\\%RUNNER%.exe") == "cmd.exe"
     assert ct.program_name("%NO_SUCH_VARIABLE_HERE%") == "%no_such_variable_here%.exe"
+
+
+def test_a_task_name_the_output_encoding_lacks_is_escaped_not_a_crash(monkeypatch):
+    task = dict(WS1[0], TaskName="\u591c\u9593")
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="")
+    monkeypatch.setattr(ct.os, "name", "nt")
+    monkeypatch.setattr(ct, "read_tasks", lambda: [task])
+    monkeypatch.setattr(sys, "stdout", out)
+    assert ct.main(["check"]) == 1
+    out.flush()
+    text = out.buffer.getvalue().decode("cp1252")
+    assert "\\u591c\\u9593 (Ready), action 0" in text and "prints no new action" in text

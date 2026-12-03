@@ -148,6 +148,7 @@ command with `CREATE_NO_WINDOW`, and the task's result is still the command's ex
 # list the desktop tasks whose action opens a console window
 python -m tools.windows.console_tasks check
 # then, per task: keep the old definition, and start the same command through the wrapper.
+# -Action replaces ALL of the task's actions: for a task with more than one, pass every action in order
 # check prints a task as <folder><name>, such as \Backups\Nightly: the folder is \Backups\ (\ for the root)
 Export-ScheduledTask -TaskPath <folder> -TaskName <name> | Out-File <name>.before.xml -Encoding unicode
 Set-ScheduledTask -TaskPath <folder> -TaskName <name> -Action (New-ScheduledTaskAction -Execute '<python dir>\pythonw.exe' -Argument '"<repo>\tools\backup\run_hidden.py" "<old program, full path>" <old arguments>' -WorkingDirectory <the old one, if any>)
@@ -167,7 +168,8 @@ Write the new action by hand, then run the task once and compare its result with
 - Give the old program as a full path, in quotes. For a bare name Windows looks in the folder of
   `pythonw.exe` and the working directory before `System32` and `PATH`, so a bare `powershell.exe` could turn out to be another file.
 - Use a 64-bit `pythonw.exe`; a 32-bit one sees `System32` as `SysWOW64`.
-- Keep the working directory, which `check` prints, and any other actions of the task.
+- Keep the working directory, which `check` prints. `-Action` replaces the whole list of actions, so
+  for a task with more than one (`check` prints each action's number) pass all of them, in order.
 - The wrapper parses the arguments and builds the command line again, so its text can differ in
   quoting and spacing. Most programs read their arguments the same either way. One that reads its
   command line as text (`cmd.exe`, a `.cmd` file, `wsl.exe`, a Cygwin or MSYS shell) can behave

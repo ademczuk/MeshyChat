@@ -191,6 +191,8 @@ def main(argv=None):
     c.add_argument("--json", action="store_true", help="print the list as JSON")
     c.add_argument("--include-disabled", action="store_true", help="list disabled tasks too")
     a = ap.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")   # a task name the output encoding lacks is escaped
     if os.name != "nt":
         print("not Windows: scheduled tasks here open no console window", file=sys.stderr)
         return 0

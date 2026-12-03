@@ -11,8 +11,8 @@ opens a window. Measured on HQB, 2026-09-27, with a throwaway task per arm:
     returned, which hides the result codes the offsite-copy section tells you to alert on;
   * pythonw.exe plus this file shows none and keeps the command's exit code (3 in, 3 recorded).
 pythonw.exe has no console, and the child is started with CREATE_NO_WINDOW, which gives it a
-console that has no window; everything the child starts in turn shares that hidden console, so
-nothing below it can open one either.
+console that has no window; what the child starts in turn shares that hidden console, unless it
+asks Windows for a new one of its own (CREATE_NEW_CONSOLE, or cmd's start).
 
 Stopping the task (Stop-ScheduledTask, or its time limit) terminates only this process. So on
 Windows the child is put in a job that is killed when this process ends; without it the
