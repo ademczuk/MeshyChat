@@ -86,6 +86,8 @@ def main(argv):
         job = _end_with_this_process(proc)
         code = proc.wait()
         del job
+        if os.name == "nt" and code > 0x7FFFFFFF:
+            code -= 0x100000000      # sys.exit takes a signed C long; -2 exits as 0xFFFFFFFE
         return code
 
 

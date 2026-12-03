@@ -245,6 +245,48 @@ def test_a_no_break_space_stays_part_of_the_arguments():
     assert args.endswith("probe.py \u00a0")
 
 
+# Fourth review (Codex, 3 Dec 2026), one test each.
+
+def test_a_variable_program_is_never_taken_as_windowless(monkeypatch):
+    monkeypatch.setenv("RUNNER", "C:\\Python312\\pythonw.exe")
+    task = {"TaskPath": "\\", "TaskName": "Var", "State": "Ready", "LogonType": "Interactive",
+            "Actions": [{"Execute": "%RUNNER%", "Arguments": "/c exit 0"}]}
+    assert ct.find_offenders([task]) == []
+    assert ct.count_unclassified([task]) == 1      # the task's own RUNNER may be cmd.exe
+
+
+def _fake_exe(path, machine):
+    head = bytearray(512)
+    head[:2] = b"MZ"
+    head[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    head[0x80:0x84] = b"PE\0\0"
+    head[0x84:0x86] = machine.to_bytes(2, "little")
+    path.write_bytes(bytes(head))
+    return str(path)
+
+
+def test_no_fix_is_printed_with_a_32_bit_pythonw(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(ct.os, "name", "nt")
+    monkeypatch.setattr(ct, "read_tasks", lambda: WS1)
+    pw32 = _fake_exe(tmp_path / "pythonw.exe", ct.IMAGE_I386)
+    assert ct.pe_machine(pw32) == 0x14C
+    assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", pw32]) == 1
+    rows = json.loads(capsys.readouterr().out)["listed"]
+    assert rows and all(r["hidden_execute"] is None and "32-bit" in r["no_fix_reason"] for r in rows)
+    pw64 = _fake_exe(tmp_path / "pythonw64.exe", 0x8664)
+    assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", pw64]) == 1
+    rows = json.loads(capsys.readouterr().out)["listed"]
+    assert any(r["hidden_execute"] == pw64 for r in rows)
+
+
+def test_logon_type_6_reason_says_it_is_windowless_while_logged_off(monkeypatch, capsys):
+    task = dict(WS1[1], TaskName="Type6", LogonType="InteractiveOrPassword")
+    monkeypatch.setattr(ct.os, "name", "nt")
+    monkeypatch.setattr(ct, "read_tasks", lambda: [task])
+    assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", "pw.exe"]) == 1
+    assert "logged off" in json.loads(capsys.readouterr().out)["listed"][0]["reason"]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="cmd is a Windows thing")
 def test_a_printed_cmd_fix_gives_the_script_the_same_text_and_exit_code(tmp_path):
     """A .cmd file reads %* as the text after its name; run it as Task Scheduler would and through

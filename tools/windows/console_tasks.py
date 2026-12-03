@@ -185,11 +185,35 @@ def find_offenders(tasks, include_disabled=False):
 
 
 def count_unclassified(tasks, include_disabled=False):
-    """Desktop task actions whose program is neither a known console program nor windowless."""
+    """Desktop task actions whose program is neither a known console program nor windowless.
+
+    A program path with a %VARIABLE% is expanded here in this process's environment, which may
+    not be the task's, so it is never taken as windowless: it counts as unclassified instead."""
+    def known_quiet(execute):
+        name = program_name(execute)
+        return "%" not in (execute or "") and (name in WINDOWLESS_PROGRAMS or name == "conhost.exe")
     return sum(1 for _t, _i, action in _desktop_actions(tasks, include_disabled)
                if window_reason(action.get("Execute"), action.get("Arguments")) is None
-               and program_name(action.get("Execute")) not in WINDOWLESS_PROGRAMS
-               and not (program_name(action.get("Execute")) == "conhost.exe"))
+               and not known_quiet(action.get("Execute")))
+
+
+IMAGE_I386 = 0x14C
+
+
+def pe_machine(path):
+    """The machine field of a Windows executable's header (0x8664 x64, 0xAA64 ARM64, 0x14C
+    32-bit x86), or None when the file cannot be read as one."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    if head[:2] != b"MZ" or len(head) < 0x40:
+        return None
+    pe = int.from_bytes(head[0x3C:0x40], "little")
+    if head[pe:pe + 4] != b"PE\0\0":
+        return None
+    return int.from_bytes(head[pe + 4:pe + 6], "little")
 
 
 def parse_task_list(text):
@@ -243,18 +267,26 @@ def main(argv=None):
         return 2
     run_hidden = a.run_hidden or default_run_hidden()
     pythonw = a.pythonw or default_pythonw()
+    withheld = None
+    if pe_machine(pythonw) == IMAGE_I386:
+        # a 32-bit pythonw sees C:\Windows\System32 as SysWOW64, so the command would run the
+        # 32-bit copy of a system program and see the 32-bit registry view
+        withheld = "%s is 32-bit; give a 64-bit pythonw.exe with --pythonw" % pythonw
     rows = []
     for task, index, action in _desktop_actions(tasks, a.include_disabled):
         reason = window_reason(action.get("Execute"), action.get("Arguments"))
         if not reason:
             continue
-        fix = hidden_action(action.get("Execute") or "", action.get("Arguments") or "", run_hidden, pythonw)
+        if str(task.get("LogonType")) in ("6", "InteractiveOrPassword"):
+            reason += " (this task also runs with no window while the user is logged off)"
+        fix = None if withheld else hidden_action(action.get("Execute") or "", action.get("Arguments") or "",
+                                                  run_hidden, pythonw)
         rows.append({"task": (task.get("TaskPath") or "\\") + (task.get("TaskName") or ""),
                      "state": task.get("State"), "logon": task.get("LogonType"), "action_index": index,
                      "execute": action.get("Execute"), "arguments": action.get("Arguments"),
                      "working_directory": action.get("WorkingDirectory"), "reason": reason,
                      "hidden_execute": fix[0] if fix else None, "hidden_arguments": fix[1] if fix else None,
-                     "no_fix_reason": no_fix_reason(action.get("Execute"), action.get("Arguments"))})
+                     "no_fix_reason": withheld or no_fix_reason(action.get("Execute"), action.get("Arguments"))})
     unclassified = count_unclassified(tasks, a.include_disabled)
     if a.json:
         print(json.dumps({"tasks_read": len(tasks), "listed": rows, "unclassified_actions": unclassified}, indent=2))

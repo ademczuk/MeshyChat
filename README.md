@@ -162,7 +162,8 @@ with no `%VARIABLE%` (the task's own environment expands it, and a bare name cou
 another folder first), and for a program that reads its command line as text (`cmd.exe`, a
 `.cmd` or `.bat` file, `conhost.exe`, `wsl.exe`) the arguments rebuild to exactly the same text:
 no quote, `%`, tab, extra or trailing space, or `& | < > ^`. Otherwise it prints the reason; for
-a cmd line, put it in a `.cmd` file and run the file. A task created from an elevated prompt refuses `Set-ScheduledTask` from a
+a cmd line, put it in a `.cmd` file and run the file. A 32-bit `pythonw.exe` gets no fix at all,
+since it would see `System32` as `SysWOW64`. A task created from an elevated prompt refuses `Set-ScheduledTask` from a
 normal one ("Access is denied"); change those from an elevated prompt.
 
 
