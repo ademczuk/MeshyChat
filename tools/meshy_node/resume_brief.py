@@ -499,7 +499,12 @@ def build(seat: str, *, budget: int, now: datetime, owed_fn, awaiting_fn, search
 
 
 def gh_json(argv: list[str], timeout: float = GH_TIMEOUT_S) -> object:
-    r = subprocess.run(["gh", *argv], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    # The session-start hook can run this under pythonw.exe, which has no console. Without CREATE_NO_WINDOW,
+    # Windows gives gh.exe a console of its own, and that window flashes and takes the focus on every
+    # session start or compaction. Same flag as worktrees.py.
+    from tools.meshy_node.orient import _no_window_flags
+    r = subprocess.run(["gh", *argv], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                       creationflags=_no_window_flags())
     if r.returncode != 0:
         raise RuntimeError(one_line(r.stderr or f"exit {r.returncode}", 120))
     return json.loads(r.stdout or "null")
