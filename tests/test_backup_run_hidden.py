@@ -5,8 +5,8 @@ Why it exists is in the file's docstring. What this proves:
     tells the operator to alert on the task's Last Run Result;
   * no command, or --log with no file, is a usage error (2), not a silent success;
   * --log appends stdout and stderr, across runs;
-  * on Windows, with the wrapper started DETACHED (no console of its own, as under pythonw.exe
-    from Task Scheduler), the command's console has NO window. Without CREATE_NO_WINDOW the
+  * on Windows, with the wrapper started by pythonw.exe (no console of its own, as from Task
+    Scheduler), the command's console has NO window. Without CREATE_NO_WINDOW the
     same command gets a new, visible console there, which is the flash this file exists to stop;
     that direction was proved once by hand (it opens a window, so it is not run here);
   * on Windows, killing the wrapper ends the command, as Stop-ScheduledTask does to the task:
@@ -56,7 +56,13 @@ def test_command_gets_no_console_window_even_from_a_consoleless_parent(tmp_path)
     report = tmp_path / "hwnd.txt"
     child = ("import ctypes, sys; open(sys.argv[1], 'w').write("
              "str(ctypes.windll.kernel32.GetConsoleWindow()))")
-    r = _wrap(sys.executable, "-c", child, str(report), creationflags=subprocess.DETACHED_PROCESS)
+    # pythonw.exe, as Task Scheduler starts the wrapper. A detached python.exe would do for "no console of its
+    # own", but from a venv it opens a console window for the wrapper itself on every test run (measured).
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(pythonw):
+        pythonw = os.path.join(os.path.dirname(getattr(sys, "_base_executable", sys.executable)), "pythonw.exe")
+    r = subprocess.run([pythonw, RUN_HIDDEN, sys.executable, "-c", child, str(report)], capture_output=True,
+                       text=True, timeout=120)
     assert r.returncode == 0, r.stderr
     assert report.read_text() == "0"     # a console with no window; nonzero would be a window
 
@@ -107,3 +113,44 @@ def test_main_returns_a_high_bit_code_as_the_signed_value_sys_exit_needs():
     spec.loader.exec_module(mod)
     assert mod.main(["cmd.exe", "/d", "/c", "exit -2"]) == -2
     assert mod.main(["cmd.exe", "/d", "/c", "exit 3"]) == 3
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the job that ends what the command started is a Windows thing")
+def test_what_the_command_started_ends_with_the_command(tmp_path):
+    """The limit the README states: a process the command leaves behind does not outlive it under
+    the wrapper, so a launcher that starts a daemon must not be moved to it. Run directly, the
+    same command leaves that process running, which is the control."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    stays = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(120)"
+    leaves_one = ("import os, subprocess, sys, time\n"
+                  "subprocess.Popen([sys.executable, '-c', %r, sys.argv[1]], creationflags=0x08000200,\n"
+                  "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                  "end = time.monotonic() + 60\n"
+                  "while not (os.path.exists(sys.argv[1]) and open(sys.argv[1]).read()) and time.monotonic() < end:\n"
+                  "    time.sleep(0.1)\n" % stays)
+
+    def left_running(run, name):
+        pidfile = tmp_path / name
+        assert run(sys.executable, "-c", leaves_one, str(pidfile)).returncode == 0
+        handle = k.OpenProcess(0x00100000 | 0x0001, False, int(pidfile.read_text()))   # SYNCHRONIZE | TERMINATE
+        if not handle:
+            return False                                 # already gone
+        try:
+            return k.WaitForSingleObject(handle, 10_000) == 258      # still running after 10 s
+        finally:
+            k.TerminateProcess(handle, 1)
+            k.CloseHandle(handle)
+
+    def direct(*args):
+        return subprocess.run(list(args), timeout=120)
+
+    assert left_running(direct, "direct.pid"), "the command left nothing running (control)"
+    assert not left_running(_wrap, "wrapped.pid"), "what the command started outlived it under the wrapper"

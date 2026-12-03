@@ -198,7 +198,8 @@ def test_cmd_lines_that_variables_or_whitespace_could_change_get_no_fix():
                            ("%ComSpec%", "/c echo 100%")):
         assert ct.hidden_action(exe, arguments, "r.py", "pw.exe") is None, (exe, arguments)
     # programs that parse their own command line keep their arguments through the wrapper
-    assert ct.hidden_action(PYTHON, "job.py %USERPROFILE%  x", "r.py", "pw.exe") is not None
+    assert ct.hidden_action(PYTHON, "job.py a  x", "r.py", "pw.exe") is not None
+    assert ct.hidden_action(PYTHON, "job.py %USERPROFILE%  x", "r.py", "pw.exe") is None
     assert ct.hidden_action(CMD, "/d /c C:\\jobs\\probe.cmd a b", "r.py", "pw.exe") is not None
 
 
@@ -386,3 +387,55 @@ def test_the_printed_fix_runs_the_same_command_with_its_arguments_and_directory(
     argv, cwd = json.loads(out.read_text(encoding="utf-8"))
     assert argv == ["plain", "with space"]
     assert os.path.normcase(cwd) == os.path.normcase(str(work))
+
+
+def test_no_fix_when_a_blank_sits_next_to_an_unclosed_quote():
+    """Seventh review: python.exe -c ... "x<space> with no closing quote keeps that space in its
+    last argument, and the wrapper trims the arguments. A blank outside any quote is dropped by the
+    program itself, which is the control."""
+    pw = "C:\\Python312\\pythonw.exe"
+    assert ct.no_fix_reason(PYTHON, '-c pass "x ') is not None
+    assert ct.no_fix_reason(PYTHON, ' "x y" -c pass') is not None
+    assert ct.hidden_action(PYTHON, '-c pass "x ', RUN_HIDDEN, pw) is None
+    assert ct.no_fix_reason(PYTHON, '-c pass "x y"') is None
+    assert ct.no_fix_reason(PYTHON, "-c pass ") is None
+
+
+def test_no_fix_when_the_wrapped_line_could_pass_the_windows_limit():
+    """Seventh review: the wrapper adds its own path and the runner's to a command line Windows
+    caps at 32,767 characters, and it may requote the arguments, so they are counted twice."""
+    pw = "C:\\Python312\\pythonw.exe"
+    most = (ct.MAX_COMMAND_LINE - ct.WRAP_OVERHEAD - len(pw) - len(RUN_HIDDEN) - len(PYTHON)) // 2
+    assert ct.no_fix_reason(PYTHON, "x" * most, RUN_HIDDEN, pw) is None
+    assert "32,767" in ct.no_fix_reason(PYTHON, "x" * (most + 1), RUN_HIDDEN, pw)
+    assert ct.hidden_action(PYTHON, "x" * (most + 1), RUN_HIDDEN, pw) is None
+    assert ct.hidden_action(PYTHON, "x" * most, RUN_HIDDEN, pw) is not None
+
+
+def test_no_fix_when_the_wrapper_path_holds_a_percent_sign(tmp_path):
+    """Seventh review: Task Scheduler expands %NAME% in the arguments, so a run_hidden.py under a
+    folder with a % in its name would be another file when the task runs."""
+    odd = tmp_path / "a%SLOT%b"
+    odd.mkdir()
+    script = odd / "run_hidden.py"
+    script.write_text("", encoding="ascii")
+    assert "expand" in ct.wrapper_problem(str(script))
+    assert "not found" in ct.wrapper_problem(str(tmp_path / "none.py"))
+    assert ct.wrapper_problem(RUN_HIDDEN) is None
+
+
+def test_no_fix_when_the_arguments_hold_a_percent_sign():
+    """Eighth review: Task Scheduler expands %NAME% in the arguments to text this check has not
+    seen, and that text can be long enough to pass the length limit once the wrapper is added."""
+    assert "%" in ct.no_fix_reason(PYTHON, "-c pass %TAIL%")
+    assert ct.hidden_action(POWERSHELL, "-File a.ps1 %USERPROFILE%", RUN_HIDDEN, "C:\\Python312\\pythonw.exe") is None
+    assert ct.no_fix_reason(PYTHON, "-c pass TAIL") is None
+
+
+def test_the_length_limit_counts_utf_16_units():
+    """Eighth review: Windows counts a character outside the basic plane as two units."""
+    pw = "C:\\Python312\\pythonw.exe"
+    most = (ct.MAX_COMMAND_LINE - ct.WRAP_OVERHEAD - len(pw) - len(RUN_HIDDEN) - len(PYTHON)) // 2
+    wide = "\U0001F600" * (most // 2)
+    assert ct.no_fix_reason(PYTHON, wide, RUN_HIDDEN, pw) is None
+    assert ct.no_fix_reason(PYTHON, wide + "\U0001F600", RUN_HIDDEN, pw) is not None

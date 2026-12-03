@@ -159,15 +159,31 @@ whether the user is logged on or not (S4U, a stored password, a service account)
 0, show nothing and are not listed. Keep the action's working directory, which `check` prints, and
 any other actions of the task. `check` prints a fix only where the wrapper runs the same command: the program is a full path
 with no `%VARIABLE%` (the task's own environment expands it, and a bare name could be found in
-another folder first); no quoted `*` or `?` (it would reach the program unquoted); and for any
-program other than `python.exe`, `powershell.exe` and `pwsh.exe`, which split their command line
-into arguments by the C runtime's rules, the arguments rebuild to exactly the same text: no
-quote, `%`, tab, extra or trailing space, or `& | < > ^`, since cmd, conhost, wsl, Cygwin or MSYS
-shells and the py launcher can read the command line as text. Otherwise it prints the reason;
-for a cmd line, put it in a `.cmd` file and run the file. It prints no fix at all unless the
-runner is a full path to a 64-bit `pythonw.exe` it can read (a 32-bit one sees `System32` as
-`SysWOW64`) and `run_hidden.py` exists at the absolute path it prints. A task created from an elevated prompt refuses `Set-ScheduledTask` from a
-normal one ("Access is denied"); change those from an elevated prompt.
+another folder first); no `%` in the arguments (it would be expanded to text `check` has not
+seen); no quoted `*` or `?` (it would reach the program unquoted); no blank at the
+start or end of arguments that hold a quote (inside an unclosed quote that blank is part of an
+argument, and the wrapper drops it); the wrapped line stays under Windows' limit of 32,767
+characters; and for any program other than `python.exe`, `powershell.exe` and `pwsh.exe`, which
+split their command line into arguments by the C runtime's rules, the arguments rebuild to exactly
+the same text: no quote, `%`, tab, extra or trailing space, or `& | < > ^`, since cmd, conhost, wsl,
+Cygwin or MSYS shells and the py launcher can read the command line as text. Otherwise it prints
+the reason; for a cmd line, put it in a `.cmd` file and run the file. It prints no fix at all unless
+the runner is a full path to a 64-bit `pythonw.exe` it can read (a 32-bit one sees `System32` as
+`SysWOW64`) and `run_hidden.py` exists at the absolute path it prints, with no `%` in it. It does not look at
+whether the program exists (a missing one fails either way, then with the wrapper's result 1 in
+place of Task Scheduler's own error), and a script that asks Windows for its raw command line
+itself can still see a difference in spacing. It goes by the program's file name, so another
+program saved under the name `python.exe` is treated as Python, and it assumes `pythonw.exe` starts
+in the task's own environment (a `PYTHONHOME` set only there would stop it).
+
+Do not move a task whose command leaves a process running after it ends, such as a `pm2 resurrect`
+at logon. The wrapper runs the command in a job that closes with it, which is what lets
+`Stop-ScheduledTask` stop everything, so whatever the command started ends when the command does
+(`tests/test_backup_run_hidden.py`). `check` cannot tell such a task from the others and lists it
+like any console task.
+
+A task created from an elevated prompt refuses `Set-ScheduledTask` from a normal one ("Access is
+denied"); change those from an elevated prompt.
 
 
 ## More

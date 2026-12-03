@@ -19,6 +19,10 @@ Windows the child is put in a job that is killed when this process ends; without
 measured result was the export server still listening after Stop-ScheduledTask. A venv
 launcher child keeps its own job for the interpreter it starts, so that one ends too.
 
+The same job ends whatever the command started when the command itself ends. So do not run a
+command through this file whose purpose is to leave a process running after it, such as a
+launcher that starts a daemon (pm2 resurrect at logon): that process ends with the command.
+
 The child's stdin is empty and its output is discarded, unless --log FILE is given, in which case
 stdout and stderr are appended to FILE. The exit code is the child's; 2 is a usage error here.
 """

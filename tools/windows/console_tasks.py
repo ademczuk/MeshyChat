@@ -31,9 +31,23 @@ check prints an action only where the rebuilt command is the same one:
     line into argv by the C runtime's rules), the arguments rebuild to exactly the same text: no
     quote, %, tab, run of spaces, leading or trailing space, or & | < > ^, since cmd, conhost,
     wsl, Cygwin or MSYS shells and the py launcher can read the command line as text;
-  * no quoted * or ?, and the runner is a full path to a 64-bit pythonw.exe.
+  * no quoted * or ?; no blank at the start or end of arguments that hold a quote (inside an
+    unclosed quote it is part of an argument, and the wrapper drops it); the wrapped line stays
+    under 32,767 characters; the runner is a full path to a 64-bit pythonw.exe; and neither the
+    arguments nor the run_hidden.py path hold a % (Task Scheduler would expand it to text check
+    has not seen).
 Otherwise check prints the reason instead of an action; for a cmd line, put it in a .cmd file
 and run the file.
+
+check does not look at whether the program exists (a missing one fails either way, then with
+the wrapper's result 1 in place of Task Scheduler's own error), and a script that asks Windows
+for its raw command line itself can still see a difference in spacing. check goes by the
+program's file name (another program saved as python.exe is treated as Python) and assumes
+pythonw.exe starts in the task's own environment (a PYTHONHOME set only there would stop it).
+
+One thing check cannot see: the wrapper ends whatever the command started when the command ends
+(the job that lets Stop-ScheduledTask stop everything). A task whose command leaves a process
+running, such as a launcher that starts a daemon, must stay as it is.
 
 What it can and cannot see. It names only programs it knows are console programs; other
 actions on the desktop are counted as unclassified and not listed, so an exit 0 means no
@@ -69,6 +83,8 @@ RAW_ARG_REFUSED = CMD_SPECIALS | {"%"}
 # launcher forwarding to a shebang), so it gets a fix only when the text comes out identical.
 ARGV_PROGRAMS = frozenset({"python.exe", "powershell.exe", "pwsh.exe"})
 X64_MACHINES = frozenset({0x8664, 0xAA64})
+MAX_COMMAND_LINE = 32767      # CreateProcess refuses a longer command line
+WRAP_OVERHEAD = 64            # the quotes and blanks the wrapped line and the rebuilt one add
 BLANKS = " \t"          # what Windows splits arguments on; a no-break space is part of an argument
 CONSOLE_SCRIPTS = (".cmd", ".bat")
 # Programs that have no console of their own.
@@ -141,7 +157,12 @@ def is_full_path(path):
     return bool(re.match(r"^[A-Za-z]:\\", path or "")) or (path or "").startswith("\\\\")
 
 
-def no_fix_reason(execute, arguments):
+def _units(text):
+    """Length as Windows counts it: UTF-16 code units."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def no_fix_reason(execute, arguments, run_hidden="", pythonw=""):
     """None when run_hidden.py would run the same command, else why check prints no action."""
     program = (execute or "").strip(BLANKS).strip('"')
     if "%" in program:
@@ -151,9 +172,18 @@ def no_fix_reason(execute, arguments):
     if CMD_SPECIALS & set(program):
         return "the program path holds a quote or one of & | < > ^"
     args = arguments or ""
+    if "%" in args:
+        return ("the arguments hold a %; Task Scheduler expands %NAME% to text this check has not seen; "
+                "put the command in a script file")
     if '"' in args and ("*" in args or "?" in args):
         return ("a quoted * or ? would reach the program unquoted through the wrapper, and a program "
                 "that expands wildcards would expand it; put the command in a script file")
+    if '"' in args and args != args.strip(BLANKS):
+        return ("the arguments begin or end with a blank and hold a quote; inside an unclosed quote that "
+                "blank is part of an argument, and the wrapper drops it")
+    if _units(pythonw) + _units(run_hidden) + _units(program) + 2 * _units(args) + WRAP_OVERHEAD > MAX_COMMAND_LINE:
+        return ("the wrapped command line could pass Windows' limit of 32,767 characters (the wrapper may "
+                "requote the arguments, so they count twice); put the command in a script file")
     if reads_raw_command_line(execute):
         rebuilt = subprocess.list2cmdline(re.split(r"[ \t]+", args.strip(BLANKS))) if args.strip(BLANKS) else ""
         if RAW_ARG_REFUSED & set(args) or rebuilt != args:
@@ -166,13 +196,24 @@ def no_fix_reason(execute, arguments):
 def hidden_action(execute, arguments, run_hidden, pythonw):
     """The (Execute, Arguments) that runs the same command through run_hidden.py with no window,
     or None when no_fix_reason gives a reason (see the module docstring)."""
-    if no_fix_reason(execute, arguments):
+    if no_fix_reason(execute, arguments, run_hidden, pythonw):
         return None
     args = "%s %s" % (_quote(run_hidden), _quote((execute or "").strip(BLANKS).strip('"')))
     rest = (arguments or "").strip(BLANKS)
     if rest:
         args += " " + rest
     return pythonw, args
+
+
+def wrapper_problem(run_hidden):
+    """None when run_hidden is a file at a path Task Scheduler leaves as it is, else why check
+    prints no fix. Task Scheduler expands %NAME% in the arguments, where this path is printed."""
+    if "%" in run_hidden:
+        return ("the run_hidden.py path %s holds a %%, which Task Scheduler would expand; give another with "
+                "--run-hidden" % run_hidden)
+    if not os.path.isfile(run_hidden):
+        return "run_hidden.py not found at %s; give it with --run-hidden" % run_hidden
+    return None
 
 
 def _desktop_actions(tasks, include_disabled):
@@ -291,8 +332,7 @@ def main(argv=None):
         return 2
     run_hidden = os.path.abspath(a.run_hidden or default_run_hidden())   # the task's directory is not ours
     pythonw = a.pythonw or default_pythonw()
-    withheld = runner_problem(pythonw) or (None if os.path.isfile(run_hidden) else
-                                           "run_hidden.py not found at %s; give it with --run-hidden" % run_hidden)
+    withheld = runner_problem(pythonw) or wrapper_problem(run_hidden)
     rows = []
     for task, index, action in _desktop_actions(tasks, a.include_disabled):
         reason = window_reason(action.get("Execute"), action.get("Arguments"))
@@ -307,7 +347,8 @@ def main(argv=None):
                      "execute": action.get("Execute"), "arguments": action.get("Arguments"),
                      "working_directory": action.get("WorkingDirectory"), "reason": reason,
                      "hidden_execute": fix[0] if fix else None, "hidden_arguments": fix[1] if fix else None,
-                     "no_fix_reason": withheld or no_fix_reason(action.get("Execute"), action.get("Arguments"))})
+                     "no_fix_reason": withheld or no_fix_reason(action.get("Execute"), action.get("Arguments"),
+                                                                run_hidden, pythonw)})
     unclassified = count_unclassified(tasks, a.include_disabled)
     if a.json:
         print(json.dumps({"tasks_read": len(tasks), "listed": rows, "unclassified_actions": unclassified}, indent=2))
@@ -320,6 +361,9 @@ def main(argv=None):
             print("\n%s (%s), action %d\n  now:  %s %s\n  why:  %s\n  fix:  %s\n  keep: working directory %s" % (
                 r["task"], r["state"], r["action_index"], r["execute"], r["arguments"] or "", r["reason"],
                 fix, r["working_directory"] or "(none)"))
+        if any(r["hidden_execute"] for r in rows):
+            print("\nA fix ends whatever the command started when the command ends. Do not apply one to a task "
+                  "whose command leaves a process running, such as a launcher that starts a daemon.")
     return 1 if rows else 0
 
 
