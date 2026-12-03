@@ -86,7 +86,7 @@ def _expand_percent(text):
 def program_name(execute):
     """The lower-case file name of a task action's program, with %VARIABLES% expanded as Task
     Scheduler does (%ComSpec% is cmd.exe) and without quotes."""
-    text = _expand_percent((execute or "").strip().strip('"').strip())
+    text = _expand_percent((execute or "").strip().strip('"').strip()).strip().strip('"').strip()   # a value can bring quotes
     name = ntpath.basename(text.replace("/", "\\")).lower()
     if name and "." not in name:
         name += ".exe"       # "cmd", "pythonw" and "python" are found on PATH as .exe

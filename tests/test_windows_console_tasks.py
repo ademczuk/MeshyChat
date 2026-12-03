@@ -272,3 +272,9 @@ def test_the_task_list_is_read_by_the_system_powershell_by_full_path(monkeypatch
     assert ct.read_tasks() == []
     exe = seen["argv"][0]
     assert ntpath.isabs(exe) and ntpath.basename(exe).lower() == "powershell.exe", exe
+
+
+def test_quotes_that_come_with_a_variable_are_dropped_from_the_program(monkeypatch):
+    monkeypatch.setenv("RUNNER", '"' + CMD + '"')
+    assert ct.program_name("%RUNNER%") == "cmd.exe"
+    assert "cmd.exe" in ct.window_reason("%RUNNER%", "/c exit 0")
