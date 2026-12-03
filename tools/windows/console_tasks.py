@@ -23,9 +23,12 @@ apply the action with Set-ScheduledTask, keeping the working directory and any o
 after exporting the task (Export-ScheduledTask) so it can be put back.
 
 The wrapper parses the arguments into a list and rebuilds the command line for the child, so
-quotes that protect cmd.exe's special characters (& | < > ^) do not survive it. For an action
-run by cmd (cmd.exe, or a .cmd or .bat file) whose arguments hold a quote or one of those
-characters, check prints no action: put that command line in a .cmd file and run the file.
+quotes that protect cmd.exe's special characters (& | < > ^) do not survive it, and a run of
+spaces or a tab between arguments becomes one space. Task Scheduler expands %VARIABLES% in the
+arguments before the wrapper sees them, so a value could bring in any of these. For an action
+run by cmd (cmd.exe, or a .cmd or .bat file) whose arguments hold a quote, a %, a tab, a run of
+spaces or one of those characters, or whose program path holds one of them, check prints no
+action: put that command line in a .cmd file and run the file.
 
 What it can and cannot see. It names only programs it knows are console programs; other
 actions on the desktop are counted as unclassified and not listed, so an exit 0 means no
@@ -51,6 +54,8 @@ CONSOLE_PROGRAMS = frozenset({
     "xcopy.exe", "npm.exe", "npx.exe", "docker.exe", "rclone.exe", "ffmpeg.exe",
 })
 CMD_SPECIALS = set('"&|<>^')
+# also refused in a cmd action's arguments: % (expanded before the wrapper parses), and tabs
+CMD_ARG_REFUSED = CMD_SPECIALS | set("%\t")
 CONSOLE_SCRIPTS = (".cmd", ".bat")
 # Programs that have no console of their own.
 WINDOWLESS_PROGRAMS = frozenset({"pythonw.exe", "pyw.exe", "wscript.exe"})
@@ -65,7 +70,7 @@ PS_LIST = (
     "Get-ScheduledTask | ForEach-Object { [pscustomobject]@{ "
     "TaskPath=$_.TaskPath; TaskName=$_.TaskName; State=[string]$_.State; "
     "LogonType=[string]$_.Principal.LogonType; UserId=$_.Principal.UserId; "
-    "Actions=@($_.Actions | Where-Object { $_.Execute } | ForEach-Object { [pscustomobject]@{ "
+    "Actions=@($_.Actions | ForEach-Object { [pscustomobject]@{ "
     "Execute=$_.Execute; Arguments=$_.Arguments; WorkingDirectory=$_.WorkingDirectory } }) } } "
     "| ConvertTo-Json -Depth 4 -Compress"
 )
@@ -119,11 +124,21 @@ def runs_through_cmd(execute):
     return name == "cmd.exe" or name.endswith(CONSOLE_SCRIPTS)
 
 
+def cmd_line_survives_wrapper(execute, arguments):
+    """False when cmd would read the rebuilt command line differently (see the module docstring)."""
+    args = (arguments or "").strip()
+    if CMD_ARG_REFUSED & set(args) or "  " in args:
+        return False
+    program = ntpath.expandvars((execute or "").strip().strip('"'))
+    return not (CMD_SPECIALS & set(program))
+
+
 def hidden_action(execute, arguments, run_hidden, pythonw):
     """The (Execute, Arguments) that runs the same command through run_hidden.py with no window,
     or None when the command would not survive the wrapper: a cmd action whose arguments hold a
-    quote or one of cmd's special characters (see the module docstring)."""
-    if runs_through_cmd(execute) and CMD_SPECIALS & set(arguments or ""):
+    quote, a %, a tab, a run of spaces or one of cmd's special characters, or whose program path
+    holds one of those characters (see the module docstring)."""
+    if runs_through_cmd(execute) and not cmd_line_survives_wrapper(execute, arguments):
         return None
     args = "%s %s" % (_quote(run_hidden), _quote(execute.strip()))
     if arguments and arguments.strip():
@@ -140,8 +155,10 @@ def _desktop_actions(tasks, include_disabled):
         actions = task.get("Actions") or []
         if isinstance(actions, dict):
             actions = [actions]
-        for index, action in enumerate(actions):
-            yield task, index, action
+        for position, action in enumerate(actions):
+            if not action.get("Execute"):
+                continue          # a COM handler action: no program, no console
+            yield task, position, action
 
 
 def find_offenders(tasks, include_disabled=False):
@@ -228,7 +245,8 @@ def main(argv=None):
               "unclassified (not listed)" % (len(tasks), len(rows), unclassified))
         for r in rows:
             fix = ("%s %s" % (r["hidden_execute"], r["hidden_arguments"]) if r["hidden_execute"] else
-                   "none printed: cmd would read its quotes or & | < > ^ differently through the wrapper;"
+                   "none printed: cmd would read this line differently through the wrapper (quotes, %, & | < > ^,"
+                   " tabs or runs of spaces);"
                    " put this command line in a .cmd file and run the file")
             print("\n%s (%s), action %d\n  now:  %s %s\n  why:  %s\n  fix:  %s\n  keep: working directory %s" % (
                 r["task"], r["state"], r["action_index"], r["execute"], r["arguments"] or "", r["reason"],

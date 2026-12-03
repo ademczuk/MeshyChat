@@ -179,6 +179,37 @@ def test_output_is_decoded_strictly():
         ct.decode_output("C:\\Users\\Andr\u00e9".encode("cp1252"))
 
 
+# Second review (Codex, 3 Dec 2026), one test each.
+
+def test_cmd_lines_that_variables_or_whitespace_could_change_get_no_fix():
+    for exe, arguments in (("cmd.exe", "/d /c %TAIL%"),                       # expanded before the wrapper
+                           ("cmd.exe", "/d /c C:\\jobs\\probe.cmd a  b"),     # two spaces become one
+                           ("C:\\x\\job.cmd", "a\tb"),                         # a tab becomes a space
+                           ("C:\\a&b\\job.cmd", ""),                             # cmd special in the path
+                           ("%ComSpec%", "/c echo 100%")):
+        assert ct.hidden_action(exe, arguments, "r.py", "pw.exe") is None, (exe, arguments)
+    # programs that parse their own command line keep their arguments through the wrapper
+    assert ct.hidden_action("python.exe", "job.py %USERPROFILE%  x", "r.py", "pw.exe") is not None
+    assert ct.hidden_action("cmd.exe", "/d /c C:\\jobs\\probe.cmd a b", "r.py", "pw.exe") is not None
+
+
+def test_action_index_is_the_position_in_the_task_not_among_listed_actions(monkeypatch, capsys):
+    task = {"TaskPath": "\\", "TaskName": "Mixed", "State": "Ready", "LogonType": "Interactive",
+            "Actions": [{"Execute": None, "Arguments": None, "WorkingDirectory": None},   # COM handler
+                        {"Execute": "python.exe", "Arguments": "job.py", "WorkingDirectory": None}]}
+    monkeypatch.setattr(ct.os, "name", "nt")
+    monkeypatch.setattr(ct, "read_tasks", lambda: [task])
+    assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", "pw.exe"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert [r["action_index"] for r in out["listed"]] == [1]
+    assert out["unclassified_actions"] == 0          # a COM handler is not a program
+
+
+def test_task_list_query_keeps_every_action_with_its_position():
+    # filtering actions out in PowerShell would renumber the rest
+    assert "Where-Object" not in ct.PS_LIST and "$_.Actions | ForEach-Object" in ct.PS_LIST
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Task Scheduler's command line is a Windows thing")
 def test_the_printed_fix_runs_the_same_command_with_its_arguments_and_directory(tmp_path):
     """Start the printed action the way Task Scheduler does (one command line string, a working
