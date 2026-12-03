@@ -273,7 +273,8 @@ def test_no_fix_is_printed_with_a_32_bit_pythonw(monkeypatch, capsys, tmp_path):
     assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", pw32]) == 1
     rows = json.loads(capsys.readouterr().out)["listed"]
     assert rows and all(r["hidden_execute"] is None and "32-bit" in r["no_fix_reason"] for r in rows)
-    pw64 = _fake_exe(tmp_path / "pythonw64.exe", 0x8664)
+    (tmp_path / "x64").mkdir()
+    pw64 = _fake_exe(tmp_path / "x64" / "pythonw.exe", 0x8664)
     assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", pw64]) == 1
     rows = json.loads(capsys.readouterr().out)["listed"]
     assert any(r["hidden_execute"] == pw64 for r in rows)
@@ -285,6 +286,33 @@ def test_logon_type_6_reason_says_it_is_windowless_while_logged_off(monkeypatch,
     monkeypatch.setattr(ct, "read_tasks", lambda: [task])
     assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", "pw.exe"]) == 1
     assert "logged off" in json.loads(capsys.readouterr().out)["listed"][0]["reason"]
+
+
+# Fifth review (Codex, 3 Dec 2026), one test each.
+
+def test_a_runner_that_is_not_a_plain_readable_pythonw_gets_no_fixes(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(ct.os, "name", "nt")
+    monkeypatch.setattr(ct, "read_tasks", lambda: WS1)
+    monkeypatch.setenv("PYW", "C:\\Python312-32\\pythonw.exe")
+    py64 = _fake_exe(tmp_path / "py.exe", 0x8664)            # a console program, 64-bit
+    for runner in ("%PYW%", py64, str(tmp_path / "missing" / "pythonw.exe")):
+        assert ct.runner_problem(runner), runner
+        assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", runner]) == 1
+        rows = json.loads(capsys.readouterr().out)["listed"]
+        assert rows and all(r["hidden_execute"] is None for r in rows), runner
+
+
+def test_the_default_runner_is_always_pythonw_beside_the_base_python():
+    assert ct.program_name(ct.default_pythonw()) == "pythonw.exe"
+
+
+def test_a_quoted_wildcard_gets_no_fix_and_msys_shells_read_text():
+    bash = "C:\\cygwin64\\bin\\bash.exe"
+    assert ct.hidden_action(bash, 'C:/jobs/probe.sh "*.txt"', "r.py", "pw.exe") is None
+    assert ct.hidden_action(PYTHON, 'job.py "a?b"', "r.py", "pw.exe") is None
+    assert ct.hidden_action(PYTHON, "job.py *.txt", "r.py", "pw.exe") is not None   # unquoted stays unquoted
+    assert ct.hidden_action(bash, "C:/jobs/probe.sh  x", "r.py", "pw.exe") is None   # text: spacing kept
+    assert ct.hidden_action(bash, "C:/jobs/probe.sh x", "r.py", "pw.exe") is not None
 
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd is a Windows thing")

@@ -62,7 +62,9 @@ CMD_SPECIALS = set('"&|<>^')
 # characters, and % (Task Scheduler expands it before the wrapper parses the line)
 RAW_ARG_REFUSED = CMD_SPECIALS | {"%"}
 # programs that read their command line as text rather than as an argument list
-RAW_COMMAND_LINE_PROGRAMS = frozenset({"cmd.exe", "conhost.exe", "wsl.exe"})
+# (bash.exe and sh.exe: Cygwin and MSYS build argv themselves, and may expand wildcards)
+RAW_COMMAND_LINE_PROGRAMS = frozenset({"cmd.exe", "conhost.exe", "wsl.exe", "bash.exe", "sh.exe"})
+X64_MACHINES = frozenset({0x8664, 0xAA64})
 BLANKS = " \t"          # what Windows splits arguments on; a no-break space is part of an argument
 CONSOLE_SCRIPTS = (".cmd", ".bat")
 # Programs that have no console of their own.
@@ -141,8 +143,11 @@ def no_fix_reason(execute, arguments):
         return "the program has no full path, and the wrapper could find another one first; give its full path"
     if CMD_SPECIALS & set(program):
         return "the program path holds a quote or one of & | < > ^"
+    args = arguments or ""
+    if '"' in args and ("*" in args or "?" in args):
+        return ("a quoted * or ? would reach the program unquoted through the wrapper, and a program "
+                "that expands wildcards would expand it; put the command in a script file")
     if reads_raw_command_line(execute):
-        args = arguments or ""
         rebuilt = subprocess.list2cmdline(re.split(r"[ \t]+", args.strip(BLANKS))) if args.strip(BLANKS) else ""
         if RAW_ARG_REFUSED & set(args) or rebuilt != args:
             return ("%s reads its command line as text, and the wrapper would rebuild this one differently "
@@ -241,11 +246,23 @@ def default_run_hidden():
 
 
 def default_pythonw():
-    exe = sys.executable
-    if getattr(sys, "_base_executable", None):
-        exe = sys._base_executable        # a venv's launcher would start the base python anyway
-    folder, name = os.path.split(exe)
-    return os.path.join(folder, "pythonw.exe") if name.lower().startswith("python") else exe
+    exe = getattr(sys, "_base_executable", None) or sys.executable   # a venv launcher starts the base
+    return os.path.join(os.path.dirname(exe), "pythonw.exe")
+
+
+def runner_problem(pythonw):
+    """None when pythonw is a readable 64-bit pythonw.exe, else why check prints no fix.
+
+    A 32-bit pythonw sees C:\\Windows\\System32 as SysWOW64, so the command would run the 32-bit
+    copy of a system program and see the 32-bit registry view; a %VARIABLE% would be expanded
+    by Task Scheduler to a file this check has not read; any other program may have a console."""
+    if program_name(pythonw) != "pythonw.exe" or "%" in (pythonw or ""):
+        return "the runner %s is not a plain path to pythonw.exe; give one with --pythonw" % pythonw
+    machine = pe_machine(pythonw)
+    if machine not in X64_MACHINES:
+        return ("the runner %s is %s; give a 64-bit pythonw.exe with --pythonw"
+                % (pythonw, "32-bit" if machine == IMAGE_I386 else "not readable as a 64-bit program"))
+    return None
 
 
 def main(argv=None):
@@ -267,11 +284,7 @@ def main(argv=None):
         return 2
     run_hidden = a.run_hidden or default_run_hidden()
     pythonw = a.pythonw or default_pythonw()
-    withheld = None
-    if pe_machine(pythonw) == IMAGE_I386:
-        # a 32-bit pythonw sees C:\Windows\System32 as SysWOW64, so the command would run the
-        # 32-bit copy of a system program and see the 32-bit registry view
-        withheld = "%s is 32-bit; give a 64-bit pythonw.exe with --pythonw" % pythonw
+    withheld = runner_problem(pythonw)
     rows = []
     for task, index, action in _desktop_actions(tasks, a.include_disabled):
         reason = window_reason(action.get("Execute"), action.get("Arguments"))
