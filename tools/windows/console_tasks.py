@@ -24,12 +24,11 @@ can be put back, and run the task once. Two things to know when you do:
   * the wrapper parses the arguments and builds the command line again, so its text can differ in
     quoting and spacing, which a program that reads its command line as text (cmd, a .cmd file,
     wsl, a Cygwin or MSYS shell) can see; put such a command in a .cmd file and run the file;
-  * the wrapper ends whatever the command started when it ends itself, right after the
-    command (the job that lets
-    Stop-ScheduledTask stop everything; if Windows refuses the job, the command still runs
-    without that tie, and a process the command starts in its first instant, before it is in
-    the job, is not covered), so a task whose command leaves a process running, such
-    as a launcher that starts a daemon, must stay as it is.
+  * the wrapper puts the command in a job that Windows closes when the wrapper process ends,
+    and closing it ends the processes in that job, so a task whose command is meant to leave
+    a process running, such as a launcher that starts a daemon, must stay as it is. A process
+    outside the job is not ended: one another service starts for the command, one started
+    before the job was in place, or any process if Windows refused the job.
 
 What it can and cannot see. It names only programs it knows are console programs; other
 actions on the desktop are counted as unclassified and not listed, so an exit 0 means no

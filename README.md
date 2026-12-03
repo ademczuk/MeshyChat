@@ -147,12 +147,6 @@ command with `CREATE_NO_WINDOW`, and the task's result is still the command's ex
 ```powershell
 # list the desktop tasks whose action opens a console window
 python -m tools.windows.console_tasks check
-# then, per task: keep the old definition, and start the same command through the wrapper.
-# check prints a task as <folder><name>, such as \Backups\Nightly: the folder is \Backups\ (\ for the root).
-# Every value below is a single-quoted PowerShell string: write an apostrophe inside one twice ('').
-# -Action replaces ALL of the task's actions: for a task with more than one, pass every action in order.
-Export-ScheduledTask -TaskPath '<folder>' -TaskName '<name>' | Out-File '<name>.before.xml' -Encoding unicode
-Set-ScheduledTask -TaskPath '<folder>' -TaskName '<name>' -Action (New-ScheduledTaskAction -Execute '<python dir>\pythonw.exe' -Argument '"<repo>\tools\backup\run_hidden.py" "<old program, full path>" <old arguments>' -WorkingDirectory '<the old one; leave this option out if there was none>')
 ```
 
 `check` changes nothing and prints no new action. It exits 1 when it lists a task, 0 when no desktop
@@ -164,28 +158,32 @@ read with the variables of the account that runs `check`, which may not be the t
 then says so. `check` does not read `conhost.exe`'s options, so it lists a conhost action even when
 `--headless` gives it no window.
 
-Write the new action by hand, then run the task once and compare its result with the old one:
+To run a listed task with no window, export it first (`Export-ScheduledTask`) so it can be put
+back. Then change that one action, in Task Scheduler or with `Set-ScheduledTask`: the program
+becomes `<python dir>\pythonw.exe`, and the arguments become `"<repo>\tools\backup\run_hidden.py"`,
+then the old program as a full path in quotes, then the old arguments. Leave the working directory
+and the task's other actions as they are. Run the task once and compare its result with the old
+one. What to watch for:
 
-- Give the old program as a full path, in quotes. For a bare name Windows looks in the folder of
-  `pythonw.exe` and the working directory before `System32` and `PATH`, so a bare `powershell.exe` could turn out to be another file.
-- Use a 64-bit `pythonw.exe`; a 32-bit one sees `System32` as `SysWOW64`.
-- Keep the working directory, which `check` prints. `-Action` replaces the whole list of actions, so
-  for a task with more than one (`check` prints each action's number) pass all of them, in order.
+- A bare program name. Windows then looks in the folder of `pythonw.exe` and the working directory
+  before `System32` and `PATH`, so `powershell.exe` could turn out to be another file; hence the
+  full path.
+- A 32-bit `pythonw.exe` sees `System32` as `SysWOW64`. Use a 64-bit one.
 - The wrapper parses the arguments and builds the command line again, so its text can differ in
   quoting and spacing. Most programs read their arguments the same either way. One that reads its
   command line as text (`cmd.exe`, a `.cmd` file, `wsl.exe`, a Cygwin or MSYS shell) can behave
   differently when the arguments hold quotes, `%`, tabs, runs of spaces or `& | < > ^`: put such a
   command in a `.cmd` file and run the file.
-- Do not move a task whose command leaves a process running after it ends, such as a
-  `pm2 resurrect` at logon. The wrapper runs the command in a job that closes when the wrapper
-  ends, which is what lets `Stop-ScheduledTask` stop everything (`tests/test_backup_run_hidden.py`),
-  so what the command started ends with the wrapper, right after the command does. Two exceptions: if Windows refuses the job, the wrapper
-  still runs the command without that tie, and a process the command starts in its first instant,
-  before the wrapper has put it in the job, is not covered.
+- The wrapper puts the command in a job that Windows closes when the wrapper process ends, and
+  closing it ends the processes in that job (`tests/test_backup_run_hidden.py`). So do not move a
+  task whose command is meant to leave a process running, such as a `pm2 resurrect` at logon: that
+  process would end right after the command. A process outside the job is not ended: one that
+  Task Scheduler or another service starts for the command, one started before the job was in
+  place, or any process if Windows refused the job.
 
 A task created from an elevated prompt refuses `Set-ScheduledTask` from a normal one ("Access is
-denied"); change those from an elevated prompt. A task that stores a password (logon type
-`InteractiveOrPassword`) needs it given again, with `-User` and `-Password`.
+denied"); change those from an elevated prompt. A task that stores a password needs it given again
+when it is changed.
 
 
 ## More
