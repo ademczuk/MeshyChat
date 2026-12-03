@@ -72,7 +72,6 @@ def test_reasons_name_the_mechanism():
 def test_windowless_and_unknown_programs_give_no_reason():
     for exe in ("pythonw.exe", "C:\\P\\pythonw", "pyw.exe", "wscript.exe", "C:\\Program Files\\App\\app.exe", "", None):
         assert ct.window_reason(exe, "") is None, exe
-    assert ct.window_reason("conhost.exe", "--headless cmd /c x") is None
     assert ct.window_reason("conhost.exe", "cmd /c x") is not None
 
 
@@ -129,7 +128,7 @@ def test_cmd_lines_and_scripts_are_listed_whatever_their_arguments():
         assert ct.window_reason(exe, arguments) is not None, (exe, arguments)
 
 
-def test_more_console_programs_and_conhost_headless_only_as_its_own_option():
+def test_more_console_programs_are_listed():
     for exe in ("cscript.exe", "robocopy.exe", "ssh.exe", "C:\\Windows\\System32\\curl.exe"):
         assert ct.window_reason(exe, "") is not None, exe
     assert ct.window_reason("conhost.exe", "cmd /c x --headless") is not None
@@ -227,11 +226,11 @@ def test_a_variable_program_is_listed_with_a_note_about_whose_environment(monkey
     assert "environment" not in ct.window_reason(CMD, "/c x")
 
 
-def test_conhost_headless_counts_among_its_options_and_not_in_the_hosted_command():
-    assert ct.window_reason("conhost.exe", "--width 80 --height 25 --headless cmd.exe /d /c exit 0") is None
-    assert ct.window_reason("conhost.exe", "--headless cmd.exe /c x") is None
-    assert ct.window_reason("conhost.exe", "--width 80 cmd.exe /c x --headless") is not None
-    assert ct.window_reason("conhost.exe", "-- cmd.exe --headless") is not None
+def test_conhost_is_listed_whatever_its_options_with_a_reason_that_says_so():
+    """check does not read conhost's options: a quoted --headless, or one that comes from a
+    %VARIABLE% in the task's environment, cannot be told apart from none here."""
+    for arguments in ("--headless cmd.exe /c x", '"--headless" cmd.exe /c x', "%FLAGS% cmd.exe /c x", "cmd.exe /c x"):
+        assert "--headless" in ct.window_reason("conhost.exe", arguments), arguments
 
 
 def test_only_percent_variables_are_expanded_in_the_program(monkeypatch):

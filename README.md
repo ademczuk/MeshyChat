@@ -159,7 +159,8 @@ Other programs are counted as unclassified and not listed, so 0 does not prove t
 appears. Tasks that run whether the user is logged on or not (S4U, a stored password, a service
 account) start in session 0, show nothing and are not listed. A program path with a `%VARIABLE%` is
 read with the variables of the account that runs `check`, which may not be the task's; the reason
-then says so.
+then says so. `check` does not read `conhost.exe`'s options, so it lists a conhost action even when
+`--headless` gives it no window.
 
 Write the new action by hand, then run the task once and compare its result with the old one:
 

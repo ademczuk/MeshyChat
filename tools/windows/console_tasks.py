@@ -37,7 +37,8 @@ desktop task runs a KNOWN console program, not that no window ever appears. A wi
 Tasks that run whether the user is logged on or not (S4U, a stored password, a service
 account) start in session 0 and show nothing, so they are not listed. A program path with a
 %VARIABLE% is read with the variables of the account that runs check, which may not be the
-task's; the reason then says so.
+task's; the reason then says so. check does not read conhost.exe's options, so it lists a
+conhost action even when --headless gives it no window, with a reason that says so.
 
 Exit code: 0 nothing listed, 1 at least one listed, 2 the task list could not be read.
 """
@@ -82,17 +83,6 @@ def _expand_percent(text):
     return re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), text)
 
 
-def _conhost_headless(arguments):
-    """True when --headless is among conhost's own options, before the command it hosts."""
-    tokens = (arguments or "").lower().split()
-    i = 0
-    while i < len(tokens) and tokens[i].startswith("--") and tokens[i] != "--":
-        if tokens[i] == "--headless":
-            return True
-        i += 2 if tokens[i] in ("--width", "--height", "--signal", "--server", "--feature") else 1
-    return False
-
-
 def program_name(execute):
     """The lower-case file name of a task action's program, with %VARIABLES% expanded as Task
     Scheduler does (%ComSpec% is cmd.exe) and without quotes."""
@@ -115,8 +105,8 @@ def _program_reason(execute, arguments=""):
         return None
     if name.endswith(CONSOLE_SCRIPTS):
         return "a %s script runs in a new cmd window" % name.rsplit(".", 1)[1]
-    if name == "conhost.exe" and _conhost_headless(arguments):
-        return None
+    if name == "conhost.exe":
+        return "conhost.exe opens a console window unless it is started with --headless, which this check does not read"
     if name in ("powershell.exe", "pwsh.exe") and "-windowstyle hidden" in " ".join(args.split()):
         return "%s opens a console first; -WindowStyle Hidden hides it only after it has flashed" % name
     if name in CONSOLE_PROGRAMS:
@@ -168,7 +158,7 @@ def count_unclassified(tasks, include_disabled=False):
     not be the task's, so it is never taken as windowless: it counts as unclassified instead."""
     def known_quiet(execute):
         name = program_name(execute)
-        return "%" not in (execute or "") and (name in WINDOWLESS_PROGRAMS or name == "conhost.exe")
+        return "%" not in (execute or "") and name in WINDOWLESS_PROGRAMS
     return sum(1 for _t, _i, action in _desktop_actions(tasks, include_disabled)
                if window_reason(action.get("Execute"), action.get("Arguments")) is None
                and not known_quiet(action.get("Execute")))

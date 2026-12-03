@@ -136,6 +136,7 @@ def test_what_the_command_started_ends_with_the_command(tmp_path):
     k.CloseHandle.argtypes = [wintypes.HANDLE]
     stays = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(120)"
     leaves_one = ("import os, subprocess, sys, time\n"
+                  "time.sleep(1)\n"      # the wrapper has put this command in its job long before
                   "subprocess.Popen([sys.executable, '-c', %r, sys.argv[1]], creationflags=0x08000200,\n"
                   "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                   "end = time.monotonic() + 60\n"
