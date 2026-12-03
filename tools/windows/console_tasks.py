@@ -14,7 +14,7 @@ macOS and Linux schedulers have no such window, which is why this shows up on Wi
 The fix keeps the command as it is and changes only how it starts:
 
     Execute:   <python dir>\\pythonw.exe
-    Arguments: "<repo>\\tools\\backup\\run_hidden.py" <the old Execute, full path> <the old Arguments>
+    Arguments: "<repo>\\tools\\backup\\run_hidden.py" "<the old Execute, full path>" <the old Arguments>
 
 pythonw.exe has no console, and run_hidden.py starts the command with CREATE_NO_WINDOW and keeps
 its exit code as the task's result (tests/test_backup_run_hidden.py). check lists the tasks, with
@@ -25,7 +25,8 @@ can be put back, and run the task once. Two things to know when you do:
     quoting and spacing, which a program that reads its command line as text (cmd, a .cmd file,
     wsl, a Cygwin or MSYS shell) can see; put such a command in a .cmd file and run the file;
   * the wrapper ends whatever the command started when the command ends (the job that lets
-    Stop-ScheduledTask stop everything), so a task whose command leaves a process running, such
+    Stop-ScheduledTask stop everything; if Windows refuses the job, the command still runs,
+    without that tie), so a task whose command leaves a process running, such
     as a launcher that starts a daemon, must stay as it is.
 
 What it can and cannot see. It names only programs it knows are console programs; other
@@ -33,7 +34,9 @@ actions on the desktop are counted as unclassified and not listed, so an exit 0 
 desktop task runs a KNOWN console program, not that no window ever appears. A windowless host
 (pythonw.exe, wscript.exe) is not listed even though the script it runs could open a window.
 Tasks that run whether the user is logged on or not (S4U, a stored password, a service
-account) start in session 0 and show nothing, so they are not listed.
+account) start in session 0 and show nothing, so they are not listed. A program path with a
+%VARIABLE% is read with the variables of the account that runs check, which may not be the
+task's; the reason then says so.
 
 Exit code: 0 nothing listed, 1 at least one listed, 2 the task list could not be read.
 """
@@ -82,7 +85,7 @@ def program_name(execute):
     return name
 
 
-def window_reason(execute, arguments=""):
+def _program_reason(execute, arguments=""):
     """Why this action opens a console window on the desktop, or None when it does not.
 
     Only programs known to be console programs are named; any other program (a GUI program, or
@@ -101,6 +104,15 @@ def window_reason(execute, arguments=""):
     if name in CONSOLE_PROGRAMS:
         return "%s is a console program and gets a new console window" % name
     return None
+
+
+def window_reason(execute, arguments=""):
+    """_program_reason, with a note when the program's name came from a %VARIABLE%: it is expanded
+    with this process's variables, and the task's account may hold another value."""
+    reason = _program_reason(execute, arguments)
+    if reason and "%" in (execute or ""):
+        reason += " (its %VARIABLE% was read in this check's environment, which may not be the task's)"
+    return reason
 
 
 def runs_on_desktop(task):

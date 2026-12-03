@@ -147,20 +147,23 @@ command with `CREATE_NO_WINDOW`, and the task's result is still the command's ex
 ```powershell
 # list the desktop tasks whose action opens a console window
 python -m tools.windows.console_tasks check
-# then, per task: keep the old definition, and start the same command through the wrapper
-Export-ScheduledTask -TaskName <name> | Out-File <name>.before.xml -Encoding unicode
-Set-ScheduledTask -TaskName <name> -Action (New-ScheduledTaskAction -Execute '<python dir>\pythonw.exe' -Argument '"<repo>\tools\backup\run_hidden.py" <old program, full path> <old arguments>' -WorkingDirectory <the old one, if any>)
+# then, per task: keep the old definition, and start the same command through the wrapper.
+# check prints a task as <folder><name>, such as \Backups\Nightly: the folder is \Backups\ (\ for the root)
+Export-ScheduledTask -TaskPath <folder> -TaskName <name> | Out-File <name>.before.xml -Encoding unicode
+Set-ScheduledTask -TaskPath <folder> -TaskName <name> -Action (New-ScheduledTaskAction -Execute '<python dir>\pythonw.exe' -Argument '"<repo>\tools\backup\run_hidden.py" "<old program, full path>" <old arguments>' -WorkingDirectory <the old one, if any>)
 ```
 
 `check` changes nothing and prints no new action. It exits 1 when it lists a task, 0 when no desktop
 task runs a program it knows is a console program, and 2 when the task list could not be read.
 Other programs are counted as unclassified and not listed, so 0 does not prove that no window ever
 appears. Tasks that run whether the user is logged on or not (S4U, a stored password, a service
-account) start in session 0, show nothing and are not listed.
+account) start in session 0, show nothing and are not listed. A program path with a `%VARIABLE%` is
+read with the variables of the account that runs `check`, which may not be the task's; the reason
+then says so.
 
 Write the new action by hand, then run the task once and compare its result with the old one:
 
-- Give the old program as a full path. The wrapper looks in its own folder and the working
+- Give the old program as a full path, in quotes. The wrapper looks in its own folder and the working
   directory before `System32` and `PATH`, so a bare `powershell.exe` could turn out to be another file.
 - Use a 64-bit `pythonw.exe`; a 32-bit one sees `System32` as `SysWOW64`.
 - Keep the working directory, which `check` prints, and any other actions of the task.
@@ -172,7 +175,8 @@ Write the new action by hand, then run the task once and compare its result with
 - Do not move a task whose command leaves a process running after it ends, such as a
   `pm2 resurrect` at logon. The wrapper runs the command in a job that closes with it, which is
   what lets `Stop-ScheduledTask` stop everything, so whatever the command started ends when the
-  command does (`tests/test_backup_run_hidden.py`).
+  command does (`tests/test_backup_run_hidden.py`). If Windows refuses the job, the wrapper still
+  runs the command, without that tie.
 
 A task created from an elevated prompt refuses `Set-ScheduledTask` from a normal one ("Access is
 denied"); change those from an elevated prompt.

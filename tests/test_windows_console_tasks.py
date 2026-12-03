@@ -216,3 +216,12 @@ def test_check_lists_the_task_and_prints_no_new_action(monkeypatch, capsys):
     assert "run_hidden.py" not in text and "fix:" not in text
     with pytest.raises(SystemExit):
         ct.main(["check", "--run-hidden", "r.py"])
+
+
+def test_a_variable_program_is_listed_with_a_note_about_whose_environment(monkeypatch):
+    """%RUNNER% is expanded with this process's variables. The task's account may hold another
+    value, so the reason says where the program's name came from."""
+    monkeypatch.setenv("RUNNER", CMD)
+    reason = ct.window_reason("%RUNNER%", "/c x")
+    assert "cmd.exe" in reason and "this check's environment" in reason
+    assert "environment" not in ct.window_reason(CMD, "/c x")

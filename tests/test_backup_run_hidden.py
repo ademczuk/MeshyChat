@@ -24,9 +24,13 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 RUN_HIDDEN = str(ROOT / "tools" / "backup" / "run_hidden.py")
+# Every process a test starts gets a console with no window: under a runner that has no console
+# of its own (pythonw -m pytest) each would otherwise open one on the desktop.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _wrap(*args: str, **kw) -> subprocess.CompletedProcess:
+    kw.setdefault("creationflags", NO_WINDOW)
     return subprocess.run([sys.executable, RUN_HIDDEN, *args], capture_output=True, text=True,
                           timeout=120, **kw)
 
@@ -77,7 +81,8 @@ def test_command_ends_when_the_wrapper_is_killed(tmp_path):
     k.CloseHandle.argtypes = [ctypes.c_void_p]
     pidfile = tmp_path / "pid.txt"
     code = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(120)"
-    wrapper = subprocess.Popen([sys.executable, RUN_HIDDEN, sys.executable, "-c", code, str(pidfile)])
+    wrapper = subprocess.Popen([sys.executable, RUN_HIDDEN, sys.executable, "-c", code, str(pidfile)],
+                               creationflags=NO_WINDOW)
     deadline = time.monotonic() + 60
     while not (pidfile.exists() and pidfile.read_text()) and time.monotonic() < deadline:
         time.sleep(0.2)
@@ -97,7 +102,7 @@ def test_command_ends_when_the_wrapper_is_killed(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="unsigned 32-bit exit codes are a Windows thing")
 def test_a_high_bit_exit_code_comes_back_unchanged():
     """cmd's exit -2 is 0xFFFFFFFE; sys.exit takes a signed long, so the wrapper must pass -2."""
-    direct = subprocess.run(["cmd.exe", "/d", "/c", "exit -2"])
+    direct = subprocess.run(["cmd.exe", "/d", "/c", "exit -2"], creationflags=NO_WINDOW)
     wrapped = _wrap("cmd.exe", "/d", "/c", "exit -2")
     assert direct.returncode == 0xFFFFFFFE
     assert wrapped.returncode == direct.returncode
@@ -150,7 +155,7 @@ def test_what_the_command_started_ends_with_the_command(tmp_path):
             k.CloseHandle(handle)
 
     def direct(*args):
-        return subprocess.run(list(args), timeout=120)
+        return subprocess.run(list(args), timeout=120, creationflags=NO_WINDOW)
 
     assert left_running(direct, "direct.pid"), "the command left nothing running (control)"
     assert not left_running(_wrap, "wrapped.pid"), "what the command started outlived it under the wrapper"
