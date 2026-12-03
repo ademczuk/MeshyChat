@@ -24,7 +24,8 @@ can be put back, and run the task once. Two things to know when you do:
   * the wrapper parses the arguments and builds the command line again, so its text can differ in
     quoting and spacing, which a program that reads its command line as text (cmd, a .cmd file,
     wsl, a Cygwin or MSYS shell) can see; put such a command in a .cmd file and run the file;
-  * the wrapper ends whatever the command started when the command ends (the job that lets
+  * the wrapper ends whatever the command started when it ends itself, right after the
+    command (the job that lets
     Stop-ScheduledTask stop everything; if Windows refuses the job, the command still runs
     without that tie, and a process the command starts in its first instant, before it is in
     the job, is not covered), so a task whose command leaves a process running, such

@@ -19,7 +19,9 @@ Windows the child is put in a job that is killed when this process ends; without
 measured result was the export server still listening after Stop-ScheduledTask. A venv
 launcher child keeps its own job for the interpreter it starts, so that one ends too.
 
-The same job ends what the command started when the command itself ends. Two exceptions: if
+The same job ends what the command started when this process ends, which as a script is right
+after the command does (a program that imports this file and calls main() keeps the job open
+for as long as it lives). Two exceptions: if
 the job could not be set up the command still runs, without that tie, and a process the
 command starts in its first instant, before it is in the job, is not covered. So do not run a
 command through this file whose purpose is to leave a process running after it, such as a

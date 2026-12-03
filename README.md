@@ -178,7 +178,7 @@ Write the new action by hand, then run the task once and compare its result with
 - Do not move a task whose command leaves a process running after it ends, such as a
   `pm2 resurrect` at logon. The wrapper runs the command in a job that closes when the wrapper
   ends, which is what lets `Stop-ScheduledTask` stop everything (`tests/test_backup_run_hidden.py`),
-  so what the command started ends when the command does. Two exceptions: if Windows refuses the job, the wrapper
+  so what the command started ends with the wrapper, right after the command does. Two exceptions: if Windows refuses the job, the wrapper
   still runs the command without that tie, and a process the command starts in its first instant,
   before the wrapper has put it in the job, is not covered.
 
