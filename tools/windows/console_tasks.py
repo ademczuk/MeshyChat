@@ -17,13 +17,24 @@ The fix keeps the command as it is and changes only how it starts:
     Arguments: "<repo>\\tools\\backup\\run_hidden.py" <the old Execute> <the old Arguments>
 
 pythonw.exe has no console, and run_hidden.py starts the command with CREATE_NO_WINDOW and keeps
-its exit code as the task's result (tests/test_backup_run_hidden.py). check prints that action
-for every task it lists. It changes nothing; apply the action with Set-ScheduledTask after
-exporting the task (Export-ScheduledTask) so it can be put back.
+its exit code as the task's result (tests/test_backup_run_hidden.py). check prints that action,
+with the action's position and working directory, for every task it lists. It changes nothing;
+apply the action with Set-ScheduledTask, keeping the working directory and any other actions,
+after exporting the task (Export-ScheduledTask) so it can be put back.
 
-Exit code: 0 no such task, 1 at least one listed, 2 the task list could not be read.
-Tasks running as a service account, with a stored password (S4U or Password) or as SYSTEM
-start in session 0 and show nothing, so they are not listed.
+The wrapper parses the arguments into a list and rebuilds the command line for the child, so
+quotes that protect cmd.exe's special characters (& | < > ^) do not survive it. For an action
+run by cmd (cmd.exe, or a .cmd or .bat file) whose arguments hold a quote or one of those
+characters, check prints no action: put that command line in a .cmd file and run the file.
+
+What it can and cannot see. It names only programs it knows are console programs; other
+actions on the desktop are counted as unclassified and not listed, so an exit 0 means no
+desktop task runs a KNOWN console program, not that no window ever appears. A windowless host
+(pythonw.exe, wscript.exe) is not listed even though the script it runs could open a window.
+Tasks that run whether the user is logged on or not (S4U, a stored password, a service
+account) start in session 0 and show nothing, so they are not listed.
+
+Exit code: 0 nothing listed, 1 at least one listed, 2 the task list could not be read.
 """
 import argparse
 import json
@@ -35,8 +46,11 @@ import sys
 # Programs that get a console, and so a window, when started from a desktop task.
 CONSOLE_PROGRAMS = frozenset({
     "cmd.exe", "python.exe", "py.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe",
-    "node.exe", "git.exe", "wsl.exe", "uv.exe", "conhost.exe",
+    "node.exe", "git.exe", "wsl.exe", "uv.exe", "conhost.exe", "cscript.exe", "robocopy.exe",
+    "ssh.exe", "scp.exe", "curl.exe", "tar.exe", "reg.exe", "schtasks.exe", "taskkill.exe",
+    "xcopy.exe", "npm.exe", "npx.exe", "docker.exe", "rclone.exe", "ffmpeg.exe",
 })
+CMD_SPECIALS = set('"&|<>^')
 CONSOLE_SCRIPTS = (".cmd", ".bat")
 # Programs that have no console of their own.
 WINDOWLESS_PROGRAMS = frozenset({"pythonw.exe", "pyw.exe", "wscript.exe"})
@@ -47,7 +61,7 @@ DISABLED_STATES = frozenset({1, "Disabled"})
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 PS_LIST = (
-    "$ErrorActionPreference='Stop'; "
+    "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
     "Get-ScheduledTask | ForEach-Object { [pscustomobject]@{ "
     "TaskPath=$_.TaskPath; TaskName=$_.TaskName; State=[string]$_.State; "
     "LogonType=[string]$_.Principal.LogonType; UserId=$_.Principal.UserId; "
@@ -58,8 +72,9 @@ PS_LIST = (
 
 
 def program_name(execute):
-    """The lower-case file name of a task action's program, without quotes or environment syntax."""
-    text = (execute or "").strip().strip('"').strip()
+    """The lower-case file name of a task action's program, with %VARIABLES% expanded as Task
+    Scheduler does (%ComSpec% is cmd.exe) and without quotes."""
+    text = ntpath.expandvars((execute or "").strip().strip('"').strip())
     name = ntpath.basename(text.replace("/", "\\")).lower()
     if name and "." not in name:
         name += ".exe"       # "cmd", "pythonw" and "python" are found on PATH as .exe
@@ -78,7 +93,7 @@ def window_reason(execute, arguments=""):
         return None
     if name.endswith(CONSOLE_SCRIPTS):
         return "a %s script runs in a new cmd window" % name.rsplit(".", 1)[1]
-    if name == "conhost.exe" and "--headless" in args:
+    if name == "conhost.exe" and args.split()[:1] == ["--headless"]:
         return None
     if name in ("powershell.exe", "pwsh.exe") and "-windowstyle hidden" in " ".join(args.split()):
         return "%s opens a console first; -WindowStyle Hidden hides it only after it has flashed" % name
@@ -95,20 +110,28 @@ def runs_on_desktop(task):
 
 
 def _quote(text):
-    return '"%s"' % text if (" " in text and not text.startswith('"')) else text
+    # %VAR% is quoted too: Task Scheduler expands it, and the value may hold spaces.
+    return '"%s"' % text if ((" " in text or "%" in text) and not text.startswith('"')) else text
+
+
+def runs_through_cmd(execute):
+    name = program_name(execute)
+    return name == "cmd.exe" or name.endswith(CONSOLE_SCRIPTS)
 
 
 def hidden_action(execute, arguments, run_hidden, pythonw):
-    """The (Execute, Arguments) that runs the same command through run_hidden.py with no window."""
+    """The (Execute, Arguments) that runs the same command through run_hidden.py with no window,
+    or None when the command would not survive the wrapper: a cmd action whose arguments hold a
+    quote or one of cmd's special characters (see the module docstring)."""
+    if runs_through_cmd(execute) and CMD_SPECIALS & set(arguments or ""):
+        return None
     args = "%s %s" % (_quote(run_hidden), _quote(execute.strip()))
     if arguments and arguments.strip():
         args += " " + arguments.strip()
     return pythonw, args
 
 
-def find_offenders(tasks, include_disabled=False):
-    """[(task, action, reason)] for every desktop task action that opens a console window."""
-    found = []
+def _desktop_actions(tasks, include_disabled):
     for task in tasks:
         if not include_disabled and task.get("State") in DISABLED_STATES:
             continue
@@ -117,11 +140,22 @@ def find_offenders(tasks, include_disabled=False):
         actions = task.get("Actions") or []
         if isinstance(actions, dict):
             actions = [actions]
-        for action in actions:
-            reason = window_reason(action.get("Execute"), action.get("Arguments"))
-            if reason:
-                found.append((task, action, reason))
-    return found
+        for index, action in enumerate(actions):
+            yield task, index, action
+
+
+def find_offenders(tasks, include_disabled=False):
+    """[(task, action, reason)] for every desktop task action that runs a known console program."""
+    return [(task, action, reason) for task, _i, action in _desktop_actions(tasks, include_disabled)
+            for reason in [window_reason(action.get("Execute"), action.get("Arguments"))] if reason]
+
+
+def count_unclassified(tasks, include_disabled=False):
+    """Desktop task actions whose program is neither a known console program nor windowless."""
+    return sum(1 for _t, _i, action in _desktop_actions(tasks, include_disabled)
+               if window_reason(action.get("Execute"), action.get("Arguments")) is None
+               and program_name(action.get("Execute")) not in WINDOWLESS_PROGRAMS
+               and not (program_name(action.get("Execute")) == "conhost.exe"))
 
 
 def parse_task_list(text):
@@ -130,13 +164,18 @@ def parse_task_list(text):
     return [data] if isinstance(data, dict) else list(data)
 
 
+def decode_output(raw):
+    """PowerShell's output as text. Strict: a path decoded wrongly would print a wrong fix."""
+    return raw.decode("utf-8-sig")
+
+
 def read_tasks():
     p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PS_LIST],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       stdin=subprocess.DEVNULL, timeout=120, creationflags=NO_WINDOW)
+                       capture_output=True, stdin=subprocess.DEVNULL, timeout=120, creationflags=NO_WINDOW)
     if p.returncode != 0:
-        raise RuntimeError("Get-ScheduledTask failed (rc %s): %s" % (p.returncode, p.stderr.strip()[:400]))
-    return parse_task_list(p.stdout)
+        err = p.stderr.decode("utf-8", "replace").strip()[:400]
+        raise RuntimeError("Get-ScheduledTask failed (rc %s): %s" % (p.returncode, err))
+    return parse_task_list(decode_output(p.stdout))
 
 
 def default_run_hidden():
@@ -165,26 +204,35 @@ def main(argv=None):
         return 0
     try:
         tasks = read_tasks()
-    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:   # UnicodeDecodeError is a ValueError
         print("could not read the task list: %s" % exc, file=sys.stderr)
         return 2
     run_hidden = a.run_hidden or default_run_hidden()
     pythonw = a.pythonw or default_pythonw()
     rows = []
-    for task, action, reason in find_offenders(tasks, a.include_disabled):
-        new_exe, new_args = hidden_action(action.get("Execute") or "", action.get("Arguments") or "", run_hidden, pythonw)
+    for task, index, action in _desktop_actions(tasks, a.include_disabled):
+        reason = window_reason(action.get("Execute"), action.get("Arguments"))
+        if not reason:
+            continue
+        fix = hidden_action(action.get("Execute") or "", action.get("Arguments") or "", run_hidden, pythonw)
         rows.append({"task": (task.get("TaskPath") or "\\") + (task.get("TaskName") or ""),
-                     "state": task.get("State"), "logon": task.get("LogonType"),
+                     "state": task.get("State"), "logon": task.get("LogonType"), "action_index": index,
                      "execute": action.get("Execute"), "arguments": action.get("Arguments"),
-                     "reason": reason, "hidden_execute": new_exe, "hidden_arguments": new_args})
+                     "working_directory": action.get("WorkingDirectory"), "reason": reason,
+                     "hidden_execute": fix[0] if fix else None, "hidden_arguments": fix[1] if fix else None})
+    unclassified = count_unclassified(tasks, a.include_disabled)
     if a.json:
-        print(json.dumps({"tasks_read": len(tasks), "listed": rows}, indent=2))
+        print(json.dumps({"tasks_read": len(tasks), "listed": rows, "unclassified_actions": unclassified}, indent=2))
     else:
-        print("%d task(s) read, %d action(s) open a console window" % (len(tasks), len(rows)))
+        print("%d task(s) read, %d desktop action(s) run a known console program, %d desktop action(s) "
+              "unclassified (not listed)" % (len(tasks), len(rows), unclassified))
         for r in rows:
-            print("\n%s (%s)\n  now:  %s %s\n  why:  %s\n  fix:  %s %s" % (
-                r["task"], r["state"], r["execute"], r["arguments"] or "", r["reason"],
-                r["hidden_execute"], r["hidden_arguments"]))
+            fix = ("%s %s" % (r["hidden_execute"], r["hidden_arguments"]) if r["hidden_execute"] else
+                   "none printed: cmd would read its quotes or & | < > ^ differently through the wrapper;"
+                   " put this command line in a .cmd file and run the file")
+            print("\n%s (%s), action %d\n  now:  %s %s\n  why:  %s\n  fix:  %s\n  keep: working directory %s" % (
+                r["task"], r["state"], r["action_index"], r["execute"], r["arguments"] or "", r["reason"],
+                fix, r["working_directory"] or "(none)"))
     return 1 if rows else 0
 
 

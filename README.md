@@ -152,11 +152,16 @@ Export-ScheduledTask -TaskName <name> | Out-File <name>.before.xml -Encoding uni
 Set-ScheduledTask -TaskName <name> -Action (New-ScheduledTaskAction -Execute <fix: program> -Argument '<fix: arguments>' -WorkingDirectory <the old one, if any>)
 ```
 
-`check` changes nothing. It exits 0 when no such task exists, 1 when it lists one, and 2 when the
-task list could not be read. Tasks in session 0 (a service account, S4U, a stored password) show
-nothing and are not listed. A task created from an elevated prompt refuses `Set-ScheduledTask` from
-a normal one ("Access is denied"); change those from an elevated prompt. A `cmd /c "..."` action
-with quotes or redirection inside is clearer as a `.cmd` file that `run_hidden.py` starts.
+`check` changes nothing. It exits 1 when it lists a task, 0 when no desktop task runs a program it
+knows is a console program, and 2 when the task list could not be read. Other programs are counted
+as unclassified and not listed, so 0 does not prove that no window ever appears. Tasks that run
+whether the user is logged on or not (S4U, a stored password, a service account) start in session
+0, show nothing and are not listed. Keep the action's working directory, which `check` prints, and
+any other actions of the task. A `cmd` action (`cmd.exe`, a `.cmd` or `.bat` file) whose
+arguments hold a quote or one of `& | < > ^` gets no printed fix, because the wrapper rebuilds the
+command line and cmd would read those characters differently: put that command line in a `.cmd`
+file and run the file. A task created from an elevated prompt refuses `Set-ScheduledTask` from a
+normal one ("Access is denied"); change those from an elevated prompt.
 
 
 ## More

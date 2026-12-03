@@ -7,8 +7,18 @@ showed nothing there: pythonw.exe (with and without run_hidden.py), wscript.exe,
 session 0 (service account, S4U). No test here starts a task or needs Windows.
 """
 import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
 
 from tools.windows import console_tasks as ct
+
+ROOT = Path(__file__).resolve().parent.parent
+RUN_HIDDEN = str(ROOT / "tools" / "backup" / "run_hidden.py")
 
 WS1 = [
     {"TaskPath": "\\", "TaskName": "QueueView-Refresh", "State": "Ready", "LogonType": "Interactive",
@@ -116,3 +126,80 @@ def test_check_exit_codes(monkeypatch, capsys):
         raise RuntimeError("Get-ScheduledTask failed")
     monkeypatch.setattr(ct, "read_tasks", broken)
     assert ct.main(["check"]) == 2
+
+
+# Review findings (Codex, 3 Dec 2026), one test each.
+
+def test_environment_variables_in_execute_are_expanded_and_quoted(monkeypatch):
+    monkeypatch.setenv("ComSpec", "C:\\Windows\\system32\\cmd.exe")
+    monkeypatch.setenv("ProgramFiles", "C:\\Program Files")
+    assert ct.program_name("%ComSpec%") == "cmd.exe"
+    assert "console program" in ct.window_reason("%ComSpec%", "/c x.cmd")
+    assert "console program" in ct.window_reason("%ProgramFiles%\\PowerShell\\7\\pwsh.exe", "-File a.ps1")
+    _exe, args = ct.hidden_action("%ProgramFiles%\\PowerShell\\7\\pwsh.exe", "-File a.ps1", "r.py", "pw.exe")
+    assert args == 'r.py "%ProgramFiles%\\PowerShell\\7\\pwsh.exe" -File a.ps1'
+
+
+def test_no_fix_is_printed_for_a_cmd_line_the_wrapper_would_change():
+    for exe, arguments in (("cmd.exe", '/d /c echo "literal&whoami"'), ("cmd", "/c a.cmd > out.log 2>&1"),
+                           ("C:\\x\\job.cmd", '"a b"'), ("C:\\x\\job.bat", "x|y"), ("cmd.exe", "/c dir ^& x")):
+        assert ct.window_reason(exe, arguments) is not None, (exe, arguments)
+        assert ct.hidden_action(exe, arguments, "r.py", "pw.exe") is None, (exe, arguments)
+    assert ct.hidden_action("cmd.exe", "/c C:\\x\\job.cmd", "r.py", "pw.exe") is not None
+    # other programs parse their own command line, so quotes there round-trip through the wrapper
+    assert ct.hidden_action("powershell.exe", '-File "C:\\a b\\x.ps1"', "r.py", "pw.exe") is not None
+
+
+def test_more_console_programs_and_conhost_headless_only_as_its_own_option():
+    for exe in ("cscript.exe", "robocopy.exe", "ssh.exe", "C:\\Windows\\System32\\curl.exe"):
+        assert ct.window_reason(exe, "") is not None, exe
+    assert ct.window_reason("conhost.exe", "cmd /c x --headless") is not None
+
+
+def test_unclassified_actions_are_counted_not_listed():
+    tasks = WS1 + [{"TaskPath": "\\", "TaskName": "Gui", "State": "Ready", "LogonType": "Interactive",
+                    "Actions": [{"Execute": "C:\\Program Files\\App\\app.exe", "Arguments": ""}]}]
+    assert "Gui" not in names(ct.find_offenders(tasks))
+    assert ct.count_unclassified(tasks) == 1
+
+
+def test_check_reports_working_directory_action_index_and_unclassified(monkeypatch, capsys):
+    monkeypatch.setattr(ct.os, "name", "nt")
+    monkeypatch.setattr(ct, "read_tasks", lambda: WS1)
+    assert ct.main(["check", "--json", "--run-hidden", "r.py", "--pythonw", "pw.exe"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    slot = [r for r in out["listed"] if r["task"] == "\\SlotTar"][0]
+    assert slot["working_directory"] == "C:\\export\\slot" and slot["action_index"] == 0
+    assert out["unclassified_actions"] == 0
+
+
+def test_output_is_decoded_strictly():
+    assert ct.decode_output("C:\\Users\\Andr\u00e9".encode("utf-8")) == "C:\\Users\\Andr\u00e9"
+    with pytest.raises(ValueError):
+        ct.decode_output("C:\\Users\\Andr\u00e9".encode("cp1252"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Task Scheduler's command line is a Windows thing")
+def test_the_printed_fix_runs_the_same_command_with_its_arguments_and_directory(tmp_path):
+    """Start the printed action the way Task Scheduler does (one command line string, a working
+    directory) and check what the command received: its arguments, including one with a space,
+    and the directory. A task's result is the command's exit code, so that is checked too."""
+    work = tmp_path / "work dir"
+    work.mkdir()
+    record = tmp_path / "rec ord.py"
+    record.write_text("import json, os, sys\n"
+                      "open(sys.argv[1], 'w').write(json.dumps([sys.argv[2:], os.getcwd()]))\n"
+                      "sys.exit(3)\n", encoding="utf-8")
+    out = tmp_path / "out.json"
+    pythonw = ct.default_pythonw()
+    assert pythonw.lower().endswith("pythonw.exe") and os.path.exists(pythonw), pythonw
+    arguments = '"%s" "%s" plain "with space"' % (record, out)
+    execute, args = ct.hidden_action(sys.executable, arguments, RUN_HIDDEN, pythonw)
+    proc = subprocess.Popen('"%s" %s' % (execute, args), cwd=str(work))
+    assert proc.wait(timeout=120) == 3
+    deadline = time.monotonic() + 10
+    while not out.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    argv, cwd = json.loads(out.read_text(encoding="utf-8"))
+    assert argv == ["plain", "with space"]
+    assert os.path.normcase(cwd) == os.path.normcase(str(work))
