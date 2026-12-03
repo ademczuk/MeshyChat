@@ -148,11 +148,11 @@ command with `CREATE_NO_WINDOW`, and the task's result is still the command's ex
 # list the desktop tasks whose action opens a console window
 python -m tools.windows.console_tasks check
 # then, per task: keep the old definition, and start the same command through the wrapper.
+# check prints a task as <folder><name>, such as \Backups\Nightly: the folder is \Backups\ (\ for the root).
+# Every value below is a single-quoted PowerShell string: write an apostrophe inside one twice ('').
 # -Action replaces ALL of the task's actions: for a task with more than one, pass every action in order.
-# The -Argument value is a single-quoted PowerShell string: write an apostrophe of the old command twice ('')
-# check prints a task as <folder><name>, such as \Backups\Nightly: the folder is \Backups\ (\ for the root)
-Export-ScheduledTask -TaskPath <folder> -TaskName <name> | Out-File <name>.before.xml -Encoding unicode
-Set-ScheduledTask -TaskPath <folder> -TaskName <name> -Action (New-ScheduledTaskAction -Execute '<python dir>\pythonw.exe' -Argument '"<repo>\tools\backup\run_hidden.py" "<old program, full path>" <old arguments>' -WorkingDirectory <the old one, if any>)
+Export-ScheduledTask -TaskPath '<folder>' -TaskName '<name>' | Out-File '<name>.before.xml' -Encoding unicode
+Set-ScheduledTask -TaskPath '<folder>' -TaskName '<name>' -Action (New-ScheduledTaskAction -Execute '<python dir>\pythonw.exe' -Argument '"<repo>\tools\backup\run_hidden.py" "<old program, full path>" <old arguments>' -WorkingDirectory '<the old one; leave this option out if there was none>')
 ```
 
 `check` changes nothing and prints no new action. It exits 1 when it lists a task, 0 when no desktop
