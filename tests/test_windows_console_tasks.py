@@ -18,8 +18,8 @@ from tools.windows import console_tasks as ct
 CMD = "C:\\Windows\\System32\\cmd.exe"
 
 FOUND = [
-    {"TaskPath": "\\", "TaskName": "QueueView-Refresh", "State": "Ready", "LogonType": "Interactive",
-     "Actions": [{"Execute": "C:\\Users\\u\\.seat\\queue-view-refresh.cmd", "Arguments": None}]},
+    {"TaskPath": "\\", "TaskName": "Refresh", "State": "Ready", "LogonType": "Interactive",
+     "Actions": [{"Execute": "C:\\Users\\u\\jobs\\refresh.cmd", "Arguments": None}]},
     {"TaskPath": "\\", "TaskName": "SlotTar", "State": "Ready", "LogonType": "Interactive",
      "Actions": [{"Execute": "C:\\Python312\\python.exe", "Arguments": "-I slot_refresh.py --slot 07:30",
                   "WorkingDirectory": "C:\\export\\slot"}]},
@@ -33,7 +33,7 @@ FOUND = [
      "Actions": [{"Execute": "C:\\Python312\\pythonw.exe", "Arguments": "\"C:\\x\\postbox.py\""}]},
     {"TaskPath": "\\", "TaskName": "BackupPull", "State": "Ready", "LogonType": "Interactive",
      "Actions": [{"Execute": "C:\\Python312\\pythonw.exe",
-                  "Arguments": "C:\\meshy-backup\\run_hidden.py powershell.exe -NoProfile -File pull.ps1"}]},
+                  "Arguments": "C:\\tools\\run_hidden.py powershell.exe -NoProfile -File pull.ps1"}]},
     {"TaskPath": "\\", "TaskName": "Drops", "State": "Ready", "LogonType": "Interactive",
      "Actions": [{"Execute": "C:\\Windows\\System32\\wscript.exe", "Arguments": "//B //Nologo \"C:\\x\\hidden.vbs\""}]},
     {"TaskPath": "\\", "TaskName": "ServiceCmd", "State": "Ready", "LogonType": "ServiceAccount",
@@ -49,8 +49,8 @@ def names(found):
     return sorted(t["TaskName"] for t, _a, _r in found)
 
 
-def test_lists_exactly_the_four_actions_that_opened_a_window_on_ws1():
-    assert names(ct.find_offenders(FOUND)) == ["KeepSync", "LowDisk", "QueueView-Refresh", "SlotTar"]
+def test_lists_exactly_the_four_actions_that_opened_a_window():
+    assert names(ct.find_offenders(FOUND)) == ["KeepSync", "LowDisk", "Refresh", "SlotTar"]
 
 
 def test_disabled_tasks_are_listed_only_when_asked():
@@ -155,9 +155,9 @@ def test_check_reports_working_directory_action_index_and_unclassified(monkeypat
 
 
 def test_output_is_decoded_strictly():
-    assert ct.decode_output("C:\\Users\\Andr\u00e9".encode("utf-8")) == "C:\\Users\\Andr\u00e9"
+    assert ct.decode_output("C:\\Users\\Jos\u00e9".encode("utf-8")) == "C:\\Users\\Jos\u00e9"
     with pytest.raises(ValueError):
-        ct.decode_output("C:\\Users\\Andr\u00e9".encode("cp1252"))
+        ct.decode_output("C:\\Users\\Jos\u00e9".encode("cp1252"))
 
 
 # Second review (Codex, 3 Dec 2026), one test each.
