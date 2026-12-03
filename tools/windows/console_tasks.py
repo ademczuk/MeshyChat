@@ -23,12 +23,15 @@ apply the action with Set-ScheduledTask, keeping the working directory and any o
 after exporting the task (Export-ScheduledTask) so it can be put back.
 
 The wrapper parses the arguments into a list and rebuilds the command line for the child, so
-quotes that protect cmd.exe's special characters (& | < > ^) do not survive it, and a run of
-spaces or a tab between arguments becomes one space. Task Scheduler expands %VARIABLES% in the
-arguments before the wrapper sees them, so a value could bring in any of these. For an action
-run by cmd (cmd.exe, or a .cmd or .bat file) whose arguments hold a quote, a %, a tab, a run of
-spaces or one of those characters, or whose program path holds one of them, check prints no
-action: put that command line in a .cmd file and run the file.
+check prints an action only where the rebuilt command is the same one:
+  * the program is a full path with no %VARIABLE% (Task Scheduler expands those in the task's
+    own environment, and a bare name could be found in another folder first, since the wrapper
+    searches its own folder and the working directory before System32 and PATH);
+  * for a program that reads its command line as text, not as an argument list (cmd.exe, a
+    .cmd or .bat file, conhost.exe, wsl.exe), the arguments rebuild to exactly the same text:
+    no quote, %, tab, run of spaces, leading or trailing space, or & | < > ^.
+Otherwise check prints the reason instead of an action; for a cmd line, put it in a .cmd file
+and run the file.
 
 What it can and cannot see. It names only programs it knows are console programs; other
 actions on the desktop are counted as unclassified and not listed, so an exit 0 means no
@@ -43,6 +46,7 @@ import argparse
 import json
 import ntpath
 import os
+import re
 import subprocess
 import sys
 
@@ -54,13 +58,18 @@ CONSOLE_PROGRAMS = frozenset({
     "xcopy.exe", "npm.exe", "npx.exe", "docker.exe", "rclone.exe", "ffmpeg.exe",
 })
 CMD_SPECIALS = set('"&|<>^')
-# also refused in a cmd action's arguments: % (expanded before the wrapper parses), and tabs
-CMD_ARG_REFUSED = CMD_SPECIALS | set("%\t")
+# refused in the arguments of a program that reads its command line as text: cmd's special
+# characters, and % (Task Scheduler expands it before the wrapper parses the line)
+RAW_ARG_REFUSED = CMD_SPECIALS | {"%"}
+# programs that read their command line as text rather than as an argument list
+RAW_COMMAND_LINE_PROGRAMS = frozenset({"cmd.exe", "conhost.exe", "wsl.exe"})
+BLANKS = " \t"          # what Windows splits arguments on; a no-break space is part of an argument
 CONSOLE_SCRIPTS = (".cmd", ".bat")
 # Programs that have no console of their own.
 WINDOWLESS_PROGRAMS = frozenset({"pythonw.exe", "pyw.exe", "wscript.exe"})
 # Get-ScheduledTask's LogonType: Interactive (3), Group (4) and InteractiveOrPassword (6) run on
-# the user's desktop when the user is logged on.
+# the user's desktop when the user is logged on. A type 6 task that starts while the user is
+# logged off runs in session 0, so listing type 6 can over-report; it never under-reports.
 DESKTOP_LOGON_TYPES = frozenset({3, 4, 6, "Interactive", "Group", "InteractiveOrPassword"})
 DISABLED_STATES = frozenset({1, "Disabled"})
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -115,34 +124,42 @@ def runs_on_desktop(task):
 
 
 def _quote(text):
-    # %VAR% is quoted too: Task Scheduler expands it, and the value may hold spaces.
-    return '"%s"' % text if ((" " in text or "%" in text) and not text.startswith('"')) else text
+    return '"%s"' % text if (" " in text or "\t" in text) else text
 
 
-def runs_through_cmd(execute):
+def reads_raw_command_line(execute):
     name = program_name(execute)
-    return name == "cmd.exe" or name.endswith(CONSOLE_SCRIPTS)
+    return name in RAW_COMMAND_LINE_PROGRAMS or name.endswith(CONSOLE_SCRIPTS)
 
 
-def cmd_line_survives_wrapper(execute, arguments):
-    """False when cmd would read the rebuilt command line differently (see the module docstring)."""
-    args = (arguments or "").strip()
-    if CMD_ARG_REFUSED & set(args) or "  " in args:
-        return False
-    program = ntpath.expandvars((execute or "").strip().strip('"'))
-    return not (CMD_SPECIALS & set(program))
+def no_fix_reason(execute, arguments):
+    """None when run_hidden.py would run the same command, else why check prints no action."""
+    program = (execute or "").strip(BLANKS).strip('"')
+    if "%" in program:
+        return "the program path holds a %VARIABLE%; give the expanded full path"
+    if not (re.match(r"^[A-Za-z]:\\", program) or program.startswith("\\\\")):
+        return "the program has no full path, and the wrapper could find another one first; give its full path"
+    if CMD_SPECIALS & set(program):
+        return "the program path holds a quote or one of & | < > ^"
+    if reads_raw_command_line(execute):
+        args = arguments or ""
+        rebuilt = subprocess.list2cmdline(re.split(r"[ \t]+", args.strip(BLANKS))) if args.strip(BLANKS) else ""
+        if RAW_ARG_REFUSED & set(args) or rebuilt != args:
+            return ("%s reads its command line as text, and the wrapper would rebuild this one differently "
+                    "(a quote, %%, & | < > ^, a tab or extra spaces); put it in a .cmd file and run the file"
+                    % program_name(execute))
+    return None
 
 
 def hidden_action(execute, arguments, run_hidden, pythonw):
     """The (Execute, Arguments) that runs the same command through run_hidden.py with no window,
-    or None when the command would not survive the wrapper: a cmd action whose arguments hold a
-    quote, a %, a tab, a run of spaces or one of cmd's special characters, or whose program path
-    holds one of those characters (see the module docstring)."""
-    if runs_through_cmd(execute) and not cmd_line_survives_wrapper(execute, arguments):
+    or None when no_fix_reason gives a reason (see the module docstring)."""
+    if no_fix_reason(execute, arguments):
         return None
-    args = "%s %s" % (_quote(run_hidden), _quote(execute.strip()))
-    if arguments and arguments.strip():
-        args += " " + arguments.strip()
+    args = "%s %s" % (_quote(run_hidden), _quote((execute or "").strip(BLANKS).strip('"')))
+    rest = (arguments or "").strip(BLANKS)
+    if rest:
+        args += " " + rest
     return pythonw, args
 
 
@@ -236,7 +253,8 @@ def main(argv=None):
                      "state": task.get("State"), "logon": task.get("LogonType"), "action_index": index,
                      "execute": action.get("Execute"), "arguments": action.get("Arguments"),
                      "working_directory": action.get("WorkingDirectory"), "reason": reason,
-                     "hidden_execute": fix[0] if fix else None, "hidden_arguments": fix[1] if fix else None})
+                     "hidden_execute": fix[0] if fix else None, "hidden_arguments": fix[1] if fix else None,
+                     "no_fix_reason": no_fix_reason(action.get("Execute"), action.get("Arguments"))})
     unclassified = count_unclassified(tasks, a.include_disabled)
     if a.json:
         print(json.dumps({"tasks_read": len(tasks), "listed": rows, "unclassified_actions": unclassified}, indent=2))
@@ -245,9 +263,7 @@ def main(argv=None):
               "unclassified (not listed)" % (len(tasks), len(rows), unclassified))
         for r in rows:
             fix = ("%s %s" % (r["hidden_execute"], r["hidden_arguments"]) if r["hidden_execute"] else
-                   "none printed: cmd would read this line differently through the wrapper (quotes, %, & | < > ^,"
-                   " tabs or runs of spaces);"
-                   " put this command line in a .cmd file and run the file")
+                   "none printed: " + r["no_fix_reason"])
             print("\n%s (%s), action %d\n  now:  %s %s\n  why:  %s\n  fix:  %s\n  keep: working directory %s" % (
                 r["task"], r["state"], r["action_index"], r["execute"], r["arguments"] or "", r["reason"],
                 fix, r["working_directory"] or "(none)"))

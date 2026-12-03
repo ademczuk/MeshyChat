@@ -18,6 +18,9 @@ import pytest
 from tools.windows import console_tasks as ct
 
 ROOT = Path(__file__).resolve().parent.parent
+CMD = "C:\\Windows\\System32\\cmd.exe"
+POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+PYTHON = "C:\\Python312\\python.exe"
 RUN_HIDDEN = str(ROOT / "tools" / "backup" / "run_hidden.py")
 
 WS1 = [
@@ -101,10 +104,15 @@ def test_hidden_action_keeps_the_command_and_quotes_paths_with_spaces():
 
 
 def test_the_suggested_action_is_itself_not_listed():
+    checked = []
     for task, action, _reason in ct.find_offenders(WS1):
-        exe, args = ct.hidden_action(action["Execute"], action.get("Arguments"), "C:\\r\\run_hidden.py", "C:\\py\\pythonw.exe")
-        fixed = dict(task, Actions=[{"Execute": exe, "Arguments": args}])
+        fix = ct.hidden_action(action["Execute"], action.get("Arguments"), "C:\\r\\run_hidden.py", "C:\\py\\pythonw.exe")
+        if fix is None:
+            continue          # a bare program name gets a reason, not an action
+        checked.append(task["TaskName"])
+        fixed = dict(task, Actions=[{"Execute": fix[0], "Arguments": fix[1]}])
         assert ct.find_offenders([fixed]) == [], task["TaskName"]
+    assert checked == ["QueueView-Refresh", "SlotTar"]
 
 
 def test_parse_task_list_accepts_one_object_or_a_list():
@@ -136,18 +144,19 @@ def test_environment_variables_in_execute_are_expanded_and_quoted(monkeypatch):
     assert ct.program_name("%ComSpec%") == "cmd.exe"
     assert "console program" in ct.window_reason("%ComSpec%", "/c x.cmd")
     assert "console program" in ct.window_reason("%ProgramFiles%\\PowerShell\\7\\pwsh.exe", "-File a.ps1")
-    _exe, args = ct.hidden_action("%ProgramFiles%\\PowerShell\\7\\pwsh.exe", "-File a.ps1", "r.py", "pw.exe")
-    assert args == 'r.py "%ProgramFiles%\\PowerShell\\7\\pwsh.exe" -File a.ps1'
+    # the task's own environment expands it, which may differ from this one: no printed action
+    assert ct.hidden_action("%ProgramFiles%\\PowerShell\\7\\pwsh.exe", "-File a.ps1", "r.py", "pw.exe") is None
+    assert "VARIABLE" in ct.no_fix_reason("%ProgramFiles%\\PowerShell\\7\\pwsh.exe", "-File a.ps1")
 
 
 def test_no_fix_is_printed_for_a_cmd_line_the_wrapper_would_change():
-    for exe, arguments in (("cmd.exe", '/d /c echo "literal&whoami"'), ("cmd", "/c a.cmd > out.log 2>&1"),
-                           ("C:\\x\\job.cmd", '"a b"'), ("C:\\x\\job.bat", "x|y"), ("cmd.exe", "/c dir ^& x")):
+    for exe, arguments in ((CMD, '/d /c echo "literal&whoami"'), (CMD, "/c a.cmd > out.log 2>&1"),
+                           ("C:\\x\\job.cmd", '"a b"'), ("C:\\x\\job.bat", "x|y"), (CMD, "/c dir ^& x")):
         assert ct.window_reason(exe, arguments) is not None, (exe, arguments)
         assert ct.hidden_action(exe, arguments, "r.py", "pw.exe") is None, (exe, arguments)
-    assert ct.hidden_action("cmd.exe", "/c C:\\x\\job.cmd", "r.py", "pw.exe") is not None
+    assert ct.hidden_action(CMD, "/c C:\\x\\job.cmd", "r.py", "pw.exe") is not None
     # other programs parse their own command line, so quotes there round-trip through the wrapper
-    assert ct.hidden_action("powershell.exe", '-File "C:\\a b\\x.ps1"', "r.py", "pw.exe") is not None
+    assert ct.hidden_action(POWERSHELL, '-File "C:\\a b\\x.ps1"', "r.py", "pw.exe") is not None
 
 
 def test_more_console_programs_and_conhost_headless_only_as_its_own_option():
@@ -182,15 +191,15 @@ def test_output_is_decoded_strictly():
 # Second review (Codex, 3 Dec 2026), one test each.
 
 def test_cmd_lines_that_variables_or_whitespace_could_change_get_no_fix():
-    for exe, arguments in (("cmd.exe", "/d /c %TAIL%"),                       # expanded before the wrapper
-                           ("cmd.exe", "/d /c C:\\jobs\\probe.cmd a  b"),     # two spaces become one
+    for exe, arguments in ((CMD, "/d /c %TAIL%"),                             # expanded before the wrapper
+                           (CMD, "/d /c C:\\jobs\\probe.cmd a  b"),           # two spaces become one
                            ("C:\\x\\job.cmd", "a\tb"),                         # a tab becomes a space
                            ("C:\\a&b\\job.cmd", ""),                             # cmd special in the path
                            ("%ComSpec%", "/c echo 100%")):
         assert ct.hidden_action(exe, arguments, "r.py", "pw.exe") is None, (exe, arguments)
     # programs that parse their own command line keep their arguments through the wrapper
-    assert ct.hidden_action("python.exe", "job.py %USERPROFILE%  x", "r.py", "pw.exe") is not None
-    assert ct.hidden_action("cmd.exe", "/d /c C:\\jobs\\probe.cmd a b", "r.py", "pw.exe") is not None
+    assert ct.hidden_action(PYTHON, "job.py %USERPROFILE%  x", "r.py", "pw.exe") is not None
+    assert ct.hidden_action(CMD, "/d /c C:\\jobs\\probe.cmd a b", "r.py", "pw.exe") is not None
 
 
 def test_action_index_is_the_position_in_the_task_not_among_listed_actions(monkeypatch, capsys):
@@ -208,6 +217,50 @@ def test_action_index_is_the_position_in_the_task_not_among_listed_actions(monke
 def test_task_list_query_keeps_every_action_with_its_position():
     # filtering actions out in PowerShell would renumber the rest
     assert "Where-Object" not in ct.PS_LIST and "$_.Actions | ForEach-Object" in ct.PS_LIST
+
+
+# Third review (Codex, 3 Dec 2026), one test each.
+
+def test_conhost_and_wsl_read_their_command_line_as_text_like_cmd():
+    conhost = "C:\\Windows\\System32\\conhost.exe"
+    assert ct.hidden_action(conhost, 'cmd.exe /d /c echo "literal&whoami"', "r.py", "pw.exe") is None
+    assert ct.hidden_action("C:\\Windows\\System32\\wsl.exe", 'bash -c "a  b"', "r.py", "pw.exe") is None
+    assert ct.hidden_action(conhost, "cmd.exe /d /c C:\\x\\job.cmd", "r.py", "pw.exe") is not None
+
+
+def test_a_variable_or_a_bare_name_as_the_program_gets_no_fix():
+    for exe in ("%RUNNER%", "python.exe", "cmd", "powershell.exe", "x\\job.cmd"):
+        assert ct.hidden_action(exe, "-c 1", "r.py", "pw.exe") is None, exe
+        assert ct.no_fix_reason(exe, "-c 1"), exe
+    assert ct.hidden_action("\\\\server\\share\\job.cmd", "", "r.py", "pw.exe") is not None
+
+
+def test_leading_or_trailing_blanks_in_a_text_command_line_get_no_fix():
+    for arguments in ("/d /c echo x  ", " /c x", "/c x\t"):
+        assert ct.hidden_action(CMD, arguments, "r.py", "pw.exe") is None, repr(arguments)
+
+
+def test_a_no_break_space_stays_part_of_the_arguments():
+    _exe, args = ct.hidden_action(PYTHON, "probe.py \u00a0", "r.py", "pw.exe")
+    assert args.endswith("probe.py \u00a0")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd is a Windows thing")
+def test_a_printed_cmd_fix_gives_the_script_the_same_text_and_exit_code(tmp_path):
+    """A .cmd file reads %* as the text after its name; run it as Task Scheduler would and through
+    the printed action, and compare what it saw and its exit code."""
+    script = tmp_path / "echo_args.cmd"
+    seen = tmp_path / "seen.txt"
+    script.write_text('@>"%s" echo(%%*\r\n@exit /b 4\r\n' % seen, encoding="ascii")
+    arguments = "alpha /x:1 C:\\some\\path two"
+    assert ct.no_fix_reason(str(script), arguments) is None
+    direct = subprocess.run('"%s" %s' % (script, arguments), cwd=str(tmp_path))
+    before = seen.read_text(encoding="ascii")
+    seen.unlink()
+    execute, args = ct.hidden_action(str(script), arguments, RUN_HIDDEN, ct.default_pythonw())
+    wrapped = subprocess.Popen('"%s" %s' % (execute, args), cwd=str(tmp_path))
+    assert wrapped.wait(timeout=120) == direct.returncode == 4
+    assert seen.read_text(encoding="ascii") == before == arguments + "\n"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Task Scheduler's command line is a Windows thing")

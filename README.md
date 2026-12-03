@@ -157,11 +157,12 @@ knows is a console program, and 2 when the task list could not be read. Other pr
 as unclassified and not listed, so 0 does not prove that no window ever appears. Tasks that run
 whether the user is logged on or not (S4U, a stored password, a service account) start in session
 0, show nothing and are not listed. Keep the action's working directory, which `check` prints, and
-any other actions of the task. A `cmd` action (`cmd.exe`, a `.cmd` or `.bat` file) gets no printed fix when
-its arguments hold a quote, a `%`, a tab, a run of spaces or one of `& | < > ^`, or its program
-path holds one of those characters: the wrapper rebuilds the command line, so cmd would read it
-differently (Task Scheduler expands `%VARIABLES%` before the wrapper sees them, and runs of spaces
-become one). Put that command line in a `.cmd` file and run the file. A task created from an elevated prompt refuses `Set-ScheduledTask` from a
+any other actions of the task. `check` prints a fix only where the wrapper runs the same command: the program is a full path
+with no `%VARIABLE%` (the task's own environment expands it, and a bare name could be found in
+another folder first), and for a program that reads its command line as text (`cmd.exe`, a
+`.cmd` or `.bat` file, `conhost.exe`, `wsl.exe`) the arguments rebuild to exactly the same text:
+no quote, `%`, tab, extra or trailing space, or `& | < > ^`. Otherwise it prints the reason; for
+a cmd line, put it in a `.cmd` file and run the file. A task created from an elevated prompt refuses `Set-ScheduledTask` from a
 normal one ("Access is denied"); change those from an elevated prompt.
 
 
