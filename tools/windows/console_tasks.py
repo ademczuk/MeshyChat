@@ -21,9 +21,11 @@ its exit code as the task's result (tests/test_backup_run_hidden.py). check list
 each action's position and working directory. It changes nothing and prints no new action: write
 the action by hand as the README describes, after exporting the task (Export-ScheduledTask) so it
 can be put back, and run the task once. Two things to know when you do:
-  * the wrapper parses the arguments and builds the command line again, so its text can differ in
-    quoting and spacing, which a program that reads its command line as text (cmd, a .cmd file,
-    wsl, a Cygwin or MSYS shell) can see; put such a command in a .cmd file and run the file;
+  * the wrapper hands the command the text of its arguments as it was given, spacing and quotes
+    included, and writes the program name again in quotes; if it cannot find the command in its
+    own command line, or the program name holds a quote character, it quotes the arguments
+    again from the parsed list, which a program that reads its command line as text (cmd, a
+    .cmd file, wsl, a Cygwin or MSYS shell) can see;
   * the wrapper puts the command in a job that Windows closes when the wrapper process ends,
     and closing it ends the processes in that job, so a task whose command is meant to leave
     a process running, such as a launcher that starts a daemon, must stay as it is. A process
