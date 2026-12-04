@@ -170,8 +170,9 @@ one. What to watch for:
   full path.
 - A 32-bit `pythonw.exe` sees `System32` as `SysWOW64`. Use a 64-bit one.
 - A program path that holds a space must be in quotes. Without them the wrapper takes the first
-  word as the program, finds no such file and ends with result 1; Task Scheduler shows only that
-  number, since `pythonw.exe` has nowhere to print the error.
+  word as the program. Usually no such file exists and it ends with result 1 (Task Scheduler shows
+  only that number, since `pythonw.exe` has nowhere to print the error); if a file of that name
+  does exist, that file is run instead.
 - The wrapper hands the command the text of its arguments as it was given, spacing and quotes
   included, so a line written for `cmd.exe` keeps its quoting (`tests/test_backup_run_hidden.py`).
   The program name is written again, in quotes, so Windows runs that file and never the name
