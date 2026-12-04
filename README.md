@@ -169,11 +169,13 @@ one. What to watch for:
   before `System32` and `PATH`, so `powershell.exe` could turn out to be another file; hence the
   full path.
 - A 32-bit `pythonw.exe` sees `System32` as `SysWOW64`. Use a 64-bit one.
-- The wrapper parses the arguments and builds the command line again, so its text can differ in
-  quoting and spacing. Most programs read their arguments the same either way. One that reads its
-  command line as text (`cmd.exe`, a `.cmd` file, `wsl.exe`, a Cygwin or MSYS shell) can behave
-  differently when the arguments hold quotes, `%`, tabs, runs of spaces or `& | < > ^`: put such a
-  command in a `.cmd` file and run the file.
+- The wrapper hands the command the text of its arguments as it was given, spacing and quotes
+  included, so a line written for `cmd.exe` keeps its quoting (`tests/test_backup_run_hidden.py`).
+  The program name is written again, in quotes, so Windows runs that file and never the name
+  joined to the word after it. If the wrapper cannot find the command in its own command line, or
+  the program name holds a quote character, it quotes the arguments again from the parsed list; a
+  program that reads its command line as text (`cmd.exe`, a `.cmd` file, `wsl.exe`, a Cygwin or
+  MSYS shell) can then see a difference in quotes, tabs and runs of spaces.
 - The wrapper puts the command in a job that Windows closes when the wrapper process ends, and
   closing it ends the processes in that job (`tests/test_backup_run_hidden.py`). So do not move a
   task whose command is meant to leave a process running, such as a `pm2 resurrect` at logon: that

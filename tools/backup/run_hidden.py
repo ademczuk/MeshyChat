@@ -29,6 +29,23 @@ launcher that starts a daemon (pm2 resurrect at logon): that process ends with t
 
 The child's stdin is empty and its output is discarded, unless --log FILE is given, in which case
 stdout and stderr are appended to FILE. The exit code is the child's; 2 is a usage error here.
+
+On Windows a program gets its arguments as one line of text, and some read that text themselves
+(cmd.exe, a .cmd file, wsl.exe, a Cygwin or MSYS shell). Started as a script, this file hands the
+command the text after PROGRAM exactly as it was given here, spacing and quotes included. PROGRAM
+itself is written again, in quotes: Windows, given a name without quotes that it cannot
+find, tries the name joined to the words after it ("C:\\x\\tool next.exe" for C:\\x\\tool next), and
+which file that is would depend on the spacing of the arguments. To find the command in its own
+command line the wrapper uses the rules Python's start-up used, and checks that what it found
+parses to the very arguments Python handed it. When it does not, when PROGRAM's name holds a quote
+character, or when main() is called with a list by a program that imports this file, the
+arguments are quoted again from the parsed list.
+
+What is kept is the text after PROGRAM, and only when the wrapper takes that way; PROGRAM is
+written again either way. The command reads the line by its own rules, which need not be
+Python's: a program built on an old C runtime ends a quoted argument at "" where Python reads
+one quote, and cmd.exe has rules of its own. Such a program can read other arguments from the
+kept text than the list form would have given it.
 """
 import contextlib
 import os
@@ -78,7 +95,73 @@ def _end_with_this_process(proc):
     return job
 
 
-def main(argv):
+def _argument_spans(line):
+    """(start, end, value) of each argument in a Windows command line, by the C runtime's rules.
+
+    The first one is the program name: a quote switches quoting on or off and nothing escapes it.
+    In the others 2n backslashes before a quote give n backslashes and the quote switches quoting,
+    2n+1 give n backslashes and a quote character, and inside quotes two quotes give one.
+    """
+    spans, i, n = [], 0, len(line)
+    start, quoted, value = i, False, []
+    while i < n and (quoted or line[i] not in " \t"):
+        if line[i] == '"':
+            quoted = not quoted
+        else:
+            value.append(line[i])
+        i += 1
+    spans.append((start, i, "".join(value)))
+    while True:
+        while i < n and line[i] in " \t":
+            i += 1
+        if i >= n:
+            return spans
+        start, quoted, value = i, False, []
+        while i < n and (quoted or line[i] not in " \t"):
+            slashes = 0
+            while i < n and line[i] == "\\":
+                slashes, i = slashes + 1, i + 1
+            if i < n and line[i] == '"':
+                value.append("\\" * (slashes // 2))
+                if slashes % 2:
+                    value.append('"')
+                elif quoted and line[i + 1:i + 2] == '"':
+                    value.append('"')
+                    i += 1
+                else:
+                    quoted = not quoted
+                i += 1
+            else:
+                value.append("\\" * slashes)
+                if not slashes:
+                    value.append(line[i])
+                    i += 1
+        spans.append((start, i, "".join(value)))
+
+
+def _text_after_program(command):
+    """This process's command line from the end of the command's program name on, unchanged.
+
+    command is the parsed command (program and arguments), the last items of sys.argv. None off
+    Windows, and whenever the last arguments of the command line read here do not parse to
+    exactly that command: then nothing is known about where the command begins in it.
+    """
+    if os.name != "nt" or not command:
+        return None
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetCommandLineW.restype = ctypes.c_wchar_p
+    line = kernel32.GetCommandLineW()
+    if not line:
+        return None
+    spans = _argument_spans(line)
+    first = len(spans) - len(command)
+    if [value for _start, _end, value in spans[first:]] != list(command):
+        return None
+    return line[spans[first][1]:]
+
+
+def main(argv, as_script=False):
     log = None
     if argv[:1] == ["--log"]:
         if len(argv) < 2:
@@ -88,7 +171,12 @@ def main(argv):
         return 2
     with (open(log, "ab") if log is not None else contextlib.nullcontext()) as out:
         sink = subprocess.DEVNULL if out is None else out
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=sink,
+        rest = _text_after_program(argv) if as_script else None
+        if rest is None or '"' in argv[0]:              # a quote in the name would end the quotes early
+            command = argv
+        else:
+            command = '"%s"%s' % (argv[0], rest)       # in quotes: Windows runs PROGRAM, not PROGRAM plus a word
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=sink,
                                 stderr=subprocess.DEVNULL if out is None else subprocess.STDOUT,
                                 creationflags=NO_WINDOW)
         job = _end_with_this_process(proc)
@@ -100,4 +188,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], as_script=True))
