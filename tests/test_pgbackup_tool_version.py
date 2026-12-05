@@ -5,6 +5,7 @@ Run:  .venv/Scripts/python.exe -m pytest tests/test_pgbackup_tool_version.py -q
 """
 from __future__ import annotations
 
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -42,9 +43,10 @@ class _Conn:
         return types.SimpleNamespace(fetchone=lambda: (str(self.num),))
 
 
-def _tool(monkeypatch, line):
+def _tool(monkeypatch, line, returncode=0, stderr=""):
+    # the real return type, so a field the code reads (returncode) can't be missing from the stand-in
     monkeypatch.setattr(pgbackup, "subprocess", types.SimpleNamespace(
-        run=lambda *a, **k: types.SimpleNamespace(stdout=line + "\n", stderr="")))
+        run=lambda args, **k: subprocess.CompletedProcess(args, returncode, line + "\n" if line else "", stderr)))
 
 
 def test_a_packager_note_no_longer_refuses_a_current_pg_dump(monkeypatch):
@@ -56,3 +58,15 @@ def test_an_older_pg_dump_is_still_refused(monkeypatch):
     _tool(monkeypatch, "pg_dump (PostgreSQL) 16.4 (Homebrew)")
     with pytest.raises(pgbackup.Refused, match="older than the server"):
         pgbackup._check_tool_version("pg_dump", _Conn(170004))
+
+
+@pytest.mark.parametrize("stdout, stderr, reason", [
+    ("", "PostgreSQL version 17 is not installed\n", "is not installed"),   # a wrapper's error, not a version
+    ("pg_dump (PostgreSQL) 17.2\n", "warning: cannot load libpq\n", "cannot load libpq"),
+], ids=["wrapper-error", "version-but-failed"])
+def test_a_failed_version_probe_is_refused_even_when_it_prints_a_number(monkeypatch, stdout, stderr, reason):
+    _tool(monkeypatch, stdout.strip(), returncode=1, stderr=stderr)
+    with pytest.raises(pgbackup.Refused, match=r"--version failed \(exit 1\)") as e:
+        pgbackup._check_tool_version("pg_dump", _Conn(170004))
+    assert e.value.code == 3
+    assert reason in str(e.value), "the refusal must carry the tool's own reason, from stderr too"
