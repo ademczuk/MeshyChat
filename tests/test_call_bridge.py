@@ -653,7 +653,10 @@ async def test_a_presence_row_is_written_only_once_the_call_bridge_is_listening(
     try:
         early, early_id = await _connect(peer["peer_id"])
         socks.append(early)
-        assert gate.entered.is_set(), "control: the bridge was started and is held"
+        # The bridge's listener thread reaches the held recovery sweep a moment AFTER the connect returns; on a loaded
+        # machine the immediate is_set() was False (a full run failed there on this control). Wait for it (the
+        # gate's own bounded wait); a bridge that never starts or is never held still fails this control.
+        assert await gate.wait_entered(), "control: the bridge was started and is held"
         assert bridge.is_listening() is False
         assert _rows(owner, early_id) == {}, "a row was written before the bridge listened"
 
