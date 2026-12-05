@@ -489,3 +489,24 @@ def test_an_active_ask_is_listed_apart_and_a_row_without_a_state_stays_owed():
     assert "replied in thread, not linked (read each; reply or --closes it, oldest first) 1:" in out
     line = next(ln for ln in out.splitlines() if ln.startswith("  msg/8-uxxx-h"))
     assert ", active, " in line and line.endswith("MERGED), close with --closes msg/8-uxxx-h?"), line
+
+
+def test_gh_runs_with_no_console_window(monkeypatch):
+    """The resume brief runs from a session hook, often under pythonw.exe (no console). A console program
+    started from there without CREATE_NO_WINDOW gets its own visible window, which flashed on every session
+    start. gh_json must pass the flag on Windows, and 0 (no flag) elsewhere."""
+    import os
+    seen = {}
+
+    class Done:
+        returncode, stdout, stderr = 0, "[]", ""
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["kw"] = cmd, kw
+        return Done()
+
+    monkeypatch.setattr(rb.subprocess, "run", fake_run)
+    assert rb.gh_json(["pr", "list"]) == []
+    assert seen["cmd"][:3] == ["gh", "pr", "list"]
+    assert "creationflags" in seen["kw"], "gh started without creationflags: a visible console under pythonw"
+    assert seen["kw"]["creationflags"] == (0x08000000 if os.name == "nt" else 0)
