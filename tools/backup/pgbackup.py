@@ -52,11 +52,18 @@ def _major(version_text: str) -> int:
     return int(m.group(1))
 
 
+def _tool_major(version_text: str) -> int:
+    """The major version a PostgreSQL tool reports. "pg_dump (PostgreSQL) 17.2 (Homebrew)" ends in a packager's
+    note, so the number is read after "(PostgreSQL)" when that is there, and from the first number otherwise."""
+    m = re.search(r"\(PostgreSQL\)\s+(\d+)", version_text)
+    return int(m.group(1)) if m else _major(version_text)
+
+
 def _check_tool_version(tool: str, conn) -> str:
     out = subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=30)
     text = (out.stdout or out.stderr).strip()
     server = int(conn.execute("SHOW server_version_num").fetchone()[0]) // 10000
-    if _major(text.rsplit(" ", 1)[-1]) < server:
+    if _tool_major(text) < server:
         raise Refused(3, f"{text} is older than the server (major {server}); a dump from an "
                          "older pg_dump is not guaranteed to restore")
     return text
