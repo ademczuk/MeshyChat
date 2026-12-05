@@ -395,9 +395,13 @@ def test_real_the_process_scan_finds_the_session_and_never_itself(pb, monkeypatc
     p = subprocess.Popen([BASE_PY, '-c', 'import time; time.sleep(60)', token])
     try:
         time.sleep(1)
-        # without psutil the CIM fallback cannot read some node command lines on HQB, so the strict names are
-        # left out here; the kimi delivery itself refuses to start without psutil (next test)
-        strict = postbox_os.SCAN_STRICT_NAMES if use_psutil else ()
+        # this scans the REAL process table, so the strict names are left out for both params: any node.exe whose
+        # command line this user cannot read (an elevated process, e.g. one a logon task started) would make the
+        # scan refuse, and the test would then measure the box, not the code (seen on one workstation: 3 of 3 red
+        # on main after a restart). The refusal on an unreadable node line is covered with a fake psutil in
+        # test_an_unreadable_node_command_line_refuses_but_another_name_does_not; the kimi delivery itself refuses
+        # to start without psutil (test_kimi_delivery_needs_psutil)
+        strict = ()
         assert [pid for pid, _ in postbox_os.processes_naming(token, strict_names=strict)] == [p.pid]
     finally:
         p.kill(); p.wait(timeout=10)
