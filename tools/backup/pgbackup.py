@@ -62,6 +62,11 @@ def _tool_major(version_text: str) -> int:
 def _check_tool_version(tool: str, conn) -> str:
     out = subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=30)
     text = (out.stdout or out.stderr).strip()
+    if out.returncode != 0:
+        # A failed probe can still print a number: a wrapper's "PostgreSQL version 17 is not installed" would read
+        # as major 17. Only a probe that succeeded says which pg_dump will run.
+        said = " | ".join(s.strip() for s in (out.stdout, out.stderr) if s and s.strip())  # both: stderr has the reason
+        raise Refused(3, f"{tool} --version failed (exit {out.returncode}): {said or 'no output'}")
     server = int(conn.execute("SHOW server_version_num").fetchone()[0]) // 10000
     if _tool_major(text) < server:
         raise Refused(3, f"{text} is older than the server (major {server}); a dump from an "
