@@ -440,6 +440,19 @@ def _record(code: str):
         assert leases.record_code_hash(c, SWEEP, code)
 
 
+def _health_with_the_worker_read(attempts=3):
+    """/v1/health, asked again (at most `attempts` times) while the worker-code read came back null. That read runs under
+    the 2 s probe deadline (HEALTH_DEADLINE); on a loaded gate box it timed out (gate fg674b: status 'degraded' and the
+    fingerprint fields None). A null that PERSISTS across every try still fails the caller's assertions on the body."""
+    for _ in range(attempts):
+        resp = Client().get("/v1/health")
+        body = resp.json()
+        if body.get("worker_code_sha256") is not None:
+            break
+        time.sleep(0.5)
+    return resp, body
+
+
 def test_4a_health_keeps_the_code_fingerprint_fields_after_w1_boot():
     from django.conf import settings
 
@@ -448,8 +461,7 @@ def test_4a_health_keeps_the_code_fingerprint_fields_after_w1_boot():
     assert not getattr(settings, "MESHY_CAPABILITIES", False), "tokens are off by default"
     assert u.HEALTH_DEADLINE == u.PROBE_TIMEOUT, "F17's deadline"
     running = _worker_ticked()
-    resp = Client().get("/v1/health")
-    body = resp.json()
+    resp, body = _health_with_the_worker_read()
     assert list(body) == HEALTH_KEYS, list(body)
     assert (body["code_sha256"], body["worker_code_sha256"], body["worker_code_stale"]) == (
         running, running, False), body
@@ -457,7 +469,7 @@ def test_4a_health_keeps_the_code_fingerprint_fields_after_w1_boot():
     try:
         # CONTROL: a worker on other code reads stale, and the status code does not move.
         _record("0" * 64)
-        stale = Client().get("/v1/health")
+        stale, _stale_body = _health_with_the_worker_read()
         assert stale.status_code == code
         assert (stale.json()["worker_code_sha256"], stale.json()["worker_code_stale"]) == (
             "0" * 64, True)

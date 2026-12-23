@@ -81,7 +81,10 @@ the rerank result itself (providers.Reranked.ran), never from the request.
 from __future__ import annotations
 
 import dataclasses
+import heapq
+import itertools
 import logging
+import sys
 import threading
 import time
 
@@ -125,15 +128,72 @@ EXAMINE_MAX = 2000
 #: nothing from that arm; 1 / (60 + 2000) is under 4% of a top-ranked contribution.
 ARM_DEPTH = EXAMINE_MAX
 MAX_QUERY_CHARS = 2000
-#: The vector ceiling (B8). ~300 MB of float32 at 768-d. A setting can lower it. The
-#: lexical index is bounded by the same number of documents.
-DEFAULT_CEILING = 100_000
+#: The vector ceiling (B8), per (space, namespace), newest kept. MESHY_SEMANTIC_MAX_VECTORS overrides it. The lexical
+#: index is bounded by the same number of documents. Raised from 100,000 on 2 Dec 2026: the HQD mail index held 96,791
+#: documents, growing about 1,570 a day. The whole index (vectors plus lexical) costs an estimated 14-19 KB of process
+#: memory per document at a 512-d resident view, so 25,000 more is about +0.35-0.5 GB, added as mail arrives.
+DEFAULT_CEILING = 125_000
 #: Re-read window behind the index watermark, for vectors committed late.
 OVERLAP_S = 60
 #: How often the index is reconciled with the table: deleted rows dropped, missing or changed rows loaded by id (a full reload until 29 Oct 2026).
 FULL_RELOAD_S = 600
 #: Coverage is one pass over the namespace; it is held this long and dated (B5).
 COVERAGE_TTL_S = 15.0
+
+#: A FULL reload builds a second buffer beside the one still serving and decodes every row before the swap (the log
+#: line below says so), so on a box short of memory it is what pushes it under: a working-set rise of about 0.6 GB
+#: was measured on HQD on 21 Nov 2026 around five mail searches (a timing match, not a proof). Below this many MiB of
+#: AVAILABLE physical memory (Windows GlobalMemoryStatusEx, Linux MemAvailable) a full reload of an index that is ALREADY
+#: loaded is skipped and the loaded index keeps serving, staler by the skipped minutes. 0 or unset: off, which is the
+#: default, so nothing changes until the operator sets it. The FIRST load (nothing loaded yet) is never skipped. Only the
+#: MAIL index follows this rule (index_for sets skips_reload_when_short). Graph search's indexes always reload.
+RELOAD_MIN_AVAILABLE_ENV = "MESHY_SEMANTIC_RELOAD_MIN_AVAILABLE_MB"
+RELOAD_SKIP_LOG_EVERY_S = 600
+#: After a skipped full load, a refresh of that index reads nothing at all until this many seconds have passed. While
+#: memory stays short, every refresh would otherwise read the whole id and timestamp list again only to skip once more
+#: (Codex on #673).
+RELOAD_RETRY_S = 60
+#: What VectorIndex.refresh() returns. SKIPPED_SHORT_OF_MEMORY: a full load it needed was skipped, or is waiting for
+#: RELOAD_RETRY_S after one, so the loaded index keeps serving and is stale. A caller that moves a watermark over what
+#: the index holds (apps/meshsem/related.py) must not move it then (Codex on #673). BUSY: another refresh was running
+#: (wait=False only), and the last load serves.
+REFRESHED, BUSY, SKIPPED_SHORT_OF_MEMORY = "refreshed", "busy", "skipped_short_of_memory"
+
+
+def available_memory_mb() -> float | None:
+    """Available physical memory in MiB (2**20 bytes; the setting's name says MB, kept for compatibility), or None when
+    it cannot be read (no guard then). Both platforms' numbers are converted to MiB (Codex on #673)."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MemoryStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            status = _MemoryStatus()
+            status.dwLength = ctypes.sizeof(status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return status.ullAvailPhys / 2**20
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError, AttributeError, IndexError):
+        return None
+    return None
+
+
+def _reload_min_available_mb() -> int:
+    raw = env.setting(RELOAD_MIN_AVAILABLE_ENV, RELOAD_MIN_AVAILABLE_ENV, default=0)
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
 
 
 def exact_passage_on() -> bool:
@@ -160,6 +220,25 @@ def _ceiling() -> int:
 #: stored edge or a threshold sees is full width, and only the arm's order past N comes from the view. Unset (the
 #: default): the full width, and today's code path, byte for byte and with no extra read.
 DEFAULT_RESCORE_DEPTH = 256
+
+
+#: From this share of the ceiling on, a refresh says so in the log, at most once in NEAR_LOG_EVERY_S per index. At the
+#: ceiling the oldest messages quietly leave search (_apply), so someone has to hear of it while there is still room.
+NEAR_CEILING = 0.9
+NEAR_LOG_EVERY_S = 6 * 3600
+
+
+def _warn_near_ceiling(idx, ceiling: int) -> None:
+    """One WARNING from NEAR_CEILING of the ceiling on. Once over it the line says what is happening, not what may."""
+    if idx.n < NEAR_CEILING * ceiling:
+        return
+    now = time.monotonic()
+    if idx._near_logged_mono is not None and now - idx._near_logged_mono < NEAR_LOG_EVERY_S:
+        return
+    idx._near_logged_mono = now
+    log.warning("INDEX NEAR ITS CEILING %s/%s: %d of %d (%d%%)%s; MESHY_SEMANTIC_MAX_VECTORS raises it, at a cost in memory",
+                idx.space.name, idx.namespace, idx.n, ceiling, round(100 * idx.n / ceiling),
+                ": the oldest rows are leaving search" if idx.over_ceiling else "")
 
 
 def _whole(raw) -> int | None:
@@ -274,11 +353,23 @@ class VectorIndex:
     _ID_SQL = "src_id::text"
     _CHUNK_FILTER = "AND chunk_no = 0 "
 
-    def __init__(self, space: spaces.Space, namespace: str = MESH_CHAT_NAMESPACE, *, resident: int | None = None):
+    #: Whether RELOAD_MIN_AVAILABLE_ENV applies to this index. Off unless the caller asks for it: a subclass
+    #: (graphsearch.ChunkIndex) shares refresh(), and must not inherit a rule meant for mail (Codex on #673).
+    skips_reload_when_short = False
+    #: When this index last said it skipped a reload. Kept on the index, so forget() starts it again.
+    _skip_logged_mono: float | None = None
+    #: After a skip, no read before this time (RELOAD_RETRY_S). None when the last refresh did not skip.
+    _retry_after_mono: float | None = None
+    #: When this index last said it is near its ceiling (_warn_near_ceiling).
+    _near_logged_mono: float | None = None
+
+    def __init__(self, space: spaces.Space, namespace: str = MESH_CHAT_NAMESPACE, *, resident: int | None = None,
+                 skips_reload_when_short: bool = False):
         if resident is not None and resident != space.dims and resident not in space.views:
             raise ValueError(f"{space.name} declares no {resident}-d view (views: {list(space.views)})")
         self.space = space
         self.namespace = namespace
+        self.skips_reload_when_short = skips_reload_when_short
         #: The width held in memory: the space's own, or one of its declared views (resident_dims). A view
         #: reads only that many floats of each stored vector (sliced in SQL) and only picks candidates.
         self.resident = space.dims if resident is None else resident
@@ -290,6 +381,22 @@ class VectorIndex:
         #: apply rows already read and decoded, or to swap in a fully built load.
         self._refresh_lock = threading.Lock()
         self._reset()
+
+    def _skip_reload_for_memory(self) -> bool:
+        """True when a full reload of this already-loaded index should be skipped for lack of memory (and says so, at
+        most once per RELOAD_SKIP_LOG_EVERY_S for this index)."""
+        floor = _reload_min_available_mb() if self.skips_reload_when_short else 0
+        if floor <= 0:
+            return False
+        available = available_memory_mb()
+        if available is None or available >= floor:
+            return False
+        now = time.monotonic()
+        if self._skip_logged_mono is None or now - self._skip_logged_mono >= RELOAD_SKIP_LOG_EVERY_S:
+            self._skip_logged_mono = now
+            log.warning("vector full load %s/%s SKIPPED: %.0f MiB available is under %s=%d MiB; the loaded index keeps serving",
+                        self.space.name, self.namespace, available, RELOAD_MIN_AVAILABLE_ENV, floor)
+        return True
 
     def _blank(self) -> "VectorIndex":
         """An empty index of the same kind, space, namespace and width, for a full load built off to the side."""
@@ -309,7 +416,9 @@ class VectorIndex:
         self.loaded_mono: float | None = None
         self.over_ceiling = False
 
-    def _put(self, src_id: str, vec: np.ndarray, stamp=None) -> None:
+    def _put(self, src_id: str, vec: np.ndarray, stamp=None, place: int | None = None) -> None:
+        """Add or replace one entry. `place`: a new entry takes over this row, and the entry that had it leaves the
+        index (the ceiling's eviction: no copy and no reload of the rest)."""
         norm = float(np.linalg.norm(vec))
         if norm == 0.0 or not np.isfinite(norm):
             return                      # the job refuses these; never divide by zero here
@@ -319,6 +428,13 @@ class VectorIndex:
         if i is not None:
             self.buf[i] = unit
             return
+        if place is not None:
+            gone = self.ids[place]
+            del self.pos[gone]
+            self.stamps.pop(gone, None)
+            self.ids[place], self.pos[src_id] = src_id, place
+            self.buf[place] = unit
+            return
         if self.n == self.buf.shape[0]:
             grown = np.zeros((max(1024, self.n * 2), self.resident), dtype=np.float32)
             grown[:self.n] = self.buf[:self.n]
@@ -327,6 +443,30 @@ class VectorIndex:
         self.pos[src_id] = self.n
         self.ids.append(src_id)
         self.n += 1
+
+    def _apply(self, decoded, ceiling: int) -> None:
+        """An incremental step's rows; the caller holds `lock`. Entries already held are replaced first. Past the
+        ceiling the index then keeps the newest of what it holds and what came, by (embedded_at, src_id), the full load's
+        order: a new entry takes the place of the oldest held one, and a row older than everything held (the overlap
+        window reads again what was just evicted) does not come in. Until 15 Dec 2026 a new row past the ceiling forced a FULL load: at the ceiling that is
+        every new message, with every vector read again and both buffers held."""
+        fresh = [(r, vec) for r, vec in decoded if str(r["src_id"]) not in self.pos]
+        for r, vec in decoded:
+            if str(r["src_id"]) in self.pos:
+                self._put(str(r["src_id"]), vec, r["embedded_at"])
+        over = min(len(fresh), max(0, self.n + len(fresh) - ceiling))
+        places = []
+        if over:
+            pairs = itertools.chain(self.stamps.items(), ((str(r["src_id"]), r["embedded_at"]) for r, _vec in fresh))
+            go = {s for s, _at in heapq.nsmallest(over, pairs, key=lambda kv: (kv[1], kv[0]))}
+            places = [self.pos[s] for s in go if s in self.pos]
+            fresh = [(r, vec) for r, vec in fresh if str(r["src_id"]) not in go]
+            self.over_ceiling = True
+        room = len(fresh) - len(places)
+        for k, (r, vec) in enumerate(fresh):
+            self._put(str(r["src_id"]), vec, r["embedded_at"], place=None if k < room else places[k - room])
+        for r, _vec in decoded:
+            self._mark(r)
 
     def _mark(self, row) -> None:
         mark = (row["embedded_at"], str(row["src_id"]))
@@ -338,26 +478,27 @@ class VectorIndex:
         the live (id, embedded_at) pairs; drop what is gone; load by id what is missing or whose
         embedded_at differs from the loaded one (a row committed more than OVERLAP_S late, or a
         late-committed update: the full reload was the only thing that reached those, pxx
-        P2-2). False, for the full load, when the index is over its ceiling (the full load keeps
-        the newest `ceiling` and refills after deletes, P2-1) or the loads would pass it.
+        P2-2). Past the ceiling, "live" is the NEWEST `ceiling` pairs, the set a full load would keep: so
+        older rows come back after deletes (P2-1) with no full load (15 Dec 2026; until then an index over
+        its ceiling answered False here and was read again whole every FULL_RELOAD_S). Always True now; the
+        caller still takes False as "load in full".
 
         Why: the full reload re-read every vector (about 150 MB at 50,000 rows of 768-d, into a
         buffer regrown by doubling) inside a search request, and on HQD it coincided with
         production livez timeouts while the box was paging (28-29 Oct 2026). On local PG16 at
         50,000 rows the id read took 0.05 s against 1.35 s for the reload (pxx)."""
-        if self.over_ceiling:
-            return False
         # Reads and decoding first, with no lock: only refresh (single-flight) changes ids, pos and stamps, so
         # reading them here is safe while rank() runs. The changes are then applied under `lock` in one step.
         cur.execute(f"SELECT {self._ID_SQL} AS src_id, embedded_at FROM mesh_embeddings "
                     f"WHERE space = %s AND namespace = %s {self._CHUNK_FILTER}AND dims = %s",
                     (self.space.name, self.namespace, self.space.dims))
         live = {str(r["src_id"]): r["embedded_at"] for r in cur.fetchall()}
+        over = len(live) > ceiling
+        if over:
+            live = dict(heapq.nlargest(ceiling, live.items(), key=lambda kv: (kv[1], kv[0])))
         keep = [i for i in range(self.n) if self.ids[i] in live]
         # A dropped row is not in `live`, so `want` is the same computed before or after the drop.
         want = [s for s, at in live.items() if s not in self.pos or self.stamps.get(s) != at]
-        if len(keep) + sum(1 for s in want if s not in self.pos) > ceiling:
-            return False
         loaded = []
         if want:
             cur.execute(f"SELECT {self._ID_SQL} AS src_id, {self._vec_sql}, embedded_at FROM mesh_embeddings "
@@ -379,37 +520,42 @@ class VectorIndex:
             for r, vec in loaded:
                 self._put(str(r["src_id"]), vec, r["embedded_at"])
                 self._mark(r)
+            self.over_ceiling = over
             self.loaded_mono = time.monotonic()
         return True
 
-    def refresh(self, conn, *, ceiling: int, wait: bool = False) -> None:
+    def refresh(self, conn, *, ceiling: int, wait: bool = False) -> str:
         """Bring the index up to date. `conn` must be inside server_internal.
 
         Incremental by default: re-read the OVERLAP window behind the watermark and
         replace by src_id. Once older than FULL_RELOAD_S it is first RECONCILED with the
         table (_reconcile: drop the deleted, load the missing and the changed by id; until
-        29 Oct 2026 this was a full reload of every vector). Full when the index is new,
-        over its ceiling, or when new rows would push it over (a full load keeps the NEWEST
-        `ceiling`).
+        29 Oct 2026 this was a full reload of every vector). At the ceiling the oldest entries
+        give way to the new ones in place (_apply). Full when the index is new, or when one step
+        brings more new rows than the ceiling (a full load keeps the NEWEST `ceiling`).
 
         NO LOCK ACROSS A READ (13 Nov 2026, pxx): refresh is single-flight. `wait=False` (requests): if a
         refresh is running, return at once and serve the last load, or raise lexical.IndexWarming when there is
         none yet; `wait=True` (background jobs) queues. Every database read and decode runs with no lock; a full
         load is built in a separate index and swapped in; an incremental or reconcile step applies its rows under
         `lock` in one step.
+
+        Returns REFRESHED, BUSY or SKIPPED_SHORT_OF_MEMORY (see their comment).
         """
         if not self._refresh_lock.acquire(blocking=wait):
             if self.loaded_mono is None:
                 raise lexical.IndexWarming(f"vector index {self.space.name}/{self.namespace} is being built")
-            return
+            return BUSY
         try:
-            self._refresh_unlocked(conn, ceiling=ceiling)
+            return self._refresh_unlocked(conn, ceiling=ceiling)
         finally:
             self._refresh_lock.release()
 
-    def _refresh_unlocked(self, conn, *, ceiling: int) -> None:
+    def _refresh_unlocked(self, conn, *, ceiling: int) -> str:
         """refresh()'s policy; the caller holds `_refresh_lock`."""
         t0 = time.monotonic()
+        if self.loaded_mono is not None and self._retry_after_mono is not None and t0 < self._retry_after_mono:
+            return SKIPPED_SHORT_OF_MEMORY                 # no read at all until the retry time (Codex on #673)
         full = None
         with conn.cursor(row_factory=dict_row) as cur:
             rows = None
@@ -430,9 +576,16 @@ class VectorIndex:
                              OVERLAP_S))
                 rows = cur.fetchall()
                 fresh = sum(1 for r in rows if str(r["src_id"]) not in self.pos)
-                if self.n + fresh > ceiling:
+                if fresh > ceiling:                        # more new rows than the index holds: nothing to keep
                     rows = None
             if rows is None:
+                if self.loaded_mono is not None and self._skip_reload_for_memory():
+                    self._retry_after_mono = time.monotonic() + RELOAD_RETRY_S
+                    return SKIPPED_SHORT_OF_MEMORY         # short of memory: the loaded index keeps serving, stale
+                log.info("vector full load %s/%s starting: %s MiB available, floor %d MiB (both buffers are held while it "
+                         "is built)", self.space.name, self.namespace,
+                         "?" if (avail := available_memory_mb()) is None else f"{avail:.0f}",
+                         _reload_min_available_mb() if self.skips_reload_when_short else 0)
                 # The full load: its one statement runs under fullload.FULL_LOAD_TIMEOUT_MS, not the request's 30 s.
                 rows = fullload.fetch_all(
                     cur, f"SELECT {self._ID_SQL} AS src_id, {self._vec_sql}, embedded_at FROM mesh_embeddings "
@@ -457,18 +610,19 @@ class VectorIndex:
                 for name in ("buf", "n", "ids", "pos", "stamps", "watermark", "loaded_mono", "over_ceiling"):
                     setattr(self, name, getattr(full, name))
             # While the new load was built, both buffers were held: the price of serving during a full load.
-            log.info("vector full load %s/%s swapped in: %d rows, buffer %.0f MB (the old one, %.0f MB, served "
+            log.info("vector full load %s/%s swapped in: %d rows, buffer %.0f MiB (the old one, %.0f MiB, served "
                      "meanwhile)", self.space.name, self.namespace, self.n, self.buf.nbytes / 2**20, old_mb)
         else:
             with self.lock:
-                for r, vec in decoded:
-                    self._put(str(r["src_id"]), vec, r["embedded_at"])
-                    self._mark(r)
+                self._apply(decoded, ceiling)
         took = time.monotonic() - t0
         if took >= lexical.SLOW_REFRESH_LOG_S:
             log.warning("vector refresh %s/%s slow: db read %.2fs, %d rows decoded and applied %.2fs (%s)",
                         self.space.name, self.namespace, t1 - t0, len(rows), time.monotonic() - t1,
                         "full load" if full is not None else "incremental")
+        self._retry_after_mono = None
+        _warn_near_ceiling(self, ceiling)
+        return REFRESHED
 
     def rank(self, query_unit: np.ndarray) -> tuple[list[str], np.ndarray]:
         """(src_ids best first, their cosines). Brute force over every cached vector. On a view, the query's first
@@ -521,7 +675,8 @@ def index_for(space: spaces.Space) -> VectorIndex:
         idx = _indexes.get(space.name)
         if idx is None:
             # The mail index alone takes a view (pxx's condition): graphsearch's chunk indexes keep the full width.
-            idx = _indexes[space.name] = VectorIndex(space, resident=resident_dims(space))
+            # It alone follows the low-memory reload rule, too.
+            idx = _indexes[space.name] = VectorIndex(space, resident=resident_dims(space), skips_reload_when_short=True)
         return idx
 
 
@@ -698,6 +853,13 @@ def _ranking_fields(arms: list[Arm] | None, *, reranked: bool) -> dict:
 
 # ------------------------------------------------------------------ candidates
 
+#: Never a redacted message (reviews of #753 and #754, 16 Dec 2026). memory.redact deletes the row's terms and vector, but
+#: the in-process indexes hold them until the next reconcile (FULL_RELOAD_S), and the tombstone is still the head: until
+#: then its key came back as a hit with an empty body, and took a place from a live message. The redaction RECORD decides,
+#: as in apps/mesh/graph.py (_ACTIVITY_NOT_REDACTED): a tag is the writer's to set and proves no redaction. Card and
+#: other graph searches need no such rule: a tombstone has no text, and graphsearch._lookup skips a row without text.
+_NOT_REDACTED = "AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rx WHERE rx.memory_id = sm.id)"
+
 _CANDIDATES = (
     "SELECT sm.id, sm.key, sm.version, sm.created_at, sm.author_label, "
     "  CASE WHEN jsonb_typeof(sm.value->'body') = 'string' THEN sm.value->>'body' END "
@@ -706,7 +868,7 @@ _CANDIDATES = (
     "     AND t.edge_type = 'in_thread' ORDER BY t.dst LIMIT 1) AS thread_id "
     "FROM shared_memory sm "
     "WHERE sm.id = ANY(%(ids)s::uuid[]) AND sm.is_head AND sm.namespace = %(ns)s "
-    "  AND sm.key LIKE 'msg/%%' AND (%(open)s OR sm.embed_policy = 'allowed')"
+    "  AND sm.key LIKE 'msg/%%' AND (%(open)s OR sm.embed_policy = 'allowed') " + _NOT_REDACTED
 )
 
 
@@ -785,7 +947,7 @@ def _pool(conn, fused: list[fusion.Fused], *, gate: bool, exclude_ids: set[str],
     or ranked nothing; a row both arms reserve counts under each).
 
     LIVE is what a hit may be: returned by _CANDIDATES (the head, in the namespace, past
-    the gate), not in `exclude_ids` and not in `exclude_thread`. Every walk skips a row
+    the gate, not redacted), not in `exclude_ids` and not in `exclude_thread`. Every walk skips a row
     that is not live, and it never counts toward a reservation.
 
     What that changes. A reserved row the fused top POOL already holds costs nothing; one

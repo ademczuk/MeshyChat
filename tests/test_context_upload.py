@@ -9,12 +9,15 @@ Each test is one rule of the ingest plan's step 3, and each "nothing happened" h
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -395,7 +398,9 @@ def test_the_status_carries_no_transcript_text_and_names_sources_by_src_only(tmp
         assert text not in out
     assert set(json.loads(out)) == {"status", "seat", "passes", "batches_committed", "items_committed",
                                     "last_manifest_key", "context_held", "accounting", "conflicts", "reason",
-                                    "f3_deferred", "visited"}
+                                    "f3_deferred", "source_modes", "visited", "shrunk"}
+    # `source_modes` is two counts and nothing else: how many sources ran with tool output, how many text-only (#768 (c))
+    assert json.loads(out)["source_modes"] == {"text_only": 1}
     # `visited` names sources by their place in --source, never by path (seat-handover item 1)
     assert json.loads(out)["visited"] == [{"source_index": 0, "batches": json.loads(out)["visited"][0]["batches"]}]
 
@@ -1570,3 +1575,321 @@ def test_persisted_holds_on_unvisited_sources_stay_visible_without_starving_acti
     r_clear = cu.run_pass(multi, server, now=LATER + timedelta(hours=4))
     assert r_clear.context_held == [] and json.loads(held_file.read_text()) == {}
 
+
+def test_lean_pass_trims_skips_the_repeat_and_floors_the_backfill(tmp_path, monkeypatch):
+    # oxxxxxx 93b254: the three lean rules through one real pass (tests/test_context_lean_upload.py pins each rule
+    # alone). LATER is 2026-10-10 12:00Z: a turn 98 hours earlier is past the 72-hour floor, one 2 hours earlier is not.
+    _admit_f3(monkeypatch)
+    old, new = "2026-10-06T10:00:00.000Z", "2026-10-10T10:00:00.000Z"
+    big = "r" * 20_000
+
+    def rec(kind, uuid, content, stamp):
+        return {"type": kind, "sessionId": "s-lean", "uuid": uuid, "timestamp": stamp,
+                "message": {"role": kind, "content": content}}
+
+    def bash(uuid, tool_id):
+        return rec("assistant", uuid, [{"type": "tool_use", "id": tool_id, "name": "Bash",
+                                        "input": {"command": "cat f"}}], new)
+
+    def out(uuid, tool_id):
+        return rec("user", uuid, [{"type": "tool_result", "tool_use_id": tool_id, "content": big}], new)
+
+    records = [rec("user", "u0", "four days ago", old), bash("a1", "T1"), out("u1", "T1"), bash("a2", "T2"),
+               out("u2", "T2"), rec("user", "u3", "now", new)]
+    rows = {}
+    for lean in (True, False):
+        src = tmp_path / ("lean" if lean else "plain") / "session.jsonl"
+        src.parent.mkdir()
+        _day_old(src, records)
+        server = Server()
+        config = cu.Config(seat=SEAT, dialect="claude", store_dir=src.parent / "store", sources=[str(src)], f3=True,
+                           lean=lean, max_backfill_h=72.0 if lean else 0.0)
+        report = cu.run_pass(config, server, now=LATER)
+        assert report.conflicts == [] and report.exit_code() == 0
+        rows[lean] = sorted(item_rows(server).values(), key=lambda v: v["ordinal"])
+    assert [v["item"] for v in rows[True]] == ["tool_exchange", "user_text"]   # no old turn, no repeat
+    assert [v["ordinal"] for v in rows[True]] == [0, 1]
+    result = json.loads(rows[True][0]["text"])["result"]
+    assert result.startswith("r" * 2048 + "\n[... ") and result.endswith(" ...]\n" + "r" * 1024)
+    assert "the whole result is 20000 bytes, sha256 %s" % hashlib.sha256(big.encode()).hexdigest() in result
+    # control: the same file without lean sends all four items and the results whole
+    assert [v["item"] for v in rows[False]] == ["user_text", "tool_exchange", "tool_exchange", "user_text"]
+    assert all(json.loads(v["text"])["result"] == big for v in rows[False] if v["item"] == "tool_exchange")
+
+
+# ---- free pages go back to the disk -----------------------------------------------------------------------------------
+
+def _store_files(tmp_path):
+    return sorted((tmp_path / "store").glob("*/store/incremental.sqlite"))
+
+
+def _bloat(db_path, blobs):
+    """Free pages as deleted read-back proofs leave them: `blobs` rows of 512 KiB written, then deleted."""
+    with closing(sqlite3.connect(db_path)) as db:
+        db.executemany("INSERT INTO outbox_evidence_v1 VALUES(?,?)",
+                       [("%064x" % n, b"x" * (512 * 1024)) for n in range(blobs)])
+        db.execute("DELETE FROM outbox_evidence_v1 WHERE digest IN (SELECT digest FROM outbox_evidence_v1 LIMIT ?)",
+                   (blobs,))
+        db.commit()
+
+
+def _rows(db_path):
+    with closing(sqlite3.connect(db_path)) as db:
+        return {t: sorted(db.execute("SELECT * FROM %s" % t).fetchall())
+                for t in ("format", "sources", "batches", "outbox_receipts_v1", "outbox_attempt_guards_v1",
+                          "outbox_omissions_v1")}
+
+
+_HOLDS_A_WRITE = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("BEGIN IMMEDIATE")
+sys.stdout.write("held\\n"); sys.stdout.flush()
+sys.stdin.readline()
+db.execute("ROLLBACK")
+"""
+
+#: A process that dies in the middle of a write: a small page cache, so SQLite has to sync its rollback journal and
+#: write changed pages into the file before any commit. What it leaves is a HOT journal that holds the old page 1.
+_DIES_IN_A_WRITE = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size=8")
+db.execute("BEGIN IMMEDIATE")
+db.executemany("INSERT INTO outbox_evidence_v1 VALUES(?,?)",
+               [("%064x" % (10**6 + n), b"y" * (512 * 1024)) for n in range(6)])
+sys.stdout.write("held\\n"); sys.stdout.flush()
+os._exit(0)
+"""
+
+
+def _other_process(code, db_path):
+    """Start `code` on `db_path` in a process of its own and wait until it says it holds its transaction."""
+    import subprocess
+    proc = subprocess.Popen([sys.executable, "-c", code, str(db_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True)
+    assert proc.stdout.readline().strip() == "held"
+    return proc
+
+
+def _two_uploaded(tmp_path, server):
+    paths = [tmp_path / "a.jsonl", tmp_path / "b.jsonl"]
+    for n, path in enumerate(paths):
+        three_turns(path, session="s-shrink-%d" % n)
+    both = cu.Config(seat=SEAT, dialect="codex", store_dir=tmp_path / "store", sources=[str(p) for p in paths])
+    first = cu.run_pass(both, server, now=LATER)
+    assert first.status() == "progressed"
+    return paths, both, _store_files(tmp_path)
+
+
+def test_a_drained_pass_shrinks_one_store_and_the_source_goes_on_where_it_stopped(tmp_path):
+    server = Server()
+    paths, both, (one, two) = _two_uploaded(tmp_path, server)
+    _bloat(one, 12)
+    _bloat(two, 20)
+    rows, sizes = [_rows(one), _rows(two)], [one.stat().st_size, two.stat().st_size]
+    report = cu.run_pass(both, server, now=LATER)
+    assert report.status() == "drained" and report.shrunk["failed"] == 0
+    assert report.shrunk["freed_bytes"] == sizes[1] - two.stat().st_size >= 20 * 512 * 1024, "the emptiest one"
+    assert one.stat().st_size == sizes[0], "one file per pass"
+    cu.run_pass(both, server, now=LATER)
+    assert one.stat().st_size < 1024 * 1024 and two.stat().st_size < 1024 * 1024
+    assert [_rows(one), _rows(two)] == rows, "a stored value changed"
+    assert cu.run_pass(both, server, now=LATER).shrunk is None, "nothing left to shrink"
+    sent = len(server.writes)
+    for path in paths:
+        write_lines(path, [user(7, "and one more")], mode="a")
+        idle(path)
+    after = cu.run_pass(both, server, now=LATER)
+    assert after.conflicts == [] and after.items_committed == 2, "only the new turn of each"
+    assert len(server.writes) == sent + 4 and len(item_rows(server)) == 8
+
+
+def test_a_pass_that_uploads_does_not_shrink(tmp_path):
+    server = Server()
+    paths, both, (one, _two) = _two_uploaded(tmp_path, server)
+    _bloat(one, 12)
+    before = one.stat().st_size
+    write_lines(paths[0], [user(7, "and one more")], mode="a")
+    idle(paths[0])
+    report = cu.run_pass(both, server, now=LATER)
+    assert report.status() == "progressed" and report.shrunk is None and one.stat().st_size >= before
+
+
+@pytest.mark.parametrize("free, size, wanted", [
+    (4 * 2**20, 16 * 2**20, True), (4 * 2**20 - 1, 5 * 2**20, False), (4 * 2**20, 16 * 2**20 + 4, False)],
+    ids=["at-both-limits", "too-few-bytes", "too-small-a-share"])
+def test_a_store_is_shrunk_only_when_enough_of_it_is_free(tmp_path, monkeypatch, free, size, wanted):
+    three_turns(tmp_path / "a.jsonl")
+    cu.run_pass(cfg(tmp_path, tmp_path / "a.jsonl"), Server(), now=LATER)
+    monkeypatch.setattr(cu, "_free_and_size", lambda _path: (free, size))
+    assert (cu.shrink_one(tmp_path / "store") is not None) is wanted
+
+
+def test_the_header_read_agrees_with_sqlite(tmp_path):
+    three_turns(tmp_path / "a.jsonl")
+    cu.run_pass(cfg(tmp_path, tmp_path / "a.jsonl"), Server(), now=LATER)
+    db_path, = _store_files(tmp_path)
+    _bloat(db_path, 3)
+    with closing(sqlite3.connect(db_path)) as db:
+        want = db.execute("PRAGMA freelist_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+    assert cu._free_and_size(db_path) == (want, db_path.stat().st_size) and want >= 3 * 512 * 1024
+    other = tmp_path / "other"
+    other.write_bytes(b"y" * 200)
+    assert cu._free_and_size(other) == (0, 0) == cu._free_and_size(tmp_path / "missing")
+
+
+def test_a_store_that_cannot_be_shrunk_is_counted_and_the_next_one_is_taken(tmp_path):
+    server = Server()
+    _paths, both, (one, two) = _two_uploaded(tmp_path, server)
+    _bloat(one, 12)
+    _bloat(two, 20)
+    sizes = [one.stat().st_size, two.stat().st_size]
+    holder = _other_process(_HOLDS_A_WRITE, two)            # ANOTHER PROCESS holds a write on the emptiest one, first
+    try:
+        assert cu.shrink_one(tmp_path / "store") == {"freed_bytes": sizes[0] - one.stat().st_size, "failed": 1}
+        assert cu.shrink_one(tmp_path / "store") == {"freed_bytes": 0, "failed": 1}
+    finally:
+        holder.stdin.write("go\n")
+        holder.stdin.flush()
+        assert holder.wait(timeout=30) == 0
+    assert one.stat().st_size < sizes[0] and two.stat().st_size == sizes[1]
+    report = cu.run_pass(both, server, now=LATER)
+    assert (report.status(), report.exit_code()) == ("drained", 0) and two.stat().st_size < sizes[1]
+
+
+def test_no_room_on_the_disk_leaves_the_store_as_it_is(tmp_path, monkeypatch):
+    three_turns(tmp_path / "a.jsonl")
+    cu.run_pass(cfg(tmp_path, tmp_path / "a.jsonl"), Server(), now=LATER)
+    db_path, = _store_files(tmp_path)
+    _bloat(db_path, 12)
+    size = db_path.stat().st_size
+    room = {"free": 2 * size - 1}
+    monkeypatch.setattr(cu.shutil, "disk_usage", lambda _path: SimpleNamespace(free=room["free"]))
+    assert cu.shrink_one(tmp_path / "store") == {"freed_bytes": 0, "failed": 1} and db_path.stat().st_size == size
+    room["free"] += 1
+    assert cu.shrink_one(tmp_path / "store")["freed_bytes"] > 0
+
+
+def _one_bloated(tmp_path, blobs=12):
+    three_turns(tmp_path / "a.jsonl")
+    cu.run_pass(cfg(tmp_path, tmp_path / "a.jsonl"), Server(), now=LATER)
+    db_path, = _store_files(tmp_path)
+    _bloat(db_path, blobs)
+    return db_path, db_path.stat().st_size
+
+
+def test_the_temp_directory_is_asked_for_room_too(tmp_path, monkeypatch):
+    """VACUUM writes its copy of the live pages to the temp directory, not beside the store (measured by the read of
+    b37dd7e5: 696 MB there next to 700 MB of journal). Room beside the store alone started a VACUUM that could not end."""
+    import tempfile
+    db_path, size = _one_bloated(tmp_path)
+    room = {"temp": size - 1}
+    monkeypatch.setattr(cu.shutil, "disk_usage", lambda path: SimpleNamespace(
+        free=room["temp"] if str(path) == tempfile.gettempdir() else 10**12))
+    assert cu.shrink_one(tmp_path / "store") == {"freed_bytes": 0, "failed": 1} and db_path.stat().st_size == size
+    assert not (db_path.parent / cu.SHRINK_MARK).exists(), "a shrink that never started leaves no marker"
+    room["temp"] += 1
+    assert cu.shrink_one(tmp_path / "store")["freed_bytes"] > 0, "CONTROL: with room for the copy it runs"
+
+
+def test_a_full_disk_ends_the_search_instead_of_starting_a_vacuum_on_every_other_store(tmp_path, monkeypatch):
+    server = Server()
+    _paths, _both, (one, two) = _two_uploaded(tmp_path, server)
+    _bloat(one, 12)
+    _bloat(two, 20)
+    tried = []
+
+    class Full:
+        def __init__(self, directory, limits):
+            tried.append(directory)
+
+        def shrink(self):
+            raise cu.StoreFull("the disk filled while the copy was written")
+    monkeypatch.setattr(cu, "Store", Full)
+    assert cu.shrink_one(tmp_path / "store") == {"freed_bytes": 0, "failed": 1}
+    assert tried == [two.parent], "one VACUUM, on the emptiest store, and no second one"
+
+    class Busy(Full):
+        def shrink(self):
+            raise cu.StoreBusy("someone writes to it")
+    del tried[:]
+    monkeypatch.setattr(cu, "Store", Busy)
+    assert cu.shrink_one(tmp_path / "store") == {"freed_bytes": 0, "failed": 2} and len(tried) == 2, (
+        "CONTROL: a busy store is counted and the next one is tried, as before")
+
+
+def test_a_vacuum_that_ran_counts_as_done_when_only_its_new_size_cannot_be_read(tmp_path, monkeypatch):
+    server = Server()
+    _paths, _both, (one, two) = _two_uploaded(tmp_path, server)
+    _bloat(one, 12)
+    _bloat(two, 20)
+    before = two.stat().st_size
+
+    class Flaky:
+        """The store's own path, whose third stat() fails: shrink() asks once before, _connection once, once after."""
+
+        def __init__(self, real):
+            self.real, self.calls = real, 0
+
+        def stat(self, **kw):
+            self.calls += 1
+            if self.calls >= 3:
+                raise OSError("synthetic: the size could not be read")
+            return self.real.stat(**kw)
+
+        def __fspath__(self):
+            return os.fspath(self.real)
+
+        def __str__(self):
+            return str(self.real)
+    store = cu.Store(two.parent, cu.LIMITS)
+    store.path = Flaky(store.path)
+    assert store.shrink() is None and two.stat().st_size < before, "the VACUUM ran; only the measurement failed"
+    _bloat(two, 20)
+
+    class Unmeasured:
+        made = 0
+
+        def __init__(self, directory, limits):
+            type(self).made += 1
+
+        def shrink(self):
+            return None
+    monkeypatch.setattr(cu, "Store", Unmeasured)
+    assert cu.shrink_one(tmp_path / "store") == {"freed_bytes": 0, "failed": 0, "unmeasured": True}
+    assert Unmeasured.made == 1, "and the search ends there: one store per pass, as when it was measured"
+
+
+def test_a_store_cut_off_in_a_write_is_recovered_before_its_header_is_believed(tmp_path):
+    """A process that died in a write leaves a hot journal. Killed late in a shrink, page 1 is already the new one and
+    says "no free pages" while the journal still holds the old, bloated content: read by its header alone, that store
+    was never picked again. The late state is made here by hand: the header's count of free pages is set to 0 while
+    the hot journal (which holds the old page 1) lies beside the file."""
+    db_path, size = _one_bloated(tmp_path)
+    rows = _rows(db_path)
+    free_before = cu._free_and_size(db_path)[0]
+    assert _other_process(_DIES_IN_A_WRITE, db_path).wait(timeout=60) == 0
+    journal = db_path.parent / "incremental.sqlite-journal"
+    assert journal.exists() and journal.stat().st_size > 0, "CONTROL: the dead process left its journal"
+    with open(db_path, "r+b") as f:
+        f.seek(36)
+        f.write(b"\x00\x00\x00\x00")
+    assert cu._free_and_size(db_path)[0] == 0, "CONTROL: by its header the store has nothing to give back"
+    got = cu.shrink_one(tmp_path / "store")
+    assert got is not None and got["failed"] == 0 and got["freed_bytes"] >= free_before // 2, got
+    assert not journal.exists() and _rows(db_path) == rows, "rolled back to what was stored, then shrunk"
+    assert db_path.stat().st_size < size
+
+
+def test_a_shrink_that_was_cut_off_is_left_alone_for_a_day_and_then_tried_again(tmp_path):
+    """The pass that shrinks has no time bound of its own; whoever started it ends it (the postbox worker after 180 s).
+    The marker a cut-off shrink leaves keeps a slow store from being picked, and cut off, on every pass."""
+    db_path, size = _one_bloated(tmp_path)
+    mark = db_path.parent / cu.SHRINK_MARK
+    mark.write_bytes(b"")                                              # as a killed shrink leaves it
+    assert cu.shrink_one(tmp_path / "store") == {"freed_bytes": 0, "failed": 1} and db_path.stat().st_size == size
+    old = mark.stat().st_mtime - cu.SHRINK_RETRY_S - 1
+    os.utime(mark, (old, old))
+    got = cu.shrink_one(tmp_path / "store")
+    assert got["freed_bytes"] > 0 and got["failed"] == 0 and not mark.exists(), "a day later it is tried, and the marker goes"

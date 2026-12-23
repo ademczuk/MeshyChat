@@ -25,7 +25,8 @@ colorama==0.4.6
 constantly==23.10.4
 cryptography==50.0.1
 daphne==4.2.3
-Django==6.1.1
+Django==6.1.4
+execnet==2.1.2
 h11==0.16.0
 hyperlink==21.0.0
 idna==3.20
@@ -46,6 +47,7 @@ pyOpenSSL==26.4.0
 pytest==9.1.1
 pytest-asyncio==1.4.0
 pytest-django==4.14.0
+pytest-xdist==3.8.0
 rfc8785==0.1.4
 service-identity==26.1.0
 sqlparse==0.6.0

@@ -1909,9 +1909,18 @@ def test_a_redacted_reply_answers_nothing_from_either_side(owner):
         v1 = uuid.uuid4()
         _row(owner, owing, dict({"to": [them], "thread_id": thread, "body": "words"}, **extra), key=key,
              version=1, is_head=False, rid=v1, created_at=now + _dt.timedelta(seconds=2 + n))
+        v2 = uuid.uuid4()
         _row(owner, owing, dict({"redacted": True, "reason_code": "test", "redacted_at": now.isoformat(),
                                  "to": [them], "thread_id": thread}, **extra), key=key, version=2, is_head=True,
-             parent_id=v1, created_at=now + _dt.timedelta(seconds=4 + n))
+             rid=v2, parent_id=v1, created_at=now + _dt.timedelta(seconds=4 + n))
+        # The redaction RECORD, which memory.redact writes with the tombstone (sql_meshychat/027) and which
+        # owed and awaiting test since 6 Dec 2026 (reading the tombstone's value cost a de-TOAST per row).
+        with rls.server_internal(owner):
+            with owner.cursor() as cur:
+                cur.execute("INSERT INTO shared_memory_redaction (memory_id, namespace, key, version, redacted_by_peer_id,"
+                            " redacted_by_owner_id, acted_as, reason_code, request_signed_bytes) VALUES"
+                            " (%s,%s,%s,2,%s,%s,'author','client_name','\\x00')",
+                            (v2, NS, key, owing["peer_id"], owing["owner_id"]))
     P.rebuild(owner)
     with rls.server_internal(owner):
         owed = {o.hit.key: o.state for o in G.owed_acks(owner, me, limit=None,
@@ -1920,3 +1929,157 @@ def test_a_redacted_reply_answers_nothing_from_either_side(owner):
                                                           states=["open", "active", "answered", "closed"])}
     assert (owed[direct_ask], owed[active_ask]) == ("open", "open")
     assert (waiting[direct_ask], waiting[active_ask]) == ("open", "open")
+
+
+def test_owed_counts_reads_activity_per_ask_from_the_newest_message_per_thread(owner):
+    """owed_counts and owed_acks find activity once per THREAD (caller_last: the caller's newest head, unredacted
+    message there) and compare it with each ask's first version, which is _OWED_ACTIVITY's per-ask EXISTS answer.
+    The expected states are written out, so a bug the two share still fails; owed_acks is also read by keys, by
+    thread and filtered to active, the shapes whose ask_threads differ.
+
+    T1: ask A1, I speak, ask A2: A1 active, A2 open (one thread, two answers).
+    T7: I speak, ask A7, I speak again: A7 active (an earlier message of mine must not hide the later one).
+    T2: ask A3, my later message is redacted: open. T3: ask A4, I speak only in another thread T4: open.
+    T6: ask A6 inside the window, I speak after it: active in the window too.
+    The redaction RECORD is the only authority (oxxxxxx the recorded rule): T11: ask A11, my later message's value CLAIMS
+    redacted with no record: active. T12: my only reply to A12 has a record and no mark in its value: open.
+
+    MUTANTS in _owed_caller_last: ORDER BY ... ASC (oldest, not newest), A7 reads open; drop the not-redacted
+    clause, A3 reads active; drop `rt.dst = th.thread_id`, A4 reads active; flip the window bound to `<`,
+    A6 reads open in the window. In _owed_direct_keys: drop `ra.dst = ANY(%s)`, A10 counts answered; drop the
+    not-redacted clause, A9 counts answered. Read the value instead of the record (main's filter): A11 reads open
+    and A12 reads answered. In owed_acks: drop the keys filter from ask_threads and nothing fails (a
+    superset is correct, only slower); make ask_threads `SELECT NULL::text`, A1 and A7 read open."""
+    asker, owing = _peer(owner, "cl-ask"), _peer(owner, "cl-me")
+    me, them = _lbl("cl-me"), _lbl("cl-ask")
+    asker, owing = dict(asker, label=them), dict(owing, label=me)
+    now = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(minutes=5)
+    at = lambda s: now + _dt.timedelta(seconds=s)  # noqa: E731
+    t1, t2, t3, t4, t6, t7 = (_lbl(x) for x in ("cl-t1", "cl-t2", "cl-t3", "cl-t4", "cl-t6", "cl-t7"))
+    ask = lambda thread, s: _row(owner, asker, {"to": [me], "requires_ack": True, "thread_id": thread},  # noqa: E731
+                                 created_at=at(s))
+    say = lambda thread, s: _row(owner, owing, {"to": [them], "thread_id": thread, "body": "words"},  # noqa: E731
+                                 created_at=at(s))
+    a1 = ask(t1, 0); say(t1, 2); a2 = ask(t1, 4)
+    say(t7, 1); a7 = ask(t7, 3); say(t7, 5)
+    a3 = ask(t2, 0)
+    key = f"msg/{int(at(6).timestamp() * 1000)}-{uuid.uuid4().hex}"
+    v1 = uuid.uuid4()
+    _row(owner, owing, {"to": [them], "thread_id": t2, "body": "words"}, key=key, version=1, is_head=False,
+         rid=v1, created_at=at(6))
+    v2 = uuid.uuid4()
+    _row(owner, owing, {"redacted": True, "reason_code": "test", "redacted_at": at(7).isoformat(), "to": [them],
+                        "thread_id": t2}, key=key, version=2, is_head=True, rid=v2, parent_id=v1, created_at=at(7))
+    with rls.server_internal(owner):
+        with owner.cursor() as cur:
+            cur.execute("INSERT INTO shared_memory_redaction (memory_id, namespace, key, version, redacted_by_peer_id,"
+                        " redacted_by_owner_id, acted_as, reason_code, request_signed_bytes) VALUES"
+                        " (%s,%s,%s,2,%s,%s,'author','client_name','\\x00')",
+                        (v2, NS, key, owing["peer_id"], owing["owner_id"]))
+    a4 = ask(t3, 0); say(t4, 8)
+    a6 = ask(t6, 10); say(t6, 11)
+    # Direct replies (direct_keys in owed_counts, _OWED_DIRECT in owed_acks): mine answers A8; my only reply to A9
+    # is redacted; a third peer's reply to A10 answers nothing of mine.
+    other = dict(_peer(owner, "cl-other"), label=_lbl("cl-other"))
+    t8, t9, t10 = _lbl("cl-t8"), _lbl("cl-t9"), _lbl("cl-t10")
+    a8 = ask(t8, 0)
+    _row(owner, owing, {"to": [them], "thread_id": t8, "in_reply_to": a8}, created_at=at(1))
+    a9 = ask(t9, 0)
+    key9 = f"msg/{int(at(1).timestamp() * 1000)}-{uuid.uuid4().hex}"
+    v9 = uuid.uuid4()
+    _row(owner, owing, {"to": [them], "thread_id": t9, "in_reply_to": a9, "body": "words"}, key=key9, version=1,
+         is_head=False, rid=v9, created_at=at(1))
+    v9b = uuid.uuid4()
+    _row(owner, owing, {"redacted": True, "reason_code": "test", "redacted_at": at(2).isoformat(), "to": [them],
+                        "thread_id": t9, "in_reply_to": a9}, key=key9, version=2, is_head=True, rid=v9b, parent_id=v9,
+         created_at=at(2))
+    with rls.server_internal(owner):
+        with owner.cursor() as cur:
+            cur.execute("INSERT INTO shared_memory_redaction (memory_id, namespace, key, version, redacted_by_peer_id,"
+                        " redacted_by_owner_id, acted_as, reason_code, request_signed_bytes) VALUES"
+                        " (%s,%s,%s,2,%s,%s,'author','client_name','\\x00')",
+                        (v9b, NS, key9, owing["peer_id"], owing["owner_id"]))
+    # The record alone decides (the recorded rule). T11: my later message only CLAIMS redacted (no record): it is activity.
+    # T12: my only reply to A12 has a record but no mark in its value: it answers nothing.
+    t11, t12 = _lbl("cl-t11"), _lbl("cl-t12")
+    a11 = ask(t11, 0)
+    _row(owner, owing, {"redacted": True, "reason_code": "test", "redacted_at": at(2).isoformat(), "to": [them],
+                        "thread_id": t11}, created_at=at(2))
+    a12 = ask(t12, 0)
+    key12, v12 = f"msg/{int(at(2).timestamp() * 1000)}-{uuid.uuid4().hex}", uuid.uuid4()
+    _row(owner, owing, {"to": [them], "thread_id": t12, "in_reply_to": a12, "body": "words"}, key=key12, rid=v12,
+         created_at=at(2))
+    with rls.server_internal(owner):
+        with owner.cursor() as cur:
+            cur.execute("INSERT INTO shared_memory_redaction (memory_id, namespace, key, version, redacted_by_peer_id,"
+                        " redacted_by_owner_id, acted_as, reason_code, request_signed_bytes) VALUES"
+                        " (%s,%s,%s,1,%s,%s,'author','client_name','\\x00')",
+                        (v12, NS, key12, owing["peer_id"], owing["owner_id"]))
+    a10 = ask(t10, 0)
+    _row(owner, other, {"to": [them], "thread_id": t10, "in_reply_to": a10}, created_at=at(1))
+    P.rebuild(owner)
+    states = ["open", "active", "answered", "declined", "closed"]
+    window = at(9)
+    with rls.server_internal(owner):
+        owed = {o.hit.key: o.state for o in G.owed_acks(owner, me, limit=None, states=states)}
+        in_window = {o.hit.key: o.state for o in G.owed_acks(owner, me, limit=None, states=states, since=window)}
+        counts = G.owed_counts(owner, me)
+        counts_window = G.owed_counts(owner, me, since=window)
+        by_keys = {o.hit.key: o.state for o in G.owed_acks(owner, me, limit=None, states=states, keys=[a2, a7, a3])}
+        by_thread = {o.hit.key: o.state for o in G.owed_acks(owner, me, limit=None, states=states, thread_id=t1)}
+        active_only = {o.hit.key for o in G.owed_acks(owner, me, limit=None, states=["active"])}
+    assert owed == {a1: "active", a2: "open", a7: "active", a3: "open", a4: "open", a6: "active",
+                    a8: "answered", a9: "open", a10: "open", a11: "active", a12: "open"}
+    assert by_keys == {a2: "open", a7: "active", a3: "open"}
+    assert by_thread == {a1: "active", a2: "open"}
+    assert active_only == {a1, a7, a6, a11}
+    assert in_window == {a6: "active"}
+    assert counts == {"open": 6, "active": 4, "answered": 1, "declined": 0, "closed": 0}
+    assert counts_window == {"open": 0, "active": 1, "answered": 0, "declined": 0, "closed": 0}
+
+
+def test_only_the_redaction_record_hides_a_reply_not_a_value_that_claims_it(owner):
+    """oxxxxxx the recorded rule (Sun 6 Dec 2026): the redaction RECORD is the only authority. A value that says
+    {"redacted": true} with no record is a claim, not a redaction (v1 refuses the field and production refuses
+    unversioned messages, so no peer can write it today; with MESHY_MESH_ACCEPT_UNVERSIONED on it could be), so a reply
+    that claims it is still a reply; a reply whose record exists is redacted even if its value carries no mark. Production had 7 redactions, all with both, when this was decided.
+
+    MUTANTS: read the value instead of the record (main's filter) and the claimed replies read open/open; drop the
+    record test and the recorded replies read answered/active."""
+    def case(tag, *, mark, record):
+        asker, owing = _peer(owner, tag + "-ask"), _peer(owner, tag + "-me")
+        me, them = _lbl(tag + "-me"), _lbl(tag + "-ask")
+        now = _dt.datetime.now(_dt.timezone.utc)
+        asker, owing = dict(asker, label=them), dict(owing, label=me)
+        direct_thread, active_thread = _lbl(tag + "d"), _lbl(tag + "a")
+        direct_ask = _row(owner, asker, {"to": [me], "requires_ack": True, "thread_id": direct_thread}, created_at=now)
+        active_ask = _row(owner, asker, {"to": [me], "requires_ack": True, "thread_id": active_thread}, created_at=now)
+        for n, (thread, extra) in enumerate(((direct_thread, {"in_reply_to": direct_ask}), (active_thread, {}))):
+            key = f"msg/{int((now + _dt.timedelta(seconds=2 + n)).timestamp() * 1000)}-{uuid.uuid4().hex}"
+            v1, v2 = uuid.uuid4(), uuid.uuid4()
+            _row(owner, owing, dict({"to": [them], "thread_id": thread, "body": "words"}, **extra), key=key,
+                 version=1, is_head=False, rid=v1, created_at=now + _dt.timedelta(seconds=2 + n))
+            head = ({"redacted": True, "reason_code": "test", "redacted_at": now.isoformat()} if mark
+                    else {"body": "words, edited"})
+            _row(owner, owing, dict(head, to=[them], thread_id=thread, **extra), key=key, version=2, is_head=True,
+                 rid=v2, parent_id=v1, created_at=now + _dt.timedelta(seconds=4 + n))
+            if record:
+                with rls.server_internal(owner):
+                    with owner.cursor() as cur:
+                        cur.execute("INSERT INTO shared_memory_redaction (memory_id, namespace, key, version,"
+                                    " redacted_by_peer_id, redacted_by_owner_id, acted_as, reason_code,"
+                                    " request_signed_bytes) VALUES (%s,%s,%s,2,%s,%s,'author','client_name','\\x00')",
+                                    (v2, NS, key, owing["peer_id"], owing["owner_id"]))
+        return me, them, direct_ask, active_ask
+
+    claimed = case("rclaim", mark=True, record=False)
+    recorded = case("rrecord", mark=False, record=True)
+    P.rebuild(owner)
+    with rls.server_internal(owner):
+        for (me, them, direct_ask, active_ask), want in ((claimed, ("answered", "active")), (recorded, ("open", "open"))):
+            owed = {o.hit.key: o.state for o in G.owed_acks(owner, me, limit=None,
+                                                             states=["open", "active", "answered", "closed"])}
+            waiting = {w.hit.key: w.state for w in G.awaiting(owner, them, limit=None,
+                                                              states=["open", "active", "answered", "closed"])}
+            assert (owed[direct_ask], owed[active_ask]) == want, (me, owed)
+            assert (waiting[direct_ask], waiting[active_ask]) == want, (them, waiting)

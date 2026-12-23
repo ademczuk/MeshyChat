@@ -485,6 +485,42 @@ def test_an_edge_to_a_superseded_row_is_hidden(client, owner, app, world):
     assert keys() == [s.rows["c"]["key"]]
 
 
+@pytest.mark.parametrize("redacted,reader_at,left", [("a", "b", ["c"]), ("b", "a", [])], ids=["older-end", "newer-end"])
+def test_an_edge_to_a_redacted_message_is_hidden_at_either_end(client, owner, app, world, redacted, reader_at, left):
+    """memory.redact deletes a message's edges, but the job can store one to a message redacted between its pool read
+    and its insert (review of #755). So the edge is there and the record is there: the read must hide it."""
+    reader = _reader(owner)
+    s = _related_scene(owner, app, world)
+    auth = _bearer(reader["peer_id"])
+    key = s.rows[reader_at]["key"]
+
+    def served():
+        ctx = client.get(f"/v1/mesh/context?key={key}&k=5&rerank=0", **auth).json()["related_edges"]["hits"]
+        near = client.get(f"/v1/mesh/neighbours?key={key}&include_inferred=1", **auth).json()["inferred"]["related_to"]
+        return [h["key"] for h in ctx], [h["key"] for h in near]
+
+    assert all(s.rows[redacted]["key"] in keys for keys in served()), "control: served before"
+    with owner.cursor() as cur:
+        cur.execute("INSERT INTO shared_memory_redaction (memory_id, namespace, key, version, redacted_by_peer_id,"
+                    " redacted_by_owner_id, acted_as, reason_code, request_signed_bytes) VALUES"
+                    " (%s,%s,%s,1,%s,%s,'author','sent_in_error','\\x00')",
+                    (s.rows[redacted]["id"], db.NS, s.rows[redacted]["key"], s.p["peer_id"], s.p["owner_id"]))
+        cur.execute("SELECT count(*) FROM mesh_related_edges WHERE src_id = %(r)s OR dst_id = %(r)s",
+                    {"r": s.rows[redacted]["id"]})
+        assert cur.fetchone()[0] >= 1, "control: the stored edge is still there"
+    assert served() == ([s.rows[n]["key"] for n in left],) * 2
+
+
+def test_both_ends_of_a_served_edge_are_checked_for_a_redaction_record():
+    """No database here: the sentence every edge read shares."""
+    from apps.meshsem import related_reads
+    for end in ("s", "d"):
+        assert (f"AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction r{end} WHERE r{end}.memory_id = {end}.id)"
+                in related_reads._VISIBLE)
+    for sql in (related_reads._EDGES_OF, related_reads._HIDDEN_DECLARED_OF, related_reads._BETWEEN):
+        assert related_reads._VISIBLE in sql
+
+
 def test_an_edge_to_a_forbidden_row_is_hidden_the_moment_the_gate_closes(
         client, owner, app, world):
     reader = _reader(owner)

@@ -165,6 +165,98 @@ def test_shards_are_newest_first_and_capped_at_shard_max(world, monkeypatch, sto
     assert cov.scored == 11 and not cov.truncated and not cov.shards_skipped
 
 
+def test_a_cross_seat_query_searches_the_newest_shard_first_not_the_first_seat_by_name(world, monkeypatch,
+                                                                                     stored_shard_max):
+    """10 Dec 2026: within a month the plan is ordered by seat NAME, and a cross-seat query took its shards in that order,
+    so a 12 h fleet query on production searched four seats by name and skipped seven with newer chunks (rule 4)."""
+    monkeypatch.setattr(ctxindex, "EXACT_MAX", 1)
+    stored_shard_max(4)                                   # the stored plan: the production path
+    monkeypatch.setattr(ctxindex, "MAX_SHARDS_PER_QUERY", 1)
+    for _ in range(4):
+        _add(world, seat="aaa-early", vec=_away(world))
+    for _ in range(3):
+        _add(world, seat="zzz-late", vec=_away(world))
+    needle = _add(world, seat="zzz-late", vec=NEEDLE)     # the newest chunk, in the seat last by name
+    hits, cov = ctxindex.search(world["owner"], world["space"], world["ns"], NEEDLE, k=3)
+    assert [s[0] for s in cov.shards_searched] == ["zzz-late"], cov.as_dict()
+    assert [s[0] for s in cov.shards_skipped] == ["aaa-early"], "the older shard is named as skipped"
+    assert hits and hits[0].chunk_id == needle and cov.truncated
+    hits, cov = ctxindex.search(world["owner"], world["space"], world["ns"], NEEDLE, ctxindex.Filters(seat="aaa-early"),
+                                k=3)
+    assert [s[0] for s in cov.shards_searched] == ["aaa-early"], "control: a seat filter still reaches the other seat"
+
+
+def test_a_late_backfill_does_not_take_the_slot_from_a_seat_with_newer_turns(world, monkeypatch, stored_shard_max):
+    """Codex on #731: ids say when a chunk was INSERTED. A backfill of old turns, inserted last, holds the highest ids of
+    its month, and ordering shards by id gave it the only slot over a seat with newer turns. Same month, two seats:
+    "zzz-backfill" inserted second (higher ids) with the older turns; "aaa-live" inserted first with the newer ones."""
+    monkeypatch.setattr(ctxindex, "EXACT_MAX", 1)
+    stored_shard_max(4)
+    monkeypatch.setattr(ctxindex, "MAX_SHARDS_PER_QUERY", 1)
+    start = NOW.replace(day=1, hour=0, minute=0, second=0)
+    older, newer = start + _dt.timedelta(hours=1), start + _dt.timedelta(hours=2)
+    for _ in range(3):
+        _add(world, seat="aaa-live", when=newer, vec=_away(world))
+    needle = _add(world, seat="aaa-live", when=newer, vec=NEEDLE)
+    for _ in range(4):
+        _add(world, seat="zzz-backfill", when=older, vec=_away(world))
+    hits, cov = ctxindex.search(world["owner"], world["space"], world["ns"], NEEDLE, k=3)
+    assert [s[0] for s in cov.shards_searched] == ["aaa-live"], cov.as_dict()
+    assert [s[0] for s in cov.shards_skipped] == ["zzz-backfill"], "the backfill is named as skipped"
+    assert hits and hits[0].chunk_id == needle and cov.truncated
+
+
+def test_a_seats_second_shard_waits_until_every_seat_has_had_its_newest(world, monkeypatch, stored_shard_max):
+    """A busy seat has two shards in the month and the highest ids; a quiet seat has one shard with older turns. With two
+    slots the search takes the busy seat's newest shard and the quiet seat's, and names the busy seat's older shard as
+    skipped. By id alone both slots went to the busy seat and the quiet one was never searched."""
+    monkeypatch.setattr(ctxindex, "EXACT_MAX", 1)
+    stored_shard_max(4)
+    monkeypatch.setattr(ctxindex, "MAX_SHARDS_PER_QUERY", 2)
+    start = NOW.replace(day=1, hour=0, minute=0, second=0)
+    older, newer = start + _dt.timedelta(hours=1), start + _dt.timedelta(hours=2)
+    newest = start + _dt.timedelta(hours=3)
+    for _ in range(4):
+        _add(world, seat="quiet", when=older, vec=_away(world))
+    for _ in range(4):
+        _add(world, seat="busy", when=newer, vec=_away(world))
+    for _ in range(3):
+        _add(world, seat="busy", when=newest, vec=_away(world))
+    needle = _add(world, seat="busy", when=newest, vec=NEEDLE)         # in the busy seat's newest shard
+    hits, cov = ctxindex.search(world["owner"], world["space"], world["ns"], NEEDLE, k=3)
+    assert [s[0] for s in cov.shards_searched] == ["busy", "quiet"], cov.as_dict()
+    assert [s[0] for s in cov.shards_skipped] == ["busy"], "the busy seat's older shard is the one named as skipped"
+    assert hits and hits[0].chunk_id == needle and cov.truncated
+
+
+def test_a_backfill_inside_one_seat_does_not_go_before_the_shard_that_holds_its_newest_turn(world, monkeypatch,
+                                                                                           stored_shard_max):
+    """Codex on #738: ids say when a chunk was INSERTED, inside one seat too. Seat "aaa" has a live shard (low ids, its
+    newest turns, the needle) and, inserted last, a backfill shard (the highest ids of the month, its oldest turns).
+    Seat "bbb" has one shard in between. With two slots the search takes aaa's LIVE shard and bbb's, and names aaa's
+    backfill as skipped. With rounds by id it took the backfill and bbb's shard and never scored the needle."""
+    monkeypatch.setattr(ctxindex, "EXACT_MAX", 1)
+    stored_shard_max(4)
+    monkeypatch.setattr(ctxindex, "MAX_SHARDS_PER_QUERY", 2)
+    start = NOW.replace(day=1, hour=0, minute=0, second=0)
+    oldest, middle, newest = (start + _dt.timedelta(hours=h) for h in (1, 2, 3))
+    for _ in range(3):
+        _add(world, seat="aaa", when=newest, vec=_away(world))
+    needle = _add(world, seat="aaa", when=newest, vec=NEEDLE)
+    for _ in range(4):
+        _add(world, seat="bbb", when=middle, vec=_away(world))
+    backfill = [_add(world, seat="aaa", when=oldest, vec=_away(world)) for _ in range(4)]
+    hits, cov = ctxindex.search(world["owner"], world["space"], world["ns"], NEEDLE, k=3)
+    assert [s[0] for s in cov.shards_searched] == ["aaa", "bbb"], cov.as_dict()
+    assert cov.shards_searched[0][3] == needle, "aaa's searched shard is the one that ends at the needle, the live one"
+    assert [(s[0], s[3]) for s in cov.shards_skipped] == [("aaa", backfill[-1])], "its backfill is named as skipped"
+    assert hits and hits[0].chunk_id == needle and cov.truncated
+    monkeypatch.setattr(ctxindex, "MAX_SHARDS_PER_QUERY", 1)             # the same inside a seat-filtered request
+    ctxindex.forget()
+    hits, cov = ctxindex.search(world["owner"], world["space"], world["ns"], NEEDLE, ctxindex.Filters(seat="aaa"), k=3)
+    assert [s[3] for s in cov.shards_searched] == [needle] and hits[0].chunk_id == needle, cov.as_dict()
+
+
 def _mk(key, rows=2):
     return ctxindex._Shard(key, [{"id": i, "seat": "s"} for i in range(rows)],
                            np.zeros((rows, 64), dtype=np.float32), (rows,))
@@ -509,6 +601,114 @@ def _assert_current_only(scan: dict, what: str) -> None:
     assert not walked and scan["indexes"] <= CURRENT_INDEXES, (
         f"{what} reads mesh_ctx_chunks outside the partial current indexes: {sorted(scan['indexes'])}, "
         f"seq scans (rows, removed) past the cap or filtering {walked}; plan [{scan['shape']}]")
+
+
+#: _recency_order's statement (apps/meshsem/ctxindex.py _RECENCY_SQL), by its alias.
+RECENCY_MARK = "WITH ORDINALITY AS r(seat, month_start"
+
+
+def _planner_scans(conn, sql: str, params, *, sorts_off: bool, random_page_cost: str | None = None) -> dict:
+    """_chunk_scans in a transaction of its own, under the planner settings named, local to it. JIT off: it changes no
+    plan, and a plan priced in the millions would otherwise be compiled first."""
+    with conn.transaction():
+        conn.execute("SELECT set_config('jit', 'off', true)")
+        conn.execute("SELECT set_config('enable_sort', %s, true)", ("off" if sorts_off else "on",))
+        if random_page_cost is not None:
+            conn.execute("SELECT set_config('random_page_cost', %s, true)", (random_page_cost,))
+        return _chunk_scans(conn, sql, params)
+
+
+def test_the_recency_read_keeps_to_the_current_time_index_when_the_planner_would_rather_sort(world, monkeypatch):
+    """The serial gate of 11 Dec 2026 on main ecfe2bbb: #731's first recency statement left its plan to the planner, and
+    in one run of four it read mesh_ctx_chunks through mesh_ctx_chunks_seat_src_gen and filtered 48 superseded rows.
+    Postgres takes no index hint, so a plan guard that only watches what the planner happens to pick passes or fails by
+    the statistics of the day. This one FORCES the choice. Every index page is priced at 100,000 sequential pages, so a
+    free planner reads the table whole and sorts: the bad plan, every time (the CONTROL below, which must fail the
+    guard). The statement as the search runs it, with sorts off, still walks 052's partial index and nothing else."""
+    from tests.test_query_cost_bounds import _Recording
+    monkeypatch.setattr(ctxindex, "EXACT_MAX", 2)
+    monkeypatch.setattr(ctxindex, "SHARD_MAX", 5)
+    monkeypatch.setattr(ctxindex, "MAX_SHARDS_PER_QUERY", 2)
+    o, sp, ns = world["owner"], world["space"], world["ns"]
+    for seat in ("seat-a", "seat-b"):
+        for _ in range(30):
+            _add(world, seat=seat, gen=1, current=False, vec=_away(world))    # superseded history, written first
+        for _ in range(6):
+            _add(world, seat=seat, gen=2, vec=_away(world))
+    _fresh_statistics(o)
+    ctxindex.search(o, sp, ns, NEEDLE, k=3)                                   # warm the plan and the shards
+    class SortRecording(_Recording):
+        """Records the statements and, at the moment the recency statement runs, what enable_sort IS on the connection.
+        The statement text around it proves nothing: on an autocommit connection a local setting made outside a
+        transaction is gone before the next statement (Codex on #738)."""
+
+        def __init__(self, conn):
+            super().__init__(conn)
+            self.sorts_seen = []
+
+        def cursor(self, *args, **kwargs):
+            cur = super().cursor(*args, **kwargs)
+            execute = cur.execute
+
+            def observe(sql, params=None, **options):
+                if RECENCY_MARK in str(sql):
+                    self.sorts_seen.append(self._conn.execute("SHOW enable_sort").fetchone()[0])
+                return execute(sql, params, **options)
+
+            cur.execute = observe
+            return cur
+
+    initial = o.execute("SHOW enable_sort").fetchone()[0]
+    try:
+        o.execute("SELECT set_config('enable_sort', 'on', false)")
+        rec = SortRecording(o)
+        _hits, cov = ctxindex.search(rec, sp, ns, NEEDLE, k=3)
+        assert cov.path == "sharded", cov.as_dict()
+        assert rec.sorts_seen == ["off"], "one recency statement per sharded request, and sorts ARE off while it runs"
+        [(sql, params)] = [(s, p) for s, p in rec.statements if RECENCY_MARK in s]
+        assert len(params[2]) == 2, f"one row per (seat, month), not per shard: {params}"
+        assert o.execute("SHOW enable_sort").fetchone()[0] == "on", "nothing is left switched off"
+    finally:
+        o.execute("SELECT set_config('enable_sort', %s, false)", (initial,))
+    for prior in ("on", "off"):                       # inside a caller's transaction: put back to what it was, either way
+        with o.transaction():
+            o.execute("SELECT set_config('enable_sort', %s, true)", (prior,))
+            nested = SortRecording(o)
+            ctxindex.search(nested, sp, ns, NEEDLE, k=3)
+            assert nested.sorts_seen == ["off"]
+            assert o.execute("SHOW enable_sort").fetchone()[0] == prior
+            with pytest.raises(psycopg.errors.DivisionByZero):       # a failure inside rolls the setting back too
+                with o.cursor() as cur, ctxindex._sorts_off(cur):
+                    cur.execute("SHOW enable_sort")
+                    assert cur.fetchone()[0] == "off"
+                    cur.execute("SELECT 1 / 0")
+            assert o.execute("SHOW enable_sort").fetchone()[0] == prior
+    time_index = {"mesh_ctx_chunks_current_space_seat_time"}
+    as_run = _planner_scans(o, sql, params, sorts_off=True)
+    _assert_current_only(as_run, "the recency read")
+    assert as_run["indexes"] == time_index and not as_run["seq"], as_run
+    assert as_run["rows"] <= 2, f"one entry per (seat, month), whatever the history: {as_run}"
+    forced = _planner_scans(o, sql, params, sorts_off=True, random_page_cost="100000")
+    _assert_current_only(forced, "the recency read under a planner that would rather sort")
+    assert forced["indexes"] == time_index and not forced["seq"], forced
+    free = _planner_scans(o, sql, params, sorts_off=False, random_page_cost="100000")
+    with pytest.raises(AssertionError, match="outside the partial current indexes"):   # CONTROL: the bad plan is real
+        _assert_current_only(free, "control: the same statement, same prices, sorts allowed")
+    # CONTROL 2: #731's own statement (ecfe2bbb, a per-shard aggregate with the id range) against the same guard.
+    from psycopg.rows import dict_row
+    with o.cursor(row_factory=dict_row) as cur:
+        old_shards, _ = ctxindex._shard_plan(cur, sp, ctxindex.Filters(namespace=ns))
+    old_shards = sorted(old_shards, key=lambda shard: (shard[1], shard[3]), reverse=True)
+    old_bounds = [ctxindex._month_bounds(shard[1]) for shard in old_shards]
+    old_sql = ("SELECT r.i, (SELECT max(c.time_last) FROM mesh_ctx_chunks c WHERE c.space = %s AND c.namespace = %s "
+               "AND c.current AND c.seat = r.seat AND c.time_last >= r.month_start AND c.time_last < r.month_end "
+               "AND c.id BETWEEN r.lo AND r.hi) AS newest FROM unnest(%s::text[], %s::timestamptz[], "
+               "%s::timestamptz[], %s::bigint[], %s::bigint[]) WITH ORDINALITY AS r(seat, month_start, month_end, lo, hi, i)")
+    old_params = [sp.name, ns, [shard[0] for shard in old_shards], [b[0] for b in old_bounds],
+                  [b[1] for b in old_bounds], [shard[2] for shard in old_shards], [shard[3] for shard in old_shards]]
+    old_plan = _planner_scans(o, old_sql, old_params, sorts_off=False, random_page_cost="100000")
+    with pytest.raises(AssertionError, match="outside the partial current indexes"):
+        _assert_current_only(old_plan, "control: #731's per-shard aggregate")
 
 
 def test_a_sharded_requests_count_and_gen_reads_do_not_grow_with_the_namespace(world, monkeypatch):

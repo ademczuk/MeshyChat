@@ -681,11 +681,25 @@ def _bridge_uses(source: str, module: str) -> list[str]:
     """Every way `source` (the module `module`) reaches the bridge's presence writes that
     `module` may not. The bridge module may do anything; the consumer may hold the bridge and
     call `attach` and `detach`, and nothing private; any other module may do none of it.
-    Docstrings are prose; every other string is read, since `getattr` and `importlib` take
-    strings. A name built at run time from pieces is not seen, as for the store's scan."""
+    The scan reads string constants used by `getattr` and `importlib`. It admits
+    docstrings and specific file names used as data. As in the store scan, a name
+    built at run time from pieces is invisible to this check."""
     if module == BRIDGE_MODULE:
         return []
     tree = ast.parse(source)
+    # B1's manifest target is a source file for the runner to patch. Admit only that
+    # top-level declaration. Imports and other uses in the manifest are still scanned.
+    manifest_targets = {
+        statement.value
+        for statement in tree.body
+        if module == "tools.mutants.lists.load_timing_bounds"
+        and isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+        and statement.targets[0].id == "NOTIFY"
+        and isinstance(statement.value, ast.Constant)
+        and statement.value.value == "apps/wsgw/call_notify.py"
+    }
     docstrings = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -728,6 +742,7 @@ def _bridge_uses(source: str, module: str) -> list[str]:
             found.append(f"line {node.lineno}: names the bridge ({node.id})")
         elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
               and id(node) not in docstrings
+              and node not in manifest_targets
               and (module, node.value) not in MIGRATION_STEM_MENTIONS
               and ("call_notify" in node.value or "CALL_BRIDGE" in node.value)):
             found.append(f"line {node.lineno}: names the bridge in a string")
@@ -756,6 +771,11 @@ PLANTED_BRIDGE = (
     ("apps.x.y", 'S = frozenset({"018_skill_call_notify_triggers"})\n'),
     ("apps.core.rollback",
      "import importlib\nm = importlib.import_module('apps.wsgw.call_notify')\n"),
+    ("tools.mutants.lists.load_timing_bounds",
+     'NOTIFY = "apps/wsgw/call_notify.py"\n'
+     "from apps.wsgw.call_notify import CallBridge\n"),
+    ("tools.mutants.lists.load_timing_bounds",
+     'OTHER = "apps/wsgw/call_notify.py"\n'),
 )
 
 ADMITTED_BRIDGE = (
@@ -770,6 +790,8 @@ ADMITTED_BRIDGE = (
     ("apps.x.y", "def f(sock):\n    sock.detach()\n"),
     ("apps.x.y", "SQL = 'SELECT last_beat FROM mesh_presence'\n"),
     ("apps.core.rollback", 'S = frozenset({"018_skill_call_notify_triggers"})\n'),
+    ("tools.mutants.lists.load_timing_bounds",
+     'NOTIFY = "apps/wsgw/call_notify.py"\n'),
 )
 
 

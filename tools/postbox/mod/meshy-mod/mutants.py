@@ -482,6 +482,21 @@ M = {
         "        if (!Array.isArray(keys) || !keys.every((k) => typeof k === 'string')) throw new Error('the named list is not a list of keys')\n",
         '',
     ),
+    'K372 the band names four and drops the rest of the count': ("(more > 0 ? ', and ' + more + ' more' : '')", "''"),
+    'K373 owed asks block a stop without the opt-in': ('  stopOnOwed = modCfg.stop_on_owed === true\n', '  stopOnOwed = true\n'),
+    'K374 an active ask blocks a stop': ("      if (it.state !== 'open' || seen.has(it.key)) continue", '      if (seen.has(it.key)) continue'),
+    'K375 an owed key a block named blocks again': ('      if (!recent(it.key)) fresh.push(it)\n', '      fresh.push(it)\n'),
+    'K376 a second owed block comes inside fifteen minutes': ('  if (lastAt > 0 && lastAt <= now && now - lastAt < STOP_BLOCK_MS) return null\n', ''),
+    'K377 an owed block names every key': ('  const shown = fresh.slice(0, OWED_STOP_SHOWN)\n', '  const shown = fresh\n'),
+    'K378 the owed asks never block': ('      return owes ? { ...(r || {}), block: owes } : r\n', '      return r\n'),
+    'K379 a failed clock still lets an owed block through': (' || o.at > now + 60_000', ''),
+    'K380 a known refresh failure still blocks from the old list': ('  if (!stopOnOwed || owedFailSeen) return null\n', '  if (!stopOnOwed) return null\n'),
+    'K381 an ask owed under two identities counts twice': ("      if (it.state !== 'open' || seen.has(it.key)) continue", "      if (it.state !== 'open') continue"),
+    'K382 a reload forgets the keys a block named': ("  const named = st && st.named && typeof st.named === 'object' ? st.named : {}\n", '  const named = {}\n'),
+    'K383 a reload forgets the cooldown': ('  const lastAt = st && Number.isFinite(st.at) ? st.at : 0\n', '  const lastAt = 0\n'),
+    'K384 a key longer than the held path allows is named': ('      if (!HELD_KEY.test(it.key)) continue\n', ''),
+    'K385 a stale owed list still blocks': ('o.at > now + 60_000 || now - o.at > OWED_STALE_MS)) return null', 'o.at > now + 60_000)) return null'),
+    'K386 one fresh identity is enough to block': ('  if (lists.length === 0 || lists.some((o) => !o || !o.ok || !(o.at > 0)', '  if (lists.length === 0 || lists.every((o) => !o || !o.ok || !(o.at > 0)'),
 }
 ONLY = [p for p in os.environ.get("MUTANTS_ONLY", "").split(",") if p]
 if ONLY:

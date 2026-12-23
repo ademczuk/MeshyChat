@@ -24,6 +24,11 @@ top `ARM_GUARANTEE` hits reserved into the pool. Either arm may run alone (inclu
 savepoint statement timeout), and `arms` says which did.
 
 `timings` (design step 7, read-only instrumentation): milliseconds for embed, store, body join, rerank.
+
+WHEN NOTHING CAN ANSWER: 503 E_CTX_SEARCH_TIMEOUT when the vector arm ran out of VECTOR_BUDGET_S and the lexical arm
+stopped too or matched nothing (the search outran its time budget: narrow it with seat= or since=); 503
+E_EMBED_UNAVAILABLE when the vector arm could not run because no embedder answered; 503 E_CTX_SEARCH_BUSY when every
+slot is taken.
 """
 from __future__ import annotations
 
@@ -55,6 +60,27 @@ POOL_PER_GROUP = 20
 ARM_GUARANTEE = 10
 #: Best fused chunks per collapse group sent to the cross-encoder before final group collapse (rerank=1, collapse!=chunk).
 RERANK_PER_GROUP = 3
+#: Documents per rerank request (14 Dec 2026, _rerank_chunked). The pool went to the reranker as ONE request of up to
+#: max(k, POOL) documents. providers.rerank gives a request at most providers.RERANK_TIMEOUT_S (15 s), and a request
+#: that times out is a transport failure: for providers.RERANK_COOLDOWN_S (30 s) after it no caller in the process asks
+#: that reranker (mail search, card search, context, hints). The reranker is moving from an RTX 5090 (about 0.3 s per 40
+#: documents) to a GTX 1070, measured at 4.4 s per 40 documents of about 1,500 characters on its CUDA build and 13.7 s
+#: on the Vulkan build used first. Requests of 20 do not change the outcome at either measured rate: by the CUDA rate
+#: one request of 100 documents takes about 11 s and completes as well, and by the Vulkan rate 100 documents need about
+#: 34 s, more than the budget however they are sent. They buy two things. (a) On a reranker that scores one request at
+#: a time, another caller's request can be taken between two of these, where it waited behind all 100 documents (not
+#: measured). (b) The requests already made show how long one takes (the slowest so far) before the next is sent, so a
+#: request that this shows cannot finish in what is left of the budget is not sent, and the pool stays in fused order
+#: with no timeout and no cooldown (the pace-aware stop of _rerank_chunked: by the Vulkan rate, two requests of 20 take
+#: about 13.7 s, and the third, about 6.9 s with about 6.3 s left, is not sent). Each score depends only on its own
+#: (query, document) pair, so the scores are the ones a single request gives. Splitting happens only above
+#: RERANK_ONE_REQUEST_MAX and with one eligible reranker (_rerank_chunked).
+RERANK_CHUNK = 20
+#: A pool of this many documents or fewer stays ONE request, the call it was before the chunking. Split, a pool of 40 is
+#: two requests, and the first one's time, a queue wait included, is all there is to judge the second by: 40 documents
+#: whose first request waited 9 s on 2.2 s of work were left in fused order, where the single request took 13.4 s of
+#: the 15 and was reranked (the Codex read of #751). Two requests buy little interleaving for that.
+RERANK_ONE_REQUEST_MAX = 2 * RERANK_CHUNK
 #: Per-STATEMENT timeout (ms) inside a SAVEPOINT around the lexical arm; a QueryCanceled degrades to vector-only.
 #: The prefiltered arm runs bounded chunk-window reads plus ceil(candidates / LEX_FETCH_BATCH) PK-probe statements
 #: (up to ~26 statements at LEX_NARROW_MAX = 50,000), so this caps individual statements rather than whole-arm wall time:
@@ -79,11 +105,58 @@ BUSY_RETRY_AFTER_S = 5
 VECTOR_BUDGET_S = 15.0
 #: Seconds the lexical arm may run, checked before each of its probe batches. Past it the vector arm answers alone.
 LEX_BUDGET_S = 10.0
+#: Seconds one search's rerank requests share (_rerank_chunked): what its single request had, providers.rerank's own
+#: default budget. No request starts once it is spent, nor when the slowest request of this search so far took more
+#: than what is left of it. The pool then stays in fused order. With one reranker the
+#: longest rerank wait of a search rises from 15 s (the single request's timeout) to this, and a pool that needs 15 to
+#: 20 s at a steady pace, with its first RERANK_CHUNK documents inside 15 s, which timed out as one request, is now
+#: reranked.
+RERANK_BUDGET_S = 20.0
 
 log = logging.getLogger("meshychat.meshsem.ctxsearch")
 
 
 E_BUSY = "E_CTX_SEARCH_BUSY"
+#: The vector arm ran out of VECTOR_BUDGET_S and the lexical arm stopped too or matched nothing: the search outran its
+#: time budget, and the embedder was not at fault. Until 26 Nov 2026 this answered E_EMBED_UNAVAILABLE, so callers read a
+#: slow unfiltered search (about a third of interactive ones on production, 10 to 26 Nov) as an embedder outage. A
+#: search with seat= or since= reads fewer shards; an embedder that does not answer keeps E_EMBED_UNAVAILABLE.
+E_TIMEOUT = "E_CTX_SEARCH_TIMEOUT"
+
+
+def _nothing_answered(vector_arm: dict, lexical: str, f: ctxindex.Filters) -> errors.ApiError:
+    """The 503 for a search neither arm could answer: E_TIMEOUT when the vector arm stopped on its deadline (the time
+    budget, whatever the lexical arm did), E_EMBED_UNAVAILABLE when it never ran because no embedder answered. The
+    timeout says to narrow the search only when it named neither a seat nor a since."""
+    if vector_arm.get("timed_out"):
+        hint = ("narrow it with seat= or since=" if f.seat is None and f.since is None
+                else "it ran out even with the filters given")
+        return errors.ApiError(503, E_TIMEOUT, f"the search ran out of its time budget: {vector_arm.get('reason')}; "
+                                               f"{lexical}; {hint}")
+    return errors.ApiError(503, "E_EMBED_UNAVAILABLE", f"{vector_arm.get('reason')}; {lexical}")
+
+
+def coverage_line(partial: bool, coverage: dict, budget_reasons: list[str], f: ctxindex.Filters) -> str:
+    """One plain line on what the answer covers. PARTIAL leads it whenever a time budget stopped either arm, at any
+    point (Codex P1 on #733): the hits are then the best of what was reached, never of the whole subset."""
+    subset = coverage.get("subset")
+    of = "?" if subset is None else f"{subset}{'+' if coverage.get('subset_at_least') else ''}"
+    back = coverage.get("oldest_covered")
+    if partial:
+        why = "; ".join(budget_reasons) or "an arm ran out of time"
+        hint = "" if f.seat is not None and f.since is not None else " Narrow it with seat= and since= for more."
+        return (f"PARTIAL: the time budget ran out, so these are the best of what was reached: "
+                f"{coverage.get('scored', 0)} of {of} chunks scored by vector, back to {back or 'none'}. {why}.{hint}")
+    approximate = coverage.get("approximate")
+    if approximate:
+        # The sign-code path (#765) compares every text by its code and scores only the nearest exactly: "scored" there
+        # is a few thousand of a subset counted no further than EXACT_MAX + 1, and neither COMPLETE nor TRUNCATED says
+        # what that answer is.
+        more = " More chunks were newer than the codes than one search reads." if coverage.get("truncated") else ""
+        return f"APPROXIMATE: {approximate}.{more}"
+    if coverage.get("truncated"):
+        return f"TRUNCATED: {coverage.get('scored', 0)} of {of} chunks scored by vector, back to {back or 'none'}."
+    return f"COMPLETE: {coverage.get('scored', 0)} of {of} chunks scored by vector."
 
 
 def busy(slots: int, retry_after: int) -> errors.ApiError:
@@ -265,6 +338,11 @@ def _rerank_candidates(
 ITEM_FETCH_BATCH = 2048
 
 
+def _span_match(chunks, h):
+    return next((c for c in chunks if c.first_ord == h.first_ord and c.last_ord == h.last_ord
+                 and c.char_start == h.char_start and c.char_end == h.char_end), None)
+
+
 def _rebuild_manifest_group(
     found: dict[str, dict],
     group_manifests: list[tuple[str, list[str]]],
@@ -283,11 +361,15 @@ def _rebuild_manifest_group(
                 chunks = None
         by_ord = {} if chunks is None else {int(v["ordinal"]): str(v["item"]) if ctxjob.in_turn_text(v) else None
                                             for v in items}
+        legacy = None                       # chunks cut before the byte limit existed, built only when a hit needs them
         for h in by_manifest[src_id]:
             match = None
             if chunks is not None:
-                match = next((c for c in chunks if c.first_ord == h.first_ord and c.last_ord == h.last_ord
-                              and c.char_start == h.char_start and c.char_end == h.char_end), None)
+                match = _span_match(chunks, h)
+                if match is None:
+                    if legacy is None:
+                        legacy = ctxjob.turn_chunks(items, max_bytes=None)
+                    match = _span_match(legacy, h)
             out[h.chunk_id] = None if match is None else match.text
             kinds[h.chunk_id] = (None if match is None else
                                  [by_ord[o] for o in range(h.first_ord, h.last_ord + 1) if o in by_ord])
@@ -440,6 +522,13 @@ LEX_FETCH_BATCH = 2048
 LEX_ID_WINDOW = 75_000
 #: Of the scored set, how many best-first hits the arm hands to fusion.
 LEX_POOL = 2000
+#: Chunks the route asks of the vector arm's signature path, or the fusion pool when that is larger (the pool is 100
+#: by chunk and up to MAX_K * POOL_PER_GROUP = 1,000 with a collapse, and the arm must be able to fill it: pool.truncated
+#: is read off a full pool). The other paths are asked for max(pool, LEX_POOL) = 2,000 as before. On the signature path
+#: every further hundred texts is one more chunk read: 0.9 to 2.7 s for 2,000 chunks against 0.1 to 0.7 s for 300, on
+#: production's data with nothing cached (19 Dec 2026), out of VECTOR_BUDGET_S for the whole arm. The path was accepted
+#: on a direct call of the core with k = 100; on its first searches through this route, at 2,000, 7 of 9 timed out.
+SIG_POOL = 300
 _LEX_COLS = ("c.id, c.src_id::text AS src_id, c.seat, c.src, c.gen, c.batch, c.project, c.first_ord, c.last_ord, "
              "c.char_start, c.char_end, c.time_first, c.time_last")
 _M_COLS = ("m.id, m.src_id, m.seat, m.src, m.gen, m.batch, m.project, m.first_ord, m.last_ord, m.char_start, "
@@ -479,12 +568,18 @@ def _score_lexical_chunks(cur, space: spaces.Space, chunk_rows: list[dict], term
         if partial:
             detail["reason"] = "the lexical rows are being rebuilt by the index walk"
         return [], detail
-    digests = sorted({r["text_sha256"] for r in chunk_rows})
     term_set = set(terms)
     lex_by_digest: dict[str, tuple[list[tuple[str, int]], float]] = {}
-    for start in range(0, len(digests), LEX_FETCH_BATCH):
-        ctxindex.check_deadline(deadline, f"lexical batch {start // LEX_FETCH_BATCH + 1}")
-        batch = digests[start:start + LEX_FETCH_BATCH]
+    stopped = None
+    # PR A (11 Dec 2026): newest first, and a budget that runs out after the first batch answers with what was probed.
+    for n, batch in enumerate(ctxindex.digest_windows(chunk_rows, LEX_FETCH_BATCH)):
+        try:
+            ctxindex.check_deadline(deadline, f"lexical batch {n + 1}")
+        except ctxindex.Deadline as exc:
+            if n == 0:
+                raise
+            stopped = str(exc)
+            break
         # LATERAL + LIMIT 1 forces mesh_ctx_lexical_pkey point lookups in sorted digest order and prevents planner
         # fallback to global GIN bitmap scans or TOAST-detoasting full-table Seq Scans at batch=2048.
         cur.execute(
@@ -531,10 +626,12 @@ def _score_lexical_chunks(cur, space: spaces.Space, chunk_rows: list[dict], term
             if score > 0.0:
                 hits.append(ctxindex._hit(r, score))
     ordered = ctxindex._order(hits)[:LEX_POOL]
-    detail = {"ran": True, "candidates": n, "scored_exactly": not truncated, "truncated": truncated or partial,
-              "partial": partial}
+    detail = {"ran": True, "candidates": n, "scored_exactly": not truncated and stopped is None,
+              "truncated": truncated or partial or stopped is not None, "partial": partial}
     if partial:
         detail["reason"] = "the lexical rows are being rebuilt by the index walk"
+    if stopped is not None:          # "partial" above means the index walk; this is the time budget (PR A)
+        detail.update(timed_out=True, stopped=stopped, reason=f"lexical arm {stopped} ({LEX_BUDGET_S:g} s)")
     return ordered, detail
 
 
@@ -715,7 +812,8 @@ def _lexical_arm(cur, space: spaces.Space, ns: str, q: str, f: ctxindex.Filters,
         if exact_chunks is not None:
             if len(exact_chunks) <= narrow_cap:
                 return _score_lexical_chunks(cur, space, exact_chunks, terms, partial, deadline=deadline)
-            capped_rows = sorted(exact_chunks, key=lambda r: -int(r["id"]))[:narrow_cap]
+            # newest by transcript time, not by insertion id (a late backfill holds high ids for old turns)
+            capped_rows = sorted(exact_chunks, key=lambda r: (r["time_last"], int(r["id"])), reverse=True)[:narrow_cap]
             return _score_lexical_chunks(cur, space, capped_rows, terms, partial, chunk_capped=True,
                                          deadline=deadline)
         chunk_rows, chunk_capped = _collect_lexical_chunks(cur, space, ns, f, narrow_cap, deadline=deadline)
@@ -755,6 +853,85 @@ def _run_lexical_arm(c, space: spaces.Space, ns: str, q: str, f: ctxindex.Filter
     except ctxindex.Deadline as exc:
         return [], {"ran": False, "candidates": 0, "truncated": True, "partial": False,
                     "timed_out": True, "reason": f"lexical arm {exc} ({LEX_BUDGET_S:g} s)"}
+
+
+def _rerank_chunked(q: str, docs: list[str]) -> providers.Reranked:
+    """providers.rerank over `docs` in requests of at most RERANK_CHUNK, the scores joined in document order.
+
+    ONE REQUEST, as before the chunking, for a pool of RERANK_ONE_REQUEST_MAX documents or fewer, and for a pool of any
+    size unless exactly ONE reranker is eligible (providers.content_providers). With two, the single request keeps its
+    failover: a first reranker too slow for the pool times out and the next one scores the whole pool with what is
+    left, where a search pinned to the first would score two requests on it and stay in fused order, every time.
+
+    The requests share ONE budget, RERANK_BUDGET_S. Every request after the first is pinned to the provider that
+    answered the first, so one ordering never mixes the scores of two rerankers. A request that does not run leaves the
+    WHOLE pool unscored (scores None, with every attempt so far): a partially scored pool is never ordered as if
+    reranked (providers.rerank).
+
+    PACE-AWARE STOP. Each request that ran is timed, and the slowest request seen in this search is kept. The next
+    request starts only when that time fits in what is left of the budget; otherwise a `not_tried` attempt gives the
+    numbers. Nothing starts once the budget is spent either ("budget spent"). Only the next request is forecast, never
+    the rest of the pool: a forecast of the whole pool would drop a pool of 100 whose first request is held up by a
+    queue wait (3 s of wait on 2.2 s of work at the GTX 1070's CUDA rate), where the single request of 100 finished in
+    about 14 s. The forecast is the slowest request WHOLE, not a time per document scaled to the next request's size: a
+    request has a fixed cost as well (not measured on the 1070), so a short last request scaled by its size could be
+    sent with too little time and time out.
+    So a reranker too slow for the pool costs a search the requests that fit, up to RERANK_BUDGET_S, and the pool then
+    stays in fused order with no transport failure, and so without the cooldown that a timeout starts for every rerank
+    caller in the process. THE STOP HAS NO MEMORY: while a reranker stays that slow, EVERY transcript search over
+    RERANK_ONE_REQUEST_MAX documents pays its requests up to the stop, reranks nothing and logs one line, where the old
+    single request cost one search its 15 s timeout and then skipped the reranker for 30 s for every caller.
+    WHAT SPLITTING STILL COSTS against the single request. Any delay of the first request counts as its time: a pool
+    whose work is under 10 s is left in fused order for a first-request wait over about 10 s minus half its work (whole
+    requests of 20; a short last request, forecast whole, lowers it a little), where the single request reranked it up
+    to 15 s minus its work (at the CUDA rate, 60 documents for a wait of about 6.8 to 8.4 s, 80 for about 5.7 to 6.2 s,
+    100 never). And every request pays the fixed cost, so a pool that fits one
+    request can need more than the budget as several; the stop then leaves it in fused order without a timeout. The
+    pace is a forecast, and two timeouts remain. The first request has only providers.rerank's own per-request
+    timeout, and it times out when RERANK_CHUNK documents alone need more. A later request that is slower than every
+    request before it can outlast what is left. With one eligible reranker a call has no failover, so the time of a
+    request is that reranker's own.
+
+    A pool left in fused order after an attempt is logged once, with that last attempt and no query or document text,
+    so a condition that stands (a slow or failing reranker) logs one line for every search over RERANK_CHUNK."""
+    eligible, _refused = providers.content_providers("rerank")
+    if len(docs) <= RERANK_ONE_REQUEST_MAX or len(eligible) != 1:
+        return providers.rerank(q, docs)
+    end = time.monotonic() + RERANK_BUDGET_S
+    scores: list[float] = []
+    attempts: list[dict] = []
+    pinned: str | None = None
+    slowest = 0.0                                            # seconds, the slowest request that ran
+
+    def unscored() -> providers.Reranked:
+        if attempts:                                         # none: no reranker is declared, and nothing was asked
+            last = attempts[-1]
+            log.warning("ctxsearch: a rerank pool of %d documents stays in fused order, %d scored before it stopped; "
+                        "last attempt: %s %s: %s", len(docs), len(scores), last.get("id"), last.get("verdict"),
+                        last.get("reason"))
+        return providers.Reranked(None, None, attempts)
+
+    for i in range(0, len(docs), RERANK_CHUNK):
+        started = time.monotonic()
+        left = end - started
+        if left <= 0:
+            attempts.append({"id": pinned, "verdict": "not_tried", "reason": "budget spent"})
+            return unscored()
+        chunk = docs[i:i + RERANK_CHUNK]
+        if slowest > left:                                   # the NEXT request only, at the slowest request's time
+            attempts.append({"id": pinned, "verdict": "not_tried", "reason": (
+                f"the next request may need {slowest:.2f}s (the slowest request so far), and {left:.2f}s of the "
+                f"budget is left; {len(docs) - i} of {len(docs)} documents unscored")})
+            return unscored()
+        got = providers.rerank(q, chunk, budget_s=left, provider_ids=None if pinned is None else {pinned})
+        took = time.monotonic() - started
+        attempts.extend(got.attempts)
+        if not got.ran:
+            return unscored()
+        slowest = max(slowest, took)
+        pinned = got.provider_id
+        scores.extend(got.scores)
+    return providers.Reranked(scores, pinned, attempts)
 
 
 def search(conn, space: spaces.Space, ns: str, q: str, f: ctxindex.Filters, *, k: int = 10, rerank: bool = True,
@@ -805,9 +982,13 @@ def search(conn, space: spaces.Space, ns: str, q: str, f: ctxindex.Filters, *, k
                 try:
                     vec_hits, cov, exact_chunks = ctxindex._search_core(
                         c, space, ns, qv, f, k=max(pool, LEX_POOL), want_exact_chunks=True,
-                        deadline=time.monotonic() + VECTOR_BUDGET_S,
+                        deadline=time.monotonic() + VECTOR_BUDGET_S, sig_k=max(pool, SIG_POOL),
                     )
                     vector_arm = {"ran": True, "provider": got.provider_id}
+                    if cov is not None and cov.stopped is not None:     # PR A: partial, newest first, and said so
+                        vector_arm.update(partial=True, timed_out=True,
+                                          reason=f"vector arm {cov.stopped} ({VECTOR_BUDGET_S:g} s); its newest "
+                                                 f"chunks were scored")
                 except ctxindex.Deadline as exc:
                     # No statement failed, so the transaction is clean and the lexical arm still runs in it.
                     vec_hits, cov, exact_chunks = [], None, None
@@ -817,11 +998,9 @@ def search(conn, space: spaces.Space, ns: str, q: str, f: ctxindex.Filters, *, k
                                                     deadline=time.monotonic() + LEX_BUDGET_S)
         timings["store_ms"] = (time.monotonic() - t) * 1000
     if not vector_arm["ran"] and not lex_detail["ran"]:
-        raise errors.ApiError(503, "E_EMBED_UNAVAILABLE",
-                              f"{vector_arm.get('reason')}; {lex_detail.get('reason') or 'the lexical arm did not run'}")
+        raise _nothing_answered(vector_arm, lex_detail.get('reason') or 'the lexical arm did not run', f)
     if not vector_arm["ran"] and not lex_hits:
-        raise errors.ApiError(503, "E_EMBED_UNAVAILABLE",
-                              f"{vector_arm.get('reason')}; the lexical arm ran alone and matched nothing")
+        raise _nothing_answered(vector_arm, "the lexical arm ran alone and matched nothing", f)
 
     by_id = {h.chunk_id: h for h in lex_hits}
     by_id.update({h.chunk_id: h for h in vec_hits})
@@ -857,7 +1036,7 @@ def search(conn, space: spaces.Space, ns: str, q: str, f: ctxindex.Filters, *, k
         readable = [h for h in cands if texts.get(h.chunk_id) is not None]
         unreadable = [h for h in cands if texts.get(h.chunk_id) is None]
         if readable:
-            rr = providers.rerank(q, [texts[h.chunk_id] or "" for h in readable])
+            rr = _rerank_chunked(q, [texts[h.chunk_id] or "" for h in readable])
         if rr is not None and rr.ran:
             rr_by_chunk = {h.chunk_id: float(s) for h, s in zip(readable, rr.scores)}
             ordered_cands = ([readable[i] for i in sorted(range(len(readable)), key=lambda i: (-rr.scores[i], i))]
@@ -872,8 +1051,16 @@ def search(conn, space: spaces.Space, ns: str, q: str, f: ctxindex.Filters, *, k
     shown = final_hits[:k]
     coverage = cov.as_dict() if cov is not None else {"path": None, "subset": None, "subset_at_least": False,
                                                       "scored": 0, "truncated": True,
+                                                      "partial": False, "stopped": None,
                                                       "shards_searched": [], "shards_skipped": [],
                                                       "oldest_covered": None}
+    # ONE rule (Codex P1 on #733): any arm a time budget stopped, at any point, makes the answer PARTIAL: a vector arm
+    # that scored part of its subset or none, a lexical arm that stopped between probes, before its first one or on a
+    # statement timeout. Built from both arms, so coverage never says COMPLETE while an arm ran out of time.
+    budget_reasons = [a.get("reason") or "an arm ran out of time" for a in (vector_arm, lex_detail) if a.get("timed_out")]
+    partial = bool(budget_reasons)
+    if partial:
+        coverage = {**coverage, "partial": True, "stopped": "; ".join(budget_reasons), "truncated": True}
     return {
         "namespace": ns, "space": space.name, "k": k, "collapse": collapse,
         "filter": {"seat": f.seat, "src": f.src,
@@ -896,11 +1083,16 @@ def search(conn, space: spaces.Space, ns: str, q: str, f: ctxindex.Filters, *, k
         # Committed manifests over WALK_GRACE_S old are not walked yet: catch-up, a re-walk, or a stalled walk.
         "index_behind": behind,
         "truncated": (coverage["truncated"] or lex_detail.get("truncated", False) or pool_truncated
-                      or len(collapsed_all) > len(shown) or len(final_hits) > len(shown) or stale > 0 or behind),
+                      or len(collapsed_all) > len(shown) or len(final_hits) > len(shown) or stale > 0 or behind
+                      or partial),
+        # PR A (oxxxxxx): a partial answer always says so, in a line a reader cannot miss.
+        "partial": partial,
+        "coverage_line": coverage_line(partial, coverage, budget_reasons, f),
         "timings": {name: round(ms, 1) for name, ms in timings.items()},
     }
 
 
-__all__ = ["ARM_GUARANTEE", "BUSY_RETRY_AFTER_S", "COLLAPSE", "E_BUSY", "FILTER_PARAMS", "LEX_BUDGET_S", "LEX_POOL",
-           "LEX_TIMEOUT_MS", "MAX_K", "RERANK_PER_GROUP", "STORE_CONCURRENCY", "STORE_QUEUE_S", "VECTOR_BUDGET_S",
-           "busy", "collapse_of", "configured_concurrency", "filters_from", "is_context_namespace", "search"]
+__all__ = ["ARM_GUARANTEE", "BUSY_RETRY_AFTER_S", "COLLAPSE", "E_BUSY", "E_TIMEOUT", "FILTER_PARAMS", "LEX_BUDGET_S", "LEX_POOL",
+           "LEX_TIMEOUT_MS", "MAX_K", "RERANK_BUDGET_S", "RERANK_CHUNK", "RERANK_ONE_REQUEST_MAX", "RERANK_PER_GROUP",
+           "STORE_CONCURRENCY", "STORE_QUEUE_S", "VECTOR_BUDGET_S", "busy", "collapse_of", "configured_concurrency",
+           "filters_from", "is_context_namespace", "search"]

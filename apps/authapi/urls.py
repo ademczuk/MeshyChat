@@ -16,6 +16,7 @@ urlpatterns = [
     path("v1/auth/owner/challenge", views.owner_challenge, name="auth-owner-challenge"),
     path("v1/auth/owner/sign-in", views.owner_sign_in, name="auth-owner-sign-in"),
     path("v1/auth/refresh", views.refresh, name="auth-refresh"),
+    path("v1/auth/dpop-nonce", views.dpop_nonce_view, name="auth-dpop-nonce"),
     # How a cookie session learns its CSRF token; without it a
     # headless owner cannot mint a pairing code (the project's design log (not part of this release) 016).
     path("v1/auth/me", views.me, name="auth-me"),

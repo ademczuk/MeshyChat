@@ -360,11 +360,11 @@ def test_a_v7_checkpoint_of_every_dialect_resumes_with_f3_off():
     for dialect in ("codex", "claude", "antigravity"):
         p = cp.ContextParser(SEAT, dialect, namespace=NS, session_id="v7-sess" if dialect == "antigravity" else None)
         v7 = {k: v for k, v in json.loads(json.dumps(p.state())).items()
-              if k not in ("f3", "tool_pending", "tool_seen", "newest_time", "f3_dialect")}
+              if k not in ("f3", "tool_pending", "tool_seen", "newest_time", "f3_dialect", "trim", "sent", "floor")}
         v7["v"] = 7
         frozen = json.dumps(v7, sort_keys=True)
         resumed = cp.ContextParser.from_state(v7, namespace=NS)
-        assert resumed.f3 is False and resumed.state()["v"] == 8
+        assert resumed.f3 is False and resumed.state()["v"] == 9
         assert json.dumps(v7, sort_keys=True) == frozen, "the caller's v7 dict must not be mutated"
 
 

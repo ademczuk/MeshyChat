@@ -116,7 +116,7 @@ v3 record. This section describes what holds once #632 is on main; it merges wit
   open and reserved; a converted v2 record backfills it from the claim revision's server time (#632 P1).
 - **One lease, by decision:** `lease_seconds` and `expiresAt` serve as both the deadline and the liveness signal
   (172800 s, or 48 h, for people; 7200 s or 600 s for seats and the dry-run project). Renew moves `expiresAt`.
-  oxxxxxx's TKT-7908/1215 spec fixed this for the Monday dry run. A split into a fixed `due_at` and a short
+  oxxxxxx's TKT-7465/1215 spec fixed this for the Monday dry run. A split into a fixed `due_at` and a short
   `heartbeat_expires_at` (cherry-pick P3.1) is deferred to claim.v4 and the server module.
 - **Who releases a person's claim:** the holder (the skill), or the inactivity job once the claim's own lease has
   passed with no activity. The skill (patch 0013) also lets the holder release an unchanged claimed pair after

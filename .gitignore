@@ -16,3 +16,5 @@ deploy/hqd/prod/env.ps1
 deploy/hqd/prod/secrets/
 deploy/hqd/prod/MAINTENANCE
 deploy/hqd/prod/pids.json
+# Twisted writes this cache beside a plugin it loads (mtls_config_check.py run by hand against this folder).
+deploy/hqd/prod/endpoint-plugin/twisted/plugins/dropin.cache

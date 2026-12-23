@@ -39,10 +39,12 @@ import unicodedata
 try:
     import antigravity_dialect
     import kimi_dialect
+    import secret_policy
     import transcript_cards as tc
 except ImportError:                                            # imported as a package module
     from . import antigravity_dialect
     from . import kimi_dialect
+    from . import secret_policy
     from . import transcript_cards as tc
 
 preferred_antigravity_path = antigravity_dialect.preferred_antigravity_path
@@ -54,9 +56,11 @@ MAX_STEP_CHARS = 1_000
 MAX_PLAN_STEPS = 256
 DEFAULT_BATCH_ITEMS = 256
 DIALECTS = ("codex", "claude", "antigravity", "kimi")
-STATE_VERSION = 8              # 8: F3 tool_exchange pairing state (27 Oct 2026); 7: antigravity rewind refs (26 Oct).
+STATE_VERSION = 9              # 9: lean upload (trim, sent, floor; 7 Dec 2026); 8: F3 tool_exchange pairing state
+                             # (27 Oct 2026); 7: antigravity rewind refs (26 Oct).
                              # The kimi dialect adds no checkpoint field. A v6 codex/claude/kimi state upgrades to v7
-                             # with ag_hwm=None, and a v7 state of any dialect to v8 with F3 off (_upgrade_state).
+                             # with ag_hwm=None, a v7 state of any dialect to v8 with F3 off, and a v8 state to v9
+                             # with the lean rules off (_upgrade_state).
 GENERATION = 1
 UNSCREENED_NAMESPACE = "shared/transcript-context"
 # F3 (ingest plan D1, step 3 item 8, step 9b; spec agreed with txxxx on <thread>). Off by default.
@@ -68,7 +72,20 @@ F3_IDLE_FLUSH_S = 24 * 3600    # by the caller's clock, only after this long: a 
 F3_MAX_PARTS = 128             # an exchange needing more parts than this is omitted too_large (a batch holds 256)
 F3_DIALECT_BYTES = 65_536     # a dialect adapter's own F3 checkpoint slot (antigravity: step pairing + early results)
 F3_EXCLUDED = ("encrypted_reasoning", "is_meta", "compact_summary", "tool_duplicate_result", "tool_duplicate_call",
-               "truncated_fields")
+               "truncated_fields", "tool_repeat")
+# Lean upload (oxxxxxx, 7 Dec 2026), three rules, each off until the uploader turns it on (--lean):
+#   1. a tool call's input or a tool result over RESULT_TRIM_OVER UTF-8 bytes goes out as its first RESULT_KEEP_HEAD
+#      bytes, a marker naming its whole size and sha256, and its last RESULT_KEEP_TAIL bytes (calls too: oxxxxxx
+#      9ee8ac, after the bytes were measured). Prose is untouched. The screens still read the WHOLE call and result
+#      first, so a secret in a cut middle still omits the exchange.
+#   2. a one-part tool_exchange whose text_sha256 this source already sent is not sent again (skipped tool_repeat).
+#      A split exchange is never deduplicated: the server needs every part of it.
+#   3. an item whose turn time is older than the floor the uploader sets (now minus --max-backfill-h) is not sent
+#      (skipped before_window), so switching a seat back on does not replay days of old turns.
+RESULT_TRIM_OVER = 8192
+RESULT_KEEP_HEAD = 2048
+RESULT_KEEP_TAIL = 1024
+SENT_SHAS = 2048               # rule 2: text_sha256 prefixes of the one-part exchanges this source sent, newest last
 _AG_TOOL_RESULTS = ("GENERIC", "TOOL_RESPONSE", "RUN_COMMAND", "VIEW_FILE", "CODE_ACTION", "GREP_SEARCH",
                     "LIST_DIRECTORY", "MCP_TOOL", "READ_URL_CONTENT", "SEARCH_WEB")
 _AG_COMPACT_TYPES = ("CHECKPOINT", "CONVERSATION_HISTORY")
@@ -211,8 +228,20 @@ def _upgrade_v7_state(state):
     return state
 
 
+def _upgrade_v8_state(state):
+    """Migrate a v8 checkpoint of any dialect to v9 with the lean rules off and nothing remembered, without mutating the
+    caller's dict. Lean is off for every source until the uploader turns it on, so its items are exactly the v8 parser's."""
+    if (isinstance(state, dict) and state.get("v") == 8
+            and state.get("dialect") in ("codex", "claude", "antigravity", "kimi")
+            and not any(k in state for k in ("trim", "sent", "floor"))):
+        upgraded = dict(state)
+        upgraded.update(v=9, trim=False, sent=[], floor="")
+        return upgraded
+    return state
+
+
 def _upgrade_state(state):
-    return _upgrade_v7_state(_upgrade_v6_state(state))
+    return _upgrade_v8_state(_upgrade_v7_state(_upgrade_v6_state(state)))
 
 
 def _utc_seconds(t):
@@ -229,7 +258,7 @@ def validate_state(state):
     state = _upgrade_state(state)
     keys = ("v", "seat", "dialect", "gen", "batch_items", "adapter_version", "denylist_sha256", "drop_machine_typed",
             "src", "subagent", "ordinal", "plan", "oversize", "final", "finished", "batch", "batch_count", "quarantined",
-            "ag_hwm", "screens", "f3", "tool_pending", "tool_seen", "newest_time", "f3_dialect")
+            "ag_hwm", "screens", "f3", "tool_pending", "tool_seen", "newest_time", "f3_dialect", "trim", "sent", "floor")
     if not isinstance(state, dict) or state.get("v") != STATE_VERSION or state.get("adapter_version") != CONTEXT_ADAPTER_VERSION:
         # Older versions lacked fields or tagged plan keys differently. The parser is deterministic, so a rebuild
         # from the start of the source gives the same bytes; resuming an old state would not.
@@ -249,7 +278,7 @@ def validate_state(state):
     if not isinstance(state["denylist_sha256"], str):
         bad.append("denylist_sha256")
     if not all(type(state[k]) is bool for k in ("drop_machine_typed", "subagent", "finished", "quarantined", "screens",
-                                                 "f3")):
+                                                 "f3", "trim")):
         bad.append("a flag")
     pending = state["tool_pending"]
     if not (isinstance(pending, list) and all(
@@ -262,7 +291,7 @@ def validate_state(state):
     seen = state["tool_seen"]
     if not (isinstance(seen, list) and len(seen) <= F3_SEEN_IDS and all(
             isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and len(e[0]) == 32
-            and e[1] in ("p", "f") for e in seen)):
+            and e[1] in ("p", "f", "k") for e in seen)):
         bad.append("tool_seen")
     if not isinstance(state["newest_time"], str):
         bad.append("newest_time")
@@ -272,6 +301,14 @@ def validate_state(state):
         bad.append("f3_dialect")
     if state["f3"] is False and (state["tool_pending"] or state["tool_seen"] or state["f3_dialect"]):
         bad.append("F3 pairing state on a source with F3 off")
+    sent = state["sent"]
+    if not (isinstance(sent, list) and len(sent) <= SENT_SHAS and len(set(sent)) == len(sent) and all(
+            isinstance(e, str) and len(e) == 32 and all(c in "0123456789abcdef" for c in e) for e in sent)):
+        bad.append("sent")
+    elif state["f3"] is False and sent:
+        bad.append("sent exchanges on a source with F3 off")
+    if not (isinstance(state["floor"], str) and (state["floor"] == "" or _utc_seconds(state["floor"]) is not None)):
+        bad.append("floor")
     src = state["src"]
     if src is not None and not (isinstance(src, str) and len(src) == 32 and all(c in "0123456789abcdef" for c in src)):
         bad.append("src")
@@ -378,6 +415,22 @@ def _split_text(text, budget):
     return pieces
 
 
+def _trim_result(text, what="result"):
+    """Lean rule 1: a tool call's input or result (`what`) over RESULT_TRIM_OVER UTF-8 bytes as its head, a marker and
+    its tail; any other text as it is. The cuts fall on character boundaries, so head and tail are within their byte
+    budgets and never split a character. The marker names the whole text's size and sha256, so it can still be
+    identified."""
+    text = tc._no_lone_surrogates(text)
+    raw = text.encode("utf-8")
+    if len(raw) <= RESULT_TRIM_OVER:
+        return text
+    head = raw[:RESULT_KEEP_HEAD].decode("utf-8", "ignore")
+    tail = raw[len(raw) - RESULT_KEEP_TAIL:].decode("utf-8", "ignore")
+    omitted = len(raw) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
+    return "%s\n[... %d bytes omitted; the whole %s is %d bytes, sha256 %s ...]\n%s" % (
+        head, omitted, what, len(raw), hashlib.sha256(raw).hexdigest(), tail)
+
+
 def _hex32(text):
     return _sha(tc._no_lone_surrogates(text))[:32]
 
@@ -453,9 +506,32 @@ def manifests(items, batch_items=DEFAULT_BATCH_ITEMS):
 class ContextParser:
     def __init__(self, seat, dialect, denylist=(), batch_items=DEFAULT_BATCH_ITEMS, gen=GENERATION,
                  drop_machine_typed=True, _state=None, namespace=None, session_id=None, subagent=False,
-                 source_path=None, f3=False):
+                 source_path=None, f3=False, secret_policy_name=None):
         if dialect not in DIALECTS:
             raise ValueError("dialect must be one of %s" % (DIALECTS,))
+        if secret_policy_name is not None and not secret_policy.valid(secret_policy_name):
+            raise ValueError("unknown secret policy")
+        # A seat's upload policy (secret_policy.py), None for every seat that stores its dialogue as written. It is the
+        # CALLER's, given again at every from_state, never part of the checkpoint: a checkpoint is the same bytes with
+        # and without it. secret_holds: (batch, classes) for every screen that met a hold class, for the uploader.
+        self.secret_policy = secret_policy_name
+        self.secret_holds = []
+        self._hold_mark = None       # the hold the last screen recorded, until the item it was for is pushed or dropped
+        # Under an upload policy with a time bound: the bound as it stood when this lane was first read or last froze a
+        # batch, in seconds (set_hold_floor; the uploader keeps it in the lane's enrollment record). A turn the bound
+        # has dropped SINCE then was inside it when its batch was first read, so it still holds that batch. None: no
+        # such memory, a dropped turn holds nothing.
+        self.hold_floor_s = None
+        self._oversize_hold = {}     # "h:" key -> the hold classes this parser found in that over-long plan step (_plan_verdict)
+        # Under an upload policy: whether the verdicts in the checkpoint's `oversize` are this policy's. The checkpoint
+        # does not say which screen gave a verdict (it is the same bytes with and without a policy), so the uploader
+        # says it, from the lane's enrollment record: True only for a lane that has been read under this policy since
+        # its first record. False: a step remembered as clean was never screened by this policy (issue #768).
+        self.plan_verdicts_trusted = True
+        # Under an upload policy: the uploader's reading of an item AS IT WILL BE STORED (HOLD classes of one value), or
+        # None. Asked in _push for a turn the bound has dropped since its batch was first read: the uploader reads the
+        # stored form only of items that are in a batch, and that turn no longer is.
+        self.stored_screen = None
         if not 1 <= batch_items <= 256:
             raise ValueError("a batch holds 1 to 256 items")
         if type(subagent) is not bool:
@@ -464,10 +540,16 @@ class ContextParser:
             raise ValueError("f3 must be a bool")
         self.f3 = f3                 # F3 item kinds; part of the enrollment identity (the uploader's metadata)
         self.tool_pending = []       # [tool_ref, name, call_text, time, native_ref]: calls waiting, in call order
-        self.tool_seen = []          # [tool_ref, "p"|"f"]: recent ids, paired or flushed result-missing
+        self.tool_seen = []          # [tool_ref, "p"|"f"|"k"]: recent ids, paired, flushed result-missing, or (under a
+        #                              policy) sent early for a key in the call, its result still to be omitted.
+        #                              NAMED RESIDUAL: a parser older than "k" refuses a checkpoint that holds one, so
+        #                              after a ROLLBACK on a policy seat such a source needs a new store.
         self.newest_time = ""        # the newest record time seen (utc_instant), the flush's data clock
         self.f3_dialect = {}         # a dialect adapter's own F3 state, JSON only, at most F3_DIALECT_BYTES
         self._unit = None            # [first item index, F1 items reserved] of the record being parsed (_f3_room)
+        self.trim = False            # lean rules 1 and 2 (the uploader's --lean); kept in the checkpoint
+        self.sent = []               # lean rule 2: text_sha256[:32] of one-part exchanges sent, newest last
+        self.floor = ""              # lean rule 3: items whose time is before this utc_instant are not sent
         self.seat, self.dialect, self.gen = seat, dialect, gen
         self.batch_items, self.drop_machine_typed = batch_items, drop_machine_typed
         self.names = ClientNames(denylist)
@@ -529,6 +611,7 @@ class ContextParser:
             self.tool_seen = [list(e) for e in _state["tool_seen"]]
             self.newest_time = _state["newest_time"]
             self.f3_dialect = json.loads(json.dumps(_state["f3_dialect"]))
+            self.trim, self.sent, self.floor = _state["trim"], list(_state["sent"]), _state["floor"]
 
     # ---- checkpoint state: advances only through feed(), so a caller commits it with its offset -------------
 
@@ -543,17 +626,37 @@ class ContextParser:
                 "ag_hwm": list(self.ag_hwm) if self.ag_hwm is not None else None,
                 "screens": self.screens, "f3": self.f3, "tool_pending": [list(e) for e in self.tool_pending],
                 "tool_seen": [list(e) for e in self.tool_seen], "newest_time": self.newest_time,
-                "f3_dialect": json.loads(json.dumps(self.f3_dialect))}
+                "f3_dialect": json.loads(json.dumps(self.f3_dialect)),
+                "trim": self.trim, "sent": list(self.sent), "floor": self.floor}
+
+    def set_hold_floor(self, floor):
+        """See hold_floor_s. A value that is not a utc_instant holds for every dropped turn (it cannot be compared, and
+        a hold must not be lost to a damaged record)."""
+        if floor is None:
+            self.hold_floor_s = None
+        else:
+            at = _utc_seconds(floor) if isinstance(floor, str) else None
+            self.hold_floor_s = float("-inf") if at is None else at
+
+    def raise_floor(self, floor):
+        """Lean rule 3: from now on, items whose time is before `floor` (a utc_instant) are not sent. The floor only
+        rises: a later, lower value is ignored, so a re-parse from a checkpoint drops what that checkpoint dropped."""
+        at = _utc_seconds(floor) if isinstance(floor, str) else None
+        if at is None:
+            raise ValueError("a floor is a utc_instant")
+        if not self.floor or at > _utc_seconds(self.floor):
+            self.floor = floor
 
     @classmethod
-    def from_state(cls, state, denylist=(), namespace=None, f3=None):
+    def from_state(cls, state, denylist=(), namespace=None, f3=None, secret_policy_name=None):
         """Resume a checkpoint. The screens come from the state, and `namespace`, when given, must agree with them:
         a checkpoint written unscreened is never resumed for a screened namespace, nor the other way round. `f3`,
         when given, must agree with the state's too: one source never mixes F1 and F3 items."""
         validate_state(state)
         state = _upgrade_state(state)
         parser = cls(state["seat"], state["dialect"], denylist, state["batch_items"], state["gen"],
-                     state["drop_machine_typed"], _state=state, f3=state["f3"] if f3 is None else f3)
+                     state["drop_machine_typed"], _state=state, f3=state["f3"] if f3 is None else f3,
+                     secret_policy_name=secret_policy_name)
         if parser.names.digest() != state["denylist_sha256"]:
             raise ValueError("the client-name list differs from the one the state was written with")
         if namespace is not None and screens_apply(namespace) != state["screens"]:
@@ -630,7 +733,7 @@ class ContextParser:
         elif payload.get("type") == "function_call" and payload.get("name") == "update_plan" and not self.subagent:
             try:
                 steps = json.loads(payload.get("arguments") or "{}").get("plan")
-            except (ValueError, AttributeError, TypeError):
+            except (ValueError, AttributeError, TypeError, RecursionError):   # nested too deep to read: unreadable too
                 steps = None
             if not isinstance(steps, list):
                 self.skipped.append(("plan_unreadable", payload.get("call_id")))
@@ -645,7 +748,7 @@ class ContextParser:
         if payload.get("type") == "function_call" and payload.get("name") == "update_plan" and time:
             try:
                 steps = json.loads(payload.get("arguments") or "{}").get("plan")
-            except (ValueError, AttributeError, TypeError):
+            except (ValueError, AttributeError, TypeError, RecursionError):
                 return 0
             if isinstance(steps, list):
                 return len(self._plan_diff(self.plan, [(s.get("step"), s.get("status")) for s in steps
@@ -1025,7 +1128,12 @@ class ContextParser:
                             self.flush_pending(everything=True, only=tref)
                         else:
                             self._tool_result(tid, w[2], w[3], tc.utc_instant(w[4]) or None, w[5])
-                    elif any(e[0] == tref for e in self.tool_pending):
+                    elif (any(e[0] == tref for e in self.tool_pending)
+                          or (explicit_c_id is None and any(e == [tref, "k"] for e in self.tool_seen))):
+                        # Also for a call the policy sent out early for its key (_tool_call): it has left tool_pending,
+                        # and without its step its result would wait as an unclaimed early result and go out as an
+                        # ordinary exchange, where the whole exchange was omitted before (GitHub Codex on #773). A call
+                        # with an id of its own needs no step: its result finds the "k" mark by that id.
                         self._ag_step_push(target_step, tid, p_ns)
         if "content" in trunc:
             self._excluded("truncated_fields", ref)
@@ -1323,6 +1431,17 @@ class ContextParser:
         return value
 
     def _screen(self, *texts):
+        if self.secret_policy:
+            # The seat's upload policy, on the whole text, before any cut, whatever the item's time. A hold class marks
+            # the batch for the uploader; the item is omitted either way, so no text of it is ever in an item. A screen
+            # that cannot run raises (ScreenUnavailable), and the uploader holds the batch until a pass on which the
+            # screen runs: no release lifts that.
+            self._hold_mark = None
+            hold, omit = secret_policy.classify(texts)
+            if hold:
+                self.secret_holds.append((self.batch, hold))
+                self._hold_mark = len(self.secret_holds) - 1
+            return "secret" if hold or omit else None
         if not self.screens:
             return None                          # shared/transcript-context: kept as written, see the docstring
         for text in texts:
@@ -1341,11 +1460,38 @@ class ContextParser:
         self._push(value)
 
     def _push(self, value):
+        mark, self._hold_mark = self._hold_mark, None
+        if self.secret_policy and _utc_seconds(value.get("time")) is None:
+            self._unhold(mark)
+            return self.skipped.append(("bad_time", None))       # under a policy a turn without a real time never goes
+        if self.floor:
+            at = _utc_seconds(value.get("time"))
+            if at is not None and at < _utc_seconds(self.floor):
+                # A turn the time bound drops holds nothing, UNLESS it was inside the bound when this lane's open batch
+                # was first read: then it has held that batch, and its ageing out a second later must not let the
+                # batch's clean rest go. That is decided from the turn's own time, not from a record of the hold, so
+                # a hold record that failed to be written loses nothing (the seat's closure read dc1fc2).
+                if self.hold_floor_s is None or at < self.hold_floor_s:
+                    self._unhold(mark)
+                elif mark is None and self.stored_screen is not None and value.get("item") != "omitted":
+                    # Still at or after the floor on record, so it was in its batch when the batch was first read, and
+                    # the uploader may have held the batch for what only its STORED form shows. That hold too must be
+                    # found again from the source: the item is gone from the batch, so it is read here (the seat's
+                    # closure read 0ca738: with the hold's record unwritten, the clean rest went a second later).
+                    hold = self.stored_screen(value)
+                    if hold:
+                        self.secret_holds.append((self.batch, tuple(hold)))
+                return self.skipped.append(("before_window", None))
         self.items.append(value)
         self.ordinal += 1
         self.batch_count += 1
         if self.batch_count >= self.batch_items:
             self.close_batch()
+
+    def _unhold(self, mark):
+        """Take back the hold the last screen recorded: its item is not going anywhere."""
+        if mark is not None and mark == len(self.secret_holds) - 1:
+            del self.secret_holds[mark]
 
     def close_batch(self):
         """End the current batch: the next item opens the next one. Batches are the uploader's cut (a local atomic
@@ -1412,11 +1558,37 @@ class ContextParser:
             return self.skipped.append(("tool_duplicate_call", native_ref))
         if not isinstance(name, str) or not name or len(name) > 256:
             name = None
-        self.tool_pending.append([tool_ref, None if name is None else tc._no_lone_surrogates(name),
-                                  tc._no_lone_surrogates(call_text), time or "",
-                                  native_ref if isinstance(native_ref, str) else None])
+        entry = [tool_ref, None if name is None else tc._no_lone_surrogates(name),
+                 tc._no_lone_surrogates(call_text), time or "",
+                 native_ref if isinstance(native_ref, str) else None]
+        if (self.secret_policy and _utc_seconds(entry[3]) is not None and self._f3_room() >= 1
+                and self._call_holds(entry[1], entry[2])):
+            # Under a policy a call is screened when it is READ (issue #768). A session that ended on a call with a key
+            # in it held nothing and alerted nobody until the call was flushed, F3_IDLE_FLUSH_S (24 h) later. A call
+            # with a HOLD class is due at once and goes the way of a call whose result never came: _exchange screens
+            # it again, omits it and marks its batch. Its id is remembered as "k": its result, if one comes, is omitted
+            # too (_tool_result), as it was when the two went out as one exchange. Every other call waits as before
+            # (an OMIT class holds and alerts nothing, so nothing of it was ever late).
+            # ONLY a call that can be held where it stands: one with no usable time, or with no room left in its
+            # record, is dropped by _exchange BEFORE its screen, and sent early it would lose its hold and then have
+            # its result omitted with nobody told. Such a call waits and is screened with its result, as before.
+            self._flush_one(entry)
+            return self._seen(tool_ref, "k")
+        self.tool_pending.append(entry)
         while self.tool_pending and len(serialize(self.tool_pending)) > F3_PENDING_BYTES:
             self._flush_one(self.tool_pending.pop(0))         # the oldest waits no longer: result missing
+
+    def _call_holds(self, name, call_text):
+        """Whether the seat's policy finds a HOLD class in a call, by what _exchange will read of it: its name, its text
+        and the strings inside its JSON. Marks nothing (the exchange's own screen does that). A screen that cannot run
+        raises ScreenUnavailable, as it does for an item: the uploader holds the batch until a pass on which it runs."""
+        raw = [t for t in (name, call_text) if t]
+        try:
+            raw += _json_strings(call_text)
+        except RecursionError:
+            raise secret_policy.ScreenUnavailable("invalid_input") from None
+        hold, _omit = secret_policy.classify(raw)
+        return bool(hold)
 
     def _tool_result(self, tool_id, result_text, is_error, time, native_ref):
         if not self.f3:
@@ -1431,6 +1603,16 @@ class ContextParser:
                 return self._exchange(tool_ref, e[1], e[2], result_text, "ok", status, e[3] or time, e[4] or native_ref)
         if any(e[0] == tool_ref and e[1] == "p" for e in self.tool_seen):
             return self.skipped.append(("tool_duplicate_result", native_ref))
+        if any(e[0] == tool_ref and e[1] == "k" for e in self.tool_seen):
+            # The result of a call that went out early because the policy found a key in it (_tool_call): omitted,
+            # whatever it holds itself, as it was while the two were one exchange. It is screened all the same, so a
+            # key in the result holds the batch the result falls into.
+            # A result with no usable time of its own goes out under the newest record time (the data clock, at or after
+            # its call's). Under its own it would be dropped as no_time BEFORE its screen, and a key only in the result
+            # would hold and alert nothing, where the pair went out under the call's time (GitHub Codex on #773).
+            self._seen(tool_ref, "p")
+            when = time if _utc_seconds(time) is not None else (self.newest_time or time)
+            return self._exchange(tool_ref, None, None, result_text, "missing", status, when, native_ref, omit=True)
         # A late result (its call already went out result-missing), or one whose call is older than the window.
         self._seen(tool_ref, "p")
         self._exchange(tool_ref, None, None, result_text, "missing", status, time, native_ref)
@@ -1479,11 +1661,9 @@ class ContextParser:
         self._ag_drop_step_ref(e[0])
         self._exchange(e[0], e[1], e[2], None, "ok", "missing", e[3], e[4])
 
-    def _exchange(self, tool_ref, name, call_text, result_text, call_status, result_status, time, native_ref):
+    def _exchange(self, tool_ref, name, call_text, result_text, call_status, result_status, time, native_ref, omit=False):
         """One call and its result as one item, or as ordered parts when it is too large. Both screens run on the
         WHOLE exchange before any split, so a secret across a part boundary is still caught."""
-        whole = json.dumps({"tool": name, "call": call_text, "result": result_text},
-                           ensure_ascii=False, separators=(",", ":"))
         if not time:
             return self.skipped.append(("no_time", native_ref))
         room = self._f3_room()
@@ -1493,19 +1673,46 @@ class ContextParser:
         # ({"password":"..."}, KEY="...") does not match a detector in `whole` (GitHub Codex on 0a7517dc,
         # context_parser.py:888). They are the exchange's whole content, unsplit, so a secret across a part boundary
         # is caught too; screening the escaped `whole` as well caught nothing they miss (its mutant survived).
-        reason = self._screen(*[t for t in (name, call_text, result_text) if t])
-        if not reason:
+        raw = [t for t in (name, call_text, result_text) if t]
+        if self.secret_policy:
+            # ONE screen over the raw fields and the strings inside them: with two, a looser class in the raw text
+            # ended the screening before a key that shows only in the decoded strings was seen, and the item was
+            # omitted with no hold (the independent read of 91fdfa8b, P2-1). JSON too deep to walk is a screen that
+            # could not run, not a clean one.
+            try:
+                raw += [*_json_strings(call_text), *_json_strings(result_text)]
+            except RecursionError:
+                raise secret_policy.ScreenUnavailable("invalid_input") from None
+        reason = self._screen(*raw)
+        if not reason and not self.secret_policy:
             # A structured call or result reached here as _tool_text's JSON, which escapes every quote inside it, so a
             # quoted secret in a text block ({"password":"..."}) did not match. Its strings are screened as they were
             # (GitHub Codex on 899aca19, context_parser.py:611).
             reason = self._screen(*_json_strings(call_text), *_json_strings(result_text))
-        if reason:
-            return self._omit(time, native_ref, reason)
+        if reason or omit:
+            return self._omit(time, native_ref, reason or "secret")
+        if self.trim:                                          # lean rule 1, after the screens read both whole
+            if call_text is not None:
+                call_text = _trim_result(call_text, "call")
+            if result_text is not None:
+                result_text = _trim_result(result_text)
+        whole = json.dumps({"tool": name, "call": call_text, "result": result_text},
+                           ensure_ascii=False, separators=(",", ":"))
         extra = {"tool_ref": tool_ref, "tool": name, "call_status": call_status, "result_status": result_status,
                  "exchange_sha256": _sha(whole)}
         value = self._base("tool_exchange", time, native_ref)
         value.update(extra, part=1, parts=1, text=whole, text_sha256=_sha(whole))
         if len(serialize(value)) <= MAX_VALUE_BYTES:
+            if self.trim:                                      # lean rule 2: one-part exchanges only
+                seen = value["text_sha256"][:32]
+                if seen in self.sent:
+                    return self.skipped.append(("tool_repeat", native_ref))
+                before = len(self.items)
+                self._push(value)
+                if len(self.items) > before:                   # sent, not dropped by the floor
+                    self.sent.append(seen)
+                    del self.sent[:-SENT_SHAS]
+                return
             return self._push(value)
         probe = dict(value, ordinal=self.ordinal + F3_MAX_PARTS, batch=self.batch + F3_MAX_PARTS,
                      part=F3_MAX_PARTS, parts=F3_MAX_PARTS, text="", text_sha256="0" * 64)
@@ -1599,15 +1806,55 @@ class ContextParser:
                 events += [("added", key, None)] * sum(after)
         return new, events
 
+    def _plan_verdict(self, key, clean, remembered):
+        """Under an upload policy: the verdict for ONE event of an over-long plan step, with its hold, found for THIS
+        event so that the hold falls on the batch the event is written into.
+        - The record still carries the step's text: it is screened now, whatever was remembered. A verdict remembered
+          from before the policy, or seeded without it, is no verdict of this policy (issue #768, GitHub Codex on #766
+          at 0a2d8f7d: such a step went out as a size omission with no hold).
+        - The text is gone (the step was removed) and this parser screened it earlier: those classes stand.
+        - The text is gone and this parser never saw it (resumed from a checkpoint): a step remembered as "secret"
+          cannot be told from a key, and a step remembered as clean in a lane that was not under this policy from its
+          first record was never screened by it. Both hold (class plan_step_unseen). A step remembered as clean in a
+          lane this policy has read from the start is clean.
+        A remembered verdict is never made weaker here."""
+        self._hold_mark = None
+        if clean is not None:
+            hold, omit = secret_policy.classify([clean])
+            hold = tuple(hold)
+            self._oversize_hold[key] = hold
+            reason = "secret" if hold or omit else remembered
+        elif key in self._oversize_hold:
+            hold, reason = self._oversize_hold[key], remembered
+        elif remembered == "secret" or (remembered is None and not self.plan_verdicts_trusted):
+            hold, reason = ("plan_step_unseen",), "secret"
+        else:
+            hold, reason = (), remembered
+        if hold:
+            self.secret_holds.append((self.batch, tuple(hold)))
+            self._hold_mark = len(self.secret_holds) - 1
+        return reason
+
     def _plan(self, steps, time, native_ref):
+        texts = {}                   # the over-long steps this record still carries, by key
         for step, _status in steps:
             if not isinstance(step, str) or not step.strip():
                 continue
             key = self._step_key(step)
-            if key.startswith("h:") and key not in self.oversize:
+            if not key.startswith("h:"):
+                continue
+            clean = tc._no_lone_surrogates(step)
+            texts[key] = clean
+            if key not in self.oversize:
                 # an oversize step is screened now, whole, and only its verdict and size are remembered
-                clean = tc._no_lone_surrogates(step)
                 self.oversize[key] = {"bytes": len(clean.encode("utf-8")), "reason": self._screen(clean)}
+                if self.secret_policy:
+                    # The verdict is remembered, the hold is not: it is found again for each event below, so that it
+                    # falls on the batch and the time of the EVENT (GitHub Codex on #766 at 0f78bbd1: a step added
+                    # before the bound and completed inside it went out as an omission with no hold).
+                    mark, self._hold_mark = self._hold_mark, None
+                    self._oversize_hold[key] = tuple(self.secret_holds[mark][1]) if mark is not None else ()
+                    self._unhold(mark)
         new, events = self._plan_diff(self.plan, steps)
         if not time:
             self.skipped.append(("no_time", native_ref))
@@ -1617,8 +1864,13 @@ class ContextParser:
         for event, key, counts in events:
             if key.startswith("h:"):
                 big = self.oversize[key]
-                if big["reason"]:
-                    self._omit(time, native_ref, big["reason"])
+                reason = big["reason"]
+                if self.secret_policy:
+                    reason = self._plan_verdict(key, texts.get(key), reason)
+                    if reason != big["reason"]:
+                        big = self.oversize[key] = {"bytes": big["bytes"], "reason": reason}
+                if reason:
+                    self._omit(time, native_ref, reason)
                 else:
                     self._omit(time, native_ref, "too_large", big["bytes"])
             else:

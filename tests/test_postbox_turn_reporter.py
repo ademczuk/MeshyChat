@@ -418,3 +418,132 @@ def test_run_reports_all_four_dialects_and_scopes_unsurfaced_tracker_to_claude_c
     assert "--unsurfaced" not in calls["kimi-seat"]
     for name in ("ag-seat", "kimi-seat"):
         assert not (store_root / name / "unsurfaced.json").exists()
+
+
+# ---- source limit (13 Dec 2026, a reviewer's patch dc3b1961): subagents do not count toward MAX_SOURCES ----------
+
+def test_claude_subagent_files_do_not_count_toward_the_source_limit(tmp_path):
+    """vxxxxxxxxxx-prod (281: 229 subagents + 52 mains) and nxxxxx-prod (530) raised source_limit on every pass: the
+    subagent transcripts were counted before they were excluded. Direct and workflow subagents are dropped first."""
+    main = tmp_path / "proj" / "sess.jsonl"
+    main.parent.mkdir(parents=True)
+    record(main, "2026-12-13T08:00:00Z")
+    subs = []
+    for n in range(reporter.MAX_SOURCES + 40):
+        p = tmp_path / "proj" / "sess" / "subagents" / ("agent-%03d.jsonl" % n)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        record(p, "2026-12-13T08:05:00Z", "task_complete")
+        subs.append(str(p))
+    wf = tmp_path / "proj" / "sess" / "subagents" / "workflows" / "wf1" / "step.jsonl"
+    wf.parent.mkdir(parents=True)
+    record(wf, "2026-12-13T08:06:00Z", "task_complete")
+    got = reporter.Reporter().observe([str(main)] + subs + [str(wf)])
+    assert got == {"state": "open", "item_at": "2026-12-13T08:00:00+00:00"}, "the main session decides, no source_limit"
+    assert reporter._is_claude_subagent_path(str(wf)) and not reporter._is_claude_subagent_path(str(main))
+    assert not reporter._is_claude_subagent_path(str(tmp_path / "subagents" / "x" / "main" / "sess.jsonl")), (
+        "an unrelated ancestor named subagents does not make a main session a subagent")
+
+
+def test_more_than_max_sources_main_sessions_keep_the_newest(tmp_path, monkeypatch):
+    monkeypatch.setattr(reporter, "MAX_SOURCES", 4)
+    paths = []
+    for n in range(6):
+        p = tmp_path / ("m%d.jsonl" % n)
+        record(p, "2026-12-13T08:0%d:00Z" % n, "task_complete" if n < 5 else "task_started")
+        os.utime(p, (1_000_000 + n, 1_000_000 + n))
+        paths.append(str(p))
+    assert reporter.Reporter().observe(paths)["state"] == "open", "the newest file (open) is among the kept four"
+    os.utime(paths[5], (1, 1))                                   # now the oldest: left out, the rest are closed
+    assert reporter.Reporter().observe(paths)["state"] == "closed"
+
+
+def test_a_raw_list_past_max_raw_sources_is_still_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(reporter, "MAX_RAW_SOURCES", 5)
+    with pytest.raises(ValueError, match="source_limit"):
+        reporter.Reporter().observe([str(tmp_path / ("x%d.jsonl" % n)) for n in range(6)])
+
+
+def test_a_sidechain_header_marks_a_claude_subagent_file(tmp_path):
+    main, side = tmp_path / "main.jsonl", tmp_path / "side.jsonl"
+    record(main, "2026-12-13T08:00:00Z", "task_complete")
+    side.write_bytes(json.dumps({"type": "event_msg", "timestamp": "2026-12-13T08:01:00Z", "isSidechain": True,
+                                 "payload": {"type": "task_started", "text": "SECRET"}}).encode() + b"\n")
+    assert reporter.Reporter().observe([str(main), str(side)])["state"] == "closed", "the sidechain file is excluded"
+
+
+def test_a_failed_report_names_only_an_allowlisted_reason(tmp_path, monkeypatch):
+    statuses = []
+    r = reporter.Reporter()
+    for message, want in (("source_limit", "source_limit"), ("C:/Users/PRIVATE/path.jsonl", None)):
+        monkeypatch.setattr(r, "observe", lambda sources, m=message: (_ for _ in ()).throw(ValueError(m)))
+        r.next_try = 0
+        r.tick({}, ["x"], now=0, send=lambda *a: True, status=lambda **kw: statuses.append(kw))
+        assert statuses[-1]["turn_report_result"] == "failed" and statuses[-1]["turn_report_reason"] == want
+    assert "PRIVATE" not in str(statuses)
+
+
+def test_codex_header_subagents_past_max_sources_do_not_evict_older_active_main(tmp_path):
+    """codex-bxxxxx-cli 1f4416 P1: 260 newer Codex child logs must not push an older active main out of 256 slots."""
+    main = tmp_path / "main-session.jsonl"
+    main.write_bytes(
+        json.dumps({"type": "session_meta", "timestamp": "2026-12-13T08:00:00Z",
+                    "payload": {"source": "cli"}}).encode() + b"\n"
+    )
+    record(main, "2026-12-13T08:00:30Z", "task_started", append=True)
+    os.utime(main, (1_000_000, 1_000_000))
+
+    children = []
+    for n in range(reporter.MAX_SOURCES + 4):  # 260 recent Codex child logs > MAX_SOURCES (256)
+        child = tmp_path / ("codex-child-%03d.jsonl" % n)
+        child.write_bytes(
+            json.dumps({"type": "session_meta", "timestamp": "2026-12-13T08:05:00Z",
+                        "payload": {"source": {"subagent": {"thread_id": "parent-%d" % n}}}}).encode() + b"\n"
+            + json.dumps({"type": "event_msg", "timestamp": "2026-12-13T08:06:00Z",
+                          "payload": {"type": "task_complete", "text": "SECRET"}}).encode() + b"\n"
+        )
+        os.utime(child, (2_000_000 + n, 2_000_000 + n))
+        children.append(str(child))
+
+    r = reporter.Reporter()
+    got = r.observe(children + [str(main)])
+    assert got == {"state": "open", "item_at": "2026-12-13T08:00:30+00:00"}
+    assert list(r.files) == [str(main)]
+    assert len(r.excluded_children) == reporter.MAX_SOURCES + 4
+    # Second tick reuses cached child signatures without letting children take main slots.
+    assert r.observe(children + [str(main)]) == got
+    # A grown child file is re-verified and still excluded rather than taking a main slot.
+    record(tmp_path / "codex-child-000.jsonl", "2026-12-13T08:07:00Z", "task_complete", append=True)
+    assert r.observe(children + [str(main)]) == got
+
+
+def test_other_header_only_subagents_do_not_consume_main_slots(tmp_path, monkeypatch):
+    """Header-only Antigravity, Claude isSidechain, and moved Kimi children are excluded before taking main slots."""
+    monkeypatch.setattr(reporter, "MAX_SOURCES", 2)
+    main = tmp_path / "main.jsonl"
+    record(main, "2026-12-13T08:00:00Z", "task_started")
+    os.utime(main, (1_000_000, 1_000_000))
+
+    ag_sub = tmp_path / "ag_sub.jsonl"
+    ag_sub.write_bytes(
+        json.dumps({"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE",
+                    "status": "DONE", "created_at": "2026-12-13T08:05:00Z"}).encode() + b"\n"
+    )
+    side = tmp_path / "claude_side.jsonl"
+    side.write_bytes(
+        json.dumps({"type": "event_msg", "timestamp": "2026-12-13T08:06:00Z", "isSidechain": True,
+                    "payload": {"type": "task_complete"}}).encode() + b"\n"
+    )
+    kimi_sub = tmp_path / "moved_kimi_child.jsonl"
+    kimi_sub.write_bytes(
+        b'{"type":"metadata","protocol_version":"1.5","created_at":1793612764804}\n'
+        b'{"type":"runtime.set_binding","agentId":"agent-7","time":1793612770000}\n'
+        b'{"type":"agent.turn.ended","outcome":"done","time":1793612790000,"kind":"event"}\n'
+    )
+    for idx, p in enumerate((ag_sub, side, kimi_sub), start=1):
+        os.utime(p, (2_000_000 + idx, 2_000_000 + idx))
+
+    r = reporter.Reporter()
+    assert r.observe([str(ag_sub), str(side), str(kimi_sub), str(main)]) == {
+        "state": "open", "item_at": "2026-12-13T08:00:00+00:00",
+    }
+    assert list(r.files) == [str(main)]

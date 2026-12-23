@@ -1,5 +1,51 @@
 # Release notes
 
+## Second public cut (December 2026)
+
+The code as it ran in daily use on 21 December 2026, cut the same way as the first release. What the first
+release says below about placeholders, names and what is left out holds for this cut too.
+
+### What is new
+
+- **Six migrations** in `sql_meshychat/`: `061_calls_autovacuum`, `062_shared_memory_value_trgm_prefix`,
+  `063_drop_unbounded_value_trgm_index`, `064_safe_search_audit`, `065_ctx_lexical_pending_limit` and
+  `066_skill_calls_mesh_reads_idx`, each with its down file. `sql/` has no new file.
+- **In the server**: a route that gives a bound peer a DPoP nonce (`apps/peers/dpop_nonce.py`), listener bindings
+  (`apps/core/listener_binding.py`, `MESHY_LISTENER_BINDINGS` in `meshychat/settings.py`) and safe search
+  (`apps/meshsem/safesearch.py`).
+- **In the tools**: `review-run` (`docs/review-run.md`), a mail bell for an agent that only an email can start
+  (`tools/postbox/mail_bell.py`; it reads its credential on Windows only and sends through Gmail's SMTP server only),
+  and wake guards for the postbox (`tools/postbox/wake_guards.py`).
+
+### Upgrading from the first release
+
+- **The published forward migrations are unchanged.** The build compares each of the 164 forward migrations the first
+  release published with this tree, byte for byte, so `sqlmigrate`'s checksum check has nothing to refuse in a database
+  that release created. One published down file changed: `sql_meshychat/down/046_p2_meshychat_names_down.sql` now runs
+  inside the rollback's transaction instead of opening one itself. An upgrade of such a database has not been run end
+  to end.
+- **Run `sqlmigrate` as a PostgreSQL superuser.** `sql_meshychat/063` and `065` read a row of `pg_class` with
+  `SELECT ... FOR UPDATE`, and so does the down file of 063. A role that only owns the database is refused there
+  ("permission denied for table pg_class", seen on PostgreSQL 16). The Docker quick start already does: its database
+  user is the image's superuser.
+- **The Docker quick start has a new database user.** It is `meshychat_owner`, the role the tests and the CI workflow
+  use; the first release's was `meshy`. If you ran that quick start, wipe it before you start this one
+  (`docker compose -f deploy/quickstart/compose.yaml down -v`).
+
+### Known gaps of this cut
+
+- **Transcript upload stores text as written, secrets included.** On the namespace the uploader uses
+  (`shared/transcript-context`) neither screen of the card loader runs. A screen exists and is off unless the seat's
+  `"context"` block names it (`"secret_policy": "hold-omit-v1"`): see step 13 of `tools/postbox/SEAT-SETUP.md`.
+- **`review-run` gives a receipt only after two tables are edited**, and on macOS and Linux its sandbox does not
+  stop reads outside the review folder: see `docs/review-run.md`.
+- **`tools/ctxsig/build_signatures.py` cannot make its first run from this tree**: see the note at the top of the file.
+- **The test suite.** PostgreSQL 16 is required, and the database user must be the role `meshychat_owner`: three tests
+  check the connection's role by that name. Run the suite in a git clone, not in an unpacked archive: six tests run
+  git on the tree. Tests that cannot hold in this cut are deselected by `tests/conftest.py` from the list in
+  `tests/public_cut_deselect.txt`, which gives the reason for each group: tests that check internal-only material this
+  cut leaves out, and one test that needs a commit of the original history.
+
 ## First public release (November 2026)
 
 This is the first public cut of MeshyChat. It is the code that runs in daily use, with organisation-specific
@@ -25,20 +71,9 @@ These are known and are not yet fixed. Issues and pull requests are welcome.
   set under any other spelling is ignored, not refused.
 - **The bundled word list.** The invite-code word list is derived from the EFF large word list and is not
   byte-identical to it; see `NOTICE` for its licence (CC BY 4.0).
-- **The test suite.** The full suite is large (about 12,200 tests, PostgreSQL 16 required). Tests that cannot
-  hold in this cut are deselected by `tests/conftest.py` from the list in `tests/public_cut_deselect.txt`, which
-  gives the reason for each group. There are three kinds: tests that check internal-only material this cut
-  leaves out; one test that needs a commit of the original history, which a one-commit tree does not have; and
-  four tests of the migration that renames older catalog names (`tests/test_p2_meshychat_names.py`, T1 to T4),
-  which are known failures of this cut. T1 fails because its old-name pattern is this cut's own product word.
-  T2, T3 and T4 fail at one shared comparison of function grants; the same word mapping is the likely cause,
-  but that is not proven, so what those three check (grant equality and row-level security, two migrations at
-  once, down then up) is not verified in this cut. The full
-  suite has not been run on this exact commit. A full run on a tree a few small edits before it, in three
-  parallel shards, had 13 failures of 12,168: those four migration tests, now deselected; three that need a
-  database role (`meshychat_owner`) which that run's fresh database did not have; one that runs the test
-  runner against a committed tree; and five that are timing-sensitive under parallel load (four passed when run
-  alone, one fails about one time in ten).
+- **The test suite.** For this tree see the December section above. In the first release four tests of the
+  migration that renames older catalog names (`tests/test_p2_meshychat_names.py`, T1 to T4) were deselected as
+  known failures; they are no longer on the deselect list.
 
 ### Not included
 

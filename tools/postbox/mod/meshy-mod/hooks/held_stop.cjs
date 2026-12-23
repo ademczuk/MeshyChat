@@ -112,7 +112,7 @@ function peekIdent(ident, configPath, consumers, run = spawnSync) {
   for (const h of Array.isArray(out.held) ? out.held : []) {
     if (typeof h?.key !== 'string' || !HELD_KEY.test(h.key)) continue
     const label = String(h.from || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 32) || 'unknown'
-    rows.push({ key: h.key, label, heldAt: Date.parse(String(h.held_at || '')) })
+    rows.push({ key: h.key, label, heldAt: Date.parse(String(h.held_at || '')), role: typeof h.role === 'string' ? h.role : null })
   }
   return { rows, named, read }
 }
@@ -137,7 +137,9 @@ function shownRows(rows, now) {
 function heldText(rows, now) {
   const shown = shownRows(rows, now).map((h) => h.key + ' (' + h.label + ', ' + age(Number.isFinite(h.heldAt) ? Math.max(0, now - h.heldAt) : 0) + ')')
   const more = rows.length - HELD_STOP_SHOWN
-  return rows.length + ' cc message' + (rows.length === 1 ? ' is' : 's are') + ' held for this seat without a wake: ' +
+  // "cc message" while every held row is a cc copy (or names no role); a wake guard's hop limit holds to-mail too.
+  const noun = rows.every((h) => h.role === null || h.role === undefined || h.role === 'cc') ? ' cc message' : ' message'
+  return rows.length + noun + (rows.length === 1 ? ' is' : 's are') + ' held for this seat without a wake: ' +
     shown.join(', ') + (more > 0 ? ' (+' + more + ')' : '') + '.'
 }
 

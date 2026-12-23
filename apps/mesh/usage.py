@@ -90,7 +90,7 @@ CARD_AUTOMATIC_ROUTES = ("cards_briefing", "cards_send", "cards_write", "card_se
                          "cards_unknown", "card_search_unknown")
 CARD_ROUTES = CARD_INTERACTIVE_ROUTES + CARD_AUTOMATIC_ROUTES
 
-#: Transcript-context searches on GET /v1/mesh/search?ns=<context namespace> (TKT-4629), counted in
+#: Transcript-context searches on GET /v1/mesh/search?ns=<context namespace> (TKT-4236), counted in
 #: apps/meshsem/views._route with counts only (never query text). Interactive searches (`transcript_search`)
 #: are kept apart from the reads the client makes on its own behalf (`purpose=brief|consensus|context`), and
 #: any other non-empty `purpose` (including `status`) lands in `transcript_search_unknown` rather than None so
@@ -382,7 +382,7 @@ TRANSCRIPT_DAILY_MAX_DAYS = RETENTION_DAYS
 
 
 def transcript_route(purpose) -> str:
-    """The route a transcript-context search is counted under (TKT-4629): no purpose, an empty one or
+    """The route a transcript-context search is counted under (TKT-4236): no purpose, an empty one or
     "interactive" keeps `transcript_search`; a known client purpose gets its own route; anything else
     (including "status", another case, or over CARD_PURPOSE_MAX_CHARS) is `transcript_search_unknown`.
     Never returns None and never raises: every authenticated GET /v1/mesh/search on the context namespace
@@ -418,7 +418,7 @@ def transcript_summary(conn, *, days: int = WINDOW_DAYS) -> dict:
 
 def transcript_daily(conn, *, days: int = WINDOW_DAYS) -> dict:
     """Per seat, per UTC day, per transcript-search route, plus per-seat window totals (`seats`) and overall
-    `window_total` (TKT-4629). Both `rows` and `seats` group by `peer_id` as well as `seat`, so two peers
+    `window_total` (TKT-4236). Both `rows` and `seats` group by `peer_id` as well as `seat`, so two peers
     sharing a `peers.name` stay two rows rather than one sum."""
     base = _subset_daily(conn, routes=TRANSCRIPT_ROUTES, interactive_routes=TRANSCRIPT_INTERACTIVE_ROUTES,
                          automatic_routes=TRANSCRIPT_AUTOMATIC_ROUTES, days=days,

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
+import time
 
 import pytest
 
@@ -1884,3 +1885,213 @@ def test_consensus_bounded_probes_roundtrip_caps_and_server_degradation(monkeypa
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+# ------------------------------------------------------------------ the interactive default filter (26 Nov 2026)
+
+def _seat_state_file(tmp_path: Path, *, label: str = "seat-a", source: str | None = "roster") -> Path:
+    st = _minted_state(label=label)
+    if source is not None:
+        st["label_source"] = source
+    path = tmp_path / "seat-state.json"
+    path.write_text(json.dumps(st), encoding="utf-8")
+    return path
+
+
+def _capture_search(monkeypatch) -> list:
+    sent: list = []
+
+    def fake_search(path, state, *, q, k=10, rerank=True, ns=None, card_filter=None, purpose=None):
+        sent.append({"card_filter": list(card_filter or []), "purpose": purpose})
+        return {"namespace": ns, "collapse": "chunk", "gate_open": True, "index_behind": False, "hits": []}
+
+    monkeypatch.setattr(node, "search", fake_search)
+    return sent
+
+
+def test_cli_transcript_search_with_no_filter_searches_the_callers_own_seat(monkeypatch, tmp_path, capsys):
+    """Every-seat, all-time searches ran out of the server's time budget about a third of the time (10 to 26 Nov 2026);
+    one-seat searches answered. With no filter of its own the CLI sends the caller's stamped seat and says so."""
+    sent = _capture_search(monkeypatch)
+    sf = _seat_state_file(tmp_path)
+    argv = ["transcript-search", "--base-url", "http://127.0.0.1:6310", "--state-file", str(sf), "--q", "rotate"]
+    assert cli.main([*argv, "--json"]) == 0
+    assert sent[-1]["card_filter"][0] == ("seat", "seat-a") and sent[-1]["card_filter"][1][0] == "since"
+    out = json.loads(capsys.readouterr().out)
+    assert out["default_filter"]["applied"] is True and out["default_filter"]["seat"] == "seat-a"
+    assert "--unfiltered" in out["default_filter"]["reason"]
+
+    assert cli.main(argv) == 0
+    assert sent[-1]["card_filter"][0] == ("seat", "seat-a")
+    text = capsys.readouterr().out
+    assert "default_filter: no seat, src, since or until was given" in text and "default_window: " in text
+
+
+def test_cli_transcript_search_keeps_a_given_filter_and_unfiltered_asks_for_every_seat(monkeypatch, tmp_path, capsys):
+    sent = _capture_search(monkeypatch)
+    sf = _seat_state_file(tmp_path)
+    base = ["transcript-search", "--base-url", "http://127.0.0.1:6310", "--state-file", str(sf), "--q", "rotate", "--json"]
+
+    assert cli.main([*base, "--unfiltered"]) == 0
+    assert sent[-1]["card_filter"] == []
+    assert "default_filter" not in json.loads(capsys.readouterr().out)
+
+    assert cli.main([*base, "--since", "2026-11-20T00:00:00Z"]) == 0
+    assert sent[-1]["card_filter"] == [("since", "2026-11-20T00:00:00Z")], "a since of the caller's own: no seat added"
+    assert "default_filter" not in json.loads(capsys.readouterr().out)
+
+    assert cli.main([*base, "--seat", "kxxx"]) == 0
+    assert sent[-1]["card_filter"][0] == ("seat", "kxxx") and sent[-1]["card_filter"][1][0] == "since", \
+        "a seat alone still gets the default window"
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("label, source", [("antigravity", None), ("kxxx", "peers.name"), ("kxxx", "fallback")])
+def test_cli_transcript_search_without_a_stamped_seat_stays_unfiltered_and_says_why(monkeypatch, tmp_path, capsys,
+                                                                                   label, source):
+    """No guess: a label that is not the roster's (or no label_source at all) is not taken for the seat."""
+    sent = _capture_search(monkeypatch)
+    sf = _seat_state_file(tmp_path, label=label, source=source)
+    assert cli.main(["transcript-search", "--base-url", "http://127.0.0.1:6310", "--state-file", str(sf),
+                     "--q", "rotate", "--json"]) == 0
+    assert [name for name, _v in sent[-1]["card_filter"]] == ["since"], "no seat guessed; the window still applies"
+    out = json.loads(capsys.readouterr().out)
+    assert out["default_filter"] == {"seat": None, "applied": False, "reason": tg.NO_OWN_SEAT_REASON}
+
+
+@pytest.mark.parametrize("purpose", ["brief", "context", "consensus"])
+def test_automatic_transcript_searches_are_sent_without_a_default_seat(monkeypatch, tmp_path, purpose):
+    sent = _capture_search(monkeypatch)
+    st = _minted_state(label="seat-a")
+    st["label_source"] = "roster"
+    tg.search_transcripts(tmp_path / "s.json", st, q="rotate", purpose=purpose)
+    assert sent[-1] == {"card_filter": [], "purpose": purpose}
+
+
+def _usage_body() -> dict:
+    return {
+        "window_days": 7, "counting_since": "2026-11-10", "interactive_routes": ["transcript_search"],
+        "seats": [{"seat": "a"}, {"seat": "b"}],
+        "rows": [
+            {"day": "2026-11-24", "seat": "a", "route": "transcript_search", "ok": 3, "denied": 0, "error": 1},
+            {"day": "2026-11-24", "seat": "b", "route": "transcript_search", "ok": 0, "denied": 0, "error": 4},
+            {"day": "2026-11-25", "seat": "a", "route": "transcript_search", "ok": 6, "denied": 1, "error": 1},
+            {"day": "2026-11-25", "seat": "a", "route": "transcript_search_brief", "ok": 5, "denied": 0, "error": 0},
+        ],
+    }
+
+
+def test_usage_rates_sums_over_seats_per_route_and_per_day():
+    r = tg.usage_rates(_usage_body())
+    assert r["routes"]["transcript_search"] == {"calls": 16, "errors": 6, "rate": 0.375}
+    assert r["routes"]["transcript_search_brief"] == {"calls": 5, "errors": 0, "rate": 0.0}
+    assert r["interactive_by_day"] == [{"day": "2026-11-24", "calls": 8, "errors": 5, "rate": 0.625},
+                                       {"day": "2026-11-25", "calls": 8, "errors": 1, "rate": 0.125}]
+    assert "seats" not in r and all("seat" not in d for d in r["interactive_by_day"]), "no per-seat figure"
+    after = tg.usage_rates(_usage_body(), since_day="2026-11-25")
+    assert after["routes"]["transcript_search"] == {"calls": 8, "errors": 1, "rate": 0.125}
+    assert after["since_day"] == "2026-11-25"
+    with pytest.raises(node.Refused):
+        tg.usage_rates(_usage_body(), since_day="25 Nov")
+    with pytest.raises(node.Refused):
+        tg.usage_rates({"rows": None})
+
+
+def test_cli_transcript_usage_rates_and_since_day(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(tg, "_utc_today", lambda: datetime(2026, 11, 27).date())
+    monkeypatch.setattr(node, "transcript_usage", lambda path, state, days: _usage_body())
+    sf = _write_state_file(tmp_path)
+    base = ["transcript-usage", "--base-url", "http://127.0.0.1:6310", "--state-file", str(sf)]
+    assert cli.main([*base, "--rates", "--since-day", "2026-11-25"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["routes"]["transcript_search"]["rate"] == 0.125
+    assert cli.main(base) == 0
+    assert "rows" in json.loads(capsys.readouterr().out), "without --rates the answer is the server's, unchanged"
+    assert cli.main([*base, "--since-day", "2026-11-25"]) != 0
+    capsys.readouterr()
+
+
+def test_usage_days_to_cover_reaches_back_to_since_day(monkeypatch):
+    monkeypatch.setattr(tg, "_utc_today", lambda: datetime(2026, 11, 27).date())
+    assert tg.usage_days_to_cover("2026-11-27") == 1
+    assert tg.usage_days_to_cover("2026-11-17") == 11, "ten days back needs an 11-day window, not the default 7"
+    assert tg.usage_days_to_cover("2026-11-17", days=30) == 30
+    with pytest.raises(node.Refused, match="needs at least 11"):
+        tg.usage_days_to_cover("2026-11-17", days=7)
+    with pytest.raises(node.Refused, match="after today"):
+        tg.usage_days_to_cover("2026-11-28")
+    for bad in ("2026-02-30", "17 Nov"):
+        with pytest.raises(node.Refused, match="YYYY-MM-DD"):
+            tg.usage_days_to_cover(bad)
+
+
+def test_cli_rates_since_day_asks_for_a_window_that_covers_it(monkeypatch, tmp_path, capsys):
+    """codex-kxxx-cli e6396a: a deploy ten days ago must not lose its first days to the server's 7-day default."""
+    monkeypatch.setattr(tg, "_utc_today", lambda: datetime(2026, 11, 27).date())
+    asked = []
+    monkeypatch.setattr(node, "transcript_usage", lambda path, state, days: asked.append(days) or _usage_body())
+    sf = _write_state_file(tmp_path)
+    base = ["transcript-usage", "--base-url", "http://127.0.0.1:6310", "--state-file", str(sf)]
+    assert cli.main([*base, "--rates", "--since-day", "2026-11-17"]) == 0
+    assert asked == [11]
+    capsys.readouterr()
+    assert cli.main([*base, "--rates"]) == 0
+    assert asked == [11, None], "without --since-day the request is unchanged"
+    capsys.readouterr()
+    assert cli.main([*base, "--rates", "--since-day", "2026-11-17", "--days", "7"]) != 0
+    assert asked == [11, None], "a --days that cannot reach back is refused before any request"
+    capsys.readouterr()
+
+
+
+# ------------------------------------------------------------------ 11 Dec 2026: a default window, and a probe limit
+#                                                                   that is not shorter than the server's own budget
+
+def test_default_search_since_covers_the_last_14_days_unless_the_caller_says_otherwise():
+    now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+    since, note = tg.default_search_since(None, None, now=now)
+    assert since == "2026-11-27T08:00:00Z" or since.startswith("2026-11-27T08:00:00"), since
+    assert note["applied"] is True and "--since all" in note["reason"]
+    assert tg.default_search_since("2026-12-01T00:00:00Z", None, now=now) == ("2026-12-01T00:00:00Z", None)
+    assert tg.default_search_since(None, "2026-12-01T00:00:00Z", now=now) == (None, None), "an until keeps all time before it"
+    assert tg.default_search_since(None, None, unfiltered=True, now=now) == (None, None)
+    since, note = tg.default_search_since("ALL", None, now=now)
+    assert since is None and note["applied"] is False
+
+
+def test_cli_transcript_search_since_all_sends_no_since_and_keeps_the_own_seat_default(monkeypatch, tmp_path, capsys):
+    sent = _capture_search(monkeypatch)
+    sf = _seat_state_file(tmp_path)
+    assert cli.main(["transcript-search", "--base-url", "http://127.0.0.1:6310", "--state-file", str(sf), "--q", "rotate",
+                     "--since", "all", "--json"]) == 0
+    assert sent[-1]["card_filter"] == [("seat", "seat-a")]
+    out = json.loads(capsys.readouterr().out)
+    assert out["default_window"]["applied"] is False and out["default_filter"]["applied"] is True
+
+
+def test_the_transcript_search_text_shows_the_window_and_the_servers_coverage_line():
+    text = tg.format_transcript_search({"namespace": tg.DEFAULT_TRANSCRIPT_NAMESPACE, "hits": [],
+                                        "default_window": {"reason": "the last 14 days"},
+                                        "coverage_line": "PARTIAL: the time budget ran out"})
+    assert "default_window: the last 14 days" in text and "coverage: PARTIAL: the time budget ran out" in text
+
+
+def test_the_consensus_transcript_probe_waits_past_the_servers_own_budget(monkeypatch, tmp_path):
+    """11 Dec 2026: transcript-consensus reported the transcript arm unavailable ("DeadlinePassed") because it gave the
+    search 20 s while the server's own budgets add up past that; the other consensus calls keep 20 s."""
+    import contextlib
+    limits = []
+
+    @contextlib.contextmanager
+    def finishing_by(deadline):
+        limits.append(round(deadline - time.monotonic()))
+        yield
+
+    monkeypatch.setattr(tg.node, "finishing_by", finishing_by)
+    monkeypatch.setattr(tg, "search_transcripts", lambda *a, **kw: {"namespace": kw["ns"], "hits": []})
+    res = tg._probe_transcript_index(tmp_path / "s.json", {}, transcript_ns=tg.DEFAULT_TRANSCRIPT_NAMESPACE, query=None,
+                                     seat_filter=None)
+    assert res["available"] is True and limits == [round(tg.CONSENSUS_SEARCH_TIMEOUT_S)]
+    assert tg.CONSENSUS_SEARCH_TIMEOUT_S > 15.0 + 15.0 + 10.0, "embed, vector and lexical budgets, in turn"
+    tg._consensus_call(lambda: None)
+    assert limits[-1] == round(tg.CONSENSUS_CALL_TIMEOUT_S)

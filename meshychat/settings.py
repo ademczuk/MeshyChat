@@ -393,6 +393,19 @@ MESHY_CAPABILITY_ROOT_KID = (os.environ.get("MESHY_CAPABILITY_ROOT_KID") or "").
 MESHY_CAPABILITY_ROOT_PUBKEYS = (
     (os.environ.get("MESHY_CAPABILITY_ROOT_PUBKEYS") or "").strip() or None)
 
+# ------------------------------------------------------------------ listener bindings
+#: Peers whose credential is accepted on ONE listener only (apps/core/listener_binding.py).
+#: Unset or blank is OFF, today's behaviour. A set value must parse completely: a malformed
+#: one raises here and the server refuses to load, so a typo cannot silently drop a binding.
+#: MESHY_LISTENER_BINDINGS_REQUIRED (same syntax) names entries that MUST be in it: a deployment
+#: that needs a binding sets both, and a lost or wrong MESHY_LISTENER_BINDINGS then refuses to load
+#: instead of quietly turning the binding off.
+from apps.core.listener_binding import parse as _listener_bindings_from_env  # noqa: E402
+from apps.core.listener_binding import require as _listener_bindings_require  # noqa: E402
+
+MESHY_LISTENER_BINDINGS = _listener_bindings_from_env(os.environ.get("MESHY_LISTENER_BINDINGS"))
+_listener_bindings_require(MESHY_LISTENER_BINDINGS, os.environ.get("MESHY_LISTENER_BINDINGS_REQUIRED"))
+
 # ------------------------------------------------------------ optional route surfaces
 #: Which OPTIONAL surfaces meshychat/urls.py mounts (the project's design log (not part of this release) 054): none unless the
 #: environment names them. Parsed once, here; an unknown name refuses to load.

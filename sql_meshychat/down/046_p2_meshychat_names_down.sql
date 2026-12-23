@@ -4,8 +4,8 @@
 -- absent after the production role rename, meshychat_app is the application role and
 -- this guarded cleanup does nothing. The role and its membership are never removed.
 -- `sqlmigrate.py --rollback-to meshychat:45` runs this script as the inverse of
--- sql_meshychat/046_p2_meshychat_names.sql.
-BEGIN;
+-- sql_meshychat/046_p2_meshychat_names.sql. It runs in one transaction with the removal of its
+-- ledger row, so it doesn't open or commit one itself, and the lock below is held until then.
 
 -- The same fixed key as the up migration serializes cluster-role work across databases.
 SELECT pg_advisory_xact_lock(629245845241957046);
@@ -216,5 +216,3 @@ BEGIN
     EXECUTE d;
 END
 $p2$;
-
-COMMIT;

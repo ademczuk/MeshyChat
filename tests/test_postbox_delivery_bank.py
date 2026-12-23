@@ -525,6 +525,7 @@ def test_peek_bank_is_lock_free_non_mutating_and_filters_handled_and_delivered(t
         'from': 'kxxx',
         'created_at': '2026-10-20T06:59:30Z',
         'held_at': stamp,
+        'role': 'cc',       # C4: held_stop names the copy "cc message" only when every held row is a cc copy
     }]
     # Disk state is completely untouched and no .lock file was created
     assert Path(wb.path).read_bytes() == bank_bytes_before

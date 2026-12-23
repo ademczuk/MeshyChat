@@ -92,6 +92,17 @@ groups:
         annotations:
           summary: "Job {{ $labels.job_name }} has been due and unclaimed for {{ $value | humanizeDuration }}: run_jobs is not ticking it (run_jobs --explain)"
 
+      # A job has failed this many ticks in a row (consecutive_failures, the number run_jobs --explain shows). The
+      # related-edge job fails every tick once the mail index has stayed stale for over an hour
+      # (apps/meshsem/related.STALE_MAX_S), so a full load that the memory floor keeps skipping is not silent.
+      - alert: MeshyChatJobFailing
+        expr: meshychat_job_consecutive_failures{job="meshychat"} >= 5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Job {{ $labels.job_name }} has failed {{ $value }} ticks in a row (run_jobs --explain)"
+
       # The call deadline sweep has not finished for more than 30 s, or never has (+Inf):
       # run_call_worker --health's own threshold (apps/calls/worker.SWEEP_STALE_ALERT_SECS).
       # Calls whose target never answers are then not timed out at their deadline.

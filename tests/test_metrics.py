@@ -143,6 +143,7 @@ def test_the_exposition_is_text_format_with_every_family_described():
                        ("meshychat_process_start_time_seconds", "gauge"),
                        ("meshychat_ws_send_queue_dropped_total", "counter"),
                        ("meshychat_job_claimable_seconds", "gauge"),
+                       ("meshychat_job_consecutive_failures", "gauge"),
                        ("meshychat_call_sweep_age_seconds", "gauge")]:
         assert name in fams, f"{name} missing: {sorted(fams)}"
         assert fams[name]["type"] == kind, (name, fams[name]["type"])
@@ -152,12 +153,12 @@ def test_the_exposition_is_text_format_with_every_family_described():
 
 
 def test_every_family_is_emitted_once_under_the_prefix():
-    """Nine families, each named `meshychat_...`, and nothing else in the exposition.
+    """Ten families, each named `meshychat_...`, and nothing else in the exposition.
     MUTANT: emit a family a second time under another name; the name list fails."""
     from apps.core import metrics
 
     fams = parse(_scrape().content.decode("utf-8"))
-    assert len(fams) == 9, sorted(fams)
+    assert len(fams) == 10, sorted(fams)                # meshychat_job_consecutive_failures is the tenth (#673)
     assert all(name.startswith(metrics.PREFIX) for name in fams), sorted(fams)
     assert sorted(parse(metrics.render())) == sorted(fams)
 

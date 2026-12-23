@@ -1,7 +1,6 @@
-# Public cut: tests that cannot hold in this copy, in three kinds. Most check internal-only files the cut leaves
+# Public cut: tests that cannot hold in this copy, in two kinds. Most check internal-only files the cut leaves
 # out (the operations README, the internal CI workflow, deploy/hqd): found by a review run on an earlier cut,
-# each fails only in the cut and passes on main. One needs a commit of the original history. The last four are
-# known failures of this copy; the comment above each says where it fails and what is not proven.
+# each fails only in the cut and passes on main. One needs a commit of the original history.
 # One pytest node id per line; tests/conftest.py deselects them. build_cut.py refuses a stale id.
 tests/test_client_update_covers_the_mod.py::test_a_sha_without_the_mod_stops_the_block
 tests/test_daphne_access_log.py::test_the_documented_daphne_command_logs_each_request_while_it_runs
@@ -23,6 +22,7 @@ tests/test_meshy_node_read.py::test_the_readme_says_each_error_field_is_absent_w
 tests/test_meshy_node_status.py::test_status_verified_is_not_bound_to_the_version_and_the_readme_says_so
 tests/test_meshy_node_status.py::test_the_readme_names_every_status_code_the_client_can_print
 tests/test_meshy_node_status.py::test_the_readme_says_what_author_is_and_which_defaults_read_can_meet
+tests/test_no_loopback_model_examples.py::test_the_example_env_file_declares_what_the_readme_does
 tests/test_numbering_is_unique.py::test_every_code_citation_names_an_existing_divergence
 tests/test_python_pin_and_biscuit_decision.py::test_every_venv_instruction_names_cpython_313
 tests/test_python_pin_and_biscuit_decision.py::test_install_hazards_on_a_shared_checkout_are_recorded
@@ -53,17 +53,3 @@ tests/test_numbering_is_unique.py::test_divergences_own_cross_references_name_ex
 tests/test_python_pin_and_biscuit_decision.py::test_map_no_longer_lists_biscuit_as_dropped_pending_revisit
 tests/test_python_pin_and_biscuit_decision.py::test_status_no_longer_lists_biscuit_as_deliberately_not_implemented
 tests/test_python_pin_and_biscuit_decision.py::test_divergence_040_records_the_pin_and_all_twelve_answers
-# KNOWN FAILURES of this copy: four tests of the migration that renames retired catalog names (046). They
-# are not checks of internal-only files. Line numbers are of tests/test_p2_meshychat_names.py.
-# T1 fails at its catalog check (line 98): its old-name pattern (line 91) is this copy's own product word,
-# so it also matches names that were never renamed.
-tests/test_p2_meshychat_names.py::test_t1_fresh_chain_removes_old_catalog_names_and_role_literals
-# T2, T3 and T4 each fail at one shared assertion (line 170, reached from lines 222, 270 and 296): the
-# function grants differ from a reference whose names are built by the same word mapping (lines 161 to
-# 165). The recorded output was cut off before the differing names, so that cause is likely and NOT
-# proven, and a difference in the test database is not excluded. What these three check (grant equality
-# and row-level security; a role that already exists and two migrations at once; down, then up again)
-# is NOT verified in this copy.
-tests/test_p2_meshychat_names.py::test_t2_acl_equivalence_and_rls_controls
-tests/test_p2_meshychat_names.py::test_t3_existing_roles_and_two_database_advisory_lock
-tests/test_p2_meshychat_names.py::test_t4_down_then_up_restores_catalog_and_acl_equality

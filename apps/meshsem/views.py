@@ -51,8 +51,8 @@ from apps.memoryskills.validation import MESH_CHAT_NAMESPACE
 from apps.mesh import usage
 from apps.authapi.didkey import from_did_key
 from apps.peers import errors
-from apps.peers.auth import (authenticate_peer, dpop_enforced, require_bound_proof,
-                             verify_token)
+from apps.peers.auth import (authenticate_peer, dpop_enforced, peer_is_bound,
+                             require_bound_proof, verify_token)
 
 from . import search as S
 from . import spaces, store
@@ -215,7 +215,7 @@ def _card_filter(request, conn, ns: str):
 
 
 def _search_counted(request) -> str | None:
-    """The usage route a search is counted under (issue #238 C2, TKT-4629): `transcript_search*` when its one
+    """The usage route a search is counted under (issue #238 C2, TKT-4236): `transcript_search*` when its one
     `ns` names the context namespace, `card_search*` when it names the card namespace, else None, so a search
     of the mail stays uncounted here. Read from the raw parameter and never raising, because the frame asks
     before `ns` is validated: a refused search on a counted namespace is still counted (`denied` or `error`),
@@ -286,7 +286,14 @@ def _reader(conn, request, auth) -> S.Reader:
     A missing or bad proof is not a 403 here: the route stays a bearer read (019), and
     only the anchor's body, which is memory.read's answer, waits for the proof. A ledger
     fault (5xx) is raised, not read as "no proof". With DPoP off, memory.read's POST
-    needs no proof either."""
+    needs no proof either.
+
+    A peer bound to one listener (apps/core/listener_binding.py) has already had THIS
+    request's proof verified and its jti spent by authenticate_peer, which demands one on
+    every request from such a peer; a second spend here would read as a replay."""
+    if peer_is_bound(auth.peer_id):
+        claims = verify_token(auth.token)
+        return S.Reader(peer_id=auth.peer_id, possession=True, key=from_did_key(claims["cnf"]))
     if not dpop_enforced():
         return S.Reader(peer_id=auth.peer_id, possession=True)
     if request.headers.get("DPoP") is None:
@@ -360,7 +367,7 @@ def _unavailable(exc: "S.SemanticUnavailable") -> JsonResponse:
     return JsonResponse(exc.body(), status=exc.status, headers=headers)
 
 
-#: Per-seat transcript-search usage view (TKT-4629): default 7 UTC days (one week), bounded on its own
+#: Per-seat transcript-search usage view (TKT-4236): default 7 UTC days (one week), bounded on its own
 #: MinuteBound so diagnostics never take a CALLS token, and never counted itself.
 TRANSCRIPT_USAGE_DEFAULT_DAYS = 7
 _TRANSCRIPT_USAGE_BOUND = MinuteBound("transcript_usage", per_minute=120)
@@ -387,7 +394,7 @@ def _transcript_namespace(request) -> str:
 
 @_route(namespace_of=_transcript_namespace, own_bound=_TRANSCRIPT_USAGE_BOUND)
 def transcript_usage(request, conn, auth):
-    """GET /v1/mesh/transcript-usage?[days=1..90] (TKT-4629): how often each seat searched the transcript-context
+    """GET /v1/mesh/transcript-usage?[days=1..90] (TKT-4236): how often each seat searched the transcript-context
     namespace, per UTC day and aggregated per seat over the window, by route and outcome, from apps/mesh/usage.
     Readable by any peer that holds the read grant on the context namespace; not counted itself."""
     days = _transcript_usage_days(request)
@@ -397,4 +404,30 @@ def transcript_usage(request, conn, auth):
     return JsonResponse({"namespace": _transcript_namespace(request), **daily, "totals": totals["routes"]}, status=200)
 
 
-__all__ = ["context", "hints", "search", "transcript_usage"]
+
+
+@csrf_exempt
+def safe_search(request):
+    """POST /v1/mesh/safe-search: pointers only, over the asker's own mail or own transcript entries
+    (apps/meshsem/safesearch.py, divergence 114). A POST so the query never sits in a URL or an access log; peer
+    authentication proves possession of the token's key on it as on every write (DPoP). The peer's CALLS bucket first,
+    as every search takes it; then safesearch.handle decides the rest and writes the audit row."""
+    if request.method != "POST":
+        return HttpResponse(status=405, headers={"Allow": "POST"})
+    from . import safesearch
+    try:
+        with dbconn.serving_connection() as conn:
+            auth = authenticate_peer(conn, request)
+            peer_limit.admit(auth.peer_id, transport="mesh")
+            status, body, headers = safesearch.handle(conn, auth.peer_id, request.body)
+    except peer_limit.PeerRateLimited as exc:
+        return peer_limit.http_response(exc)
+    except errors.ApiError as exc:
+        return JsonResponse(exc.body(), status=exc.status)
+    response = JsonResponse(body, status=status)
+    for name, value in headers.items():
+        response[name] = value
+    return response
+
+
+__all__ = ["context", "hints", "safe_search", "search", "transcript_usage"]

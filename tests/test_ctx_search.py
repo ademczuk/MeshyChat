@@ -902,3 +902,250 @@ def test_collect_lexical_chunks_bounds_unfiltered_and_seat_reads_without_sort_or
 def dbconn_internal(conn):
     from apps.core import dbconn
     return dbconn.request_server_internal(conn)
+
+
+def test_a_vector_arm_out_of_time_is_a_timeout_not_an_embedder_outage(app, world, monkeypatch):
+    """26 Nov 2026: unfiltered searches that ran out of VECTOR_BUDGET_S answered E_EMBED_UNAVAILABLE, so a slow search
+    read as an embedder outage. With the embedder up, a vector arm stopped by its deadline is E_CTX_SEARCH_TIMEOUT,
+    whether the lexical arm also ran out of time or ran and matched nothing."""
+    _batch(world, 1, [("user_text", "budget timeout survivor turn")])
+    _tick(app, world)
+    monkeypatch.setattr(ctxsearch, "VECTOR_BUDGET_S", 0.0)
+
+    monkeypatch.setattr(ctxsearch, "LEX_BUDGET_S", 0.0)
+    with pytest.raises(errors.ApiError) as both:
+        _search(app, world, "budget timeout survivor turn", k=3)
+    assert both.value.status == 503 and both.value.code == "E_CTX_SEARCH_TIMEOUT"
+    assert "time budget" in both.value.message and "seat=" in both.value.message
+
+    monkeypatch.setattr(ctxsearch, "LEX_BUDGET_S", 10.0)
+    with pytest.raises(errors.ApiError) as alone:
+        _search(app, world, "zzunmatchedwordzz", k=3)
+    assert alone.value.status == 503 and alone.value.code == "E_CTX_SEARCH_TIMEOUT"
+    assert "matched nothing" in alone.value.message
+
+    body = _search(app, world, "budget timeout survivor turn", k=3)
+    assert body["arms"]["vector"]["timed_out"] is True and body["hits"], "the lexical arm still answers alone"
+
+    monkeypatch.setattr(ctxsearch, "LEX_BUDGET_S", 0.0)
+    with pytest.raises(errors.ApiError) as filtered:
+        _search(app, world, "budget timeout survivor turn", k=3, f=ctxindex.Filters(seat=world["author"]["fallback"]))
+    assert filtered.value.code == "E_CTX_SEARCH_TIMEOUT"
+    assert "seat=" not in filtered.value.message and "even with the filters given" in filtered.value.message
+
+
+
+# ------------------------------------------------------------------ PR A (11 Dec 2026): partial answers, newest first
+
+def _rows_at(hours):
+    t0 = _dt.datetime(2026, 12, 1, tzinfo=_dt.timezone.utc)
+    return [{"id": i, "src_id": "s", "seat": "kxxx", "src": "src", "gen": 1, "batch": 1, "project": None,
+             "first_ord": i, "last_ord": i, "char_start": 0, "char_end": 1,
+             "time_first": t0 + _dt.timedelta(hours=h), "time_last": t0 + _dt.timedelta(hours=h),
+             "text_sha256": f"{i:064x}"} for i, h in enumerate(hours)]
+
+
+class _StepClock:
+    """time.monotonic() for ctxindex: each call returns the next value."""
+    def __init__(self, values):
+        self._it = iter(values)
+
+    def monotonic(self):
+        return next(self._it)
+
+
+def test_a_vector_fetch_past_its_budget_answers_with_the_newest_rows_it_reached(monkeypatch):
+    """No database: a scripted cursor. 11 Dec 2026: a seat-filtered search of the busiest seat answered 503 after four
+    vector batches in 15 s, and everything it had fetched was dropped. The digests now go newest first, and a budget that
+    runs out after the first batch returns what arrived. A budget already gone before the first batch still raises."""
+    import numpy as np
+    from apps.meshsem import spaces
+
+    class _Space:
+        name, dims = "test-space", 4
+
+    class _Cur:
+        def __init__(self):
+            self.batches = []
+
+        def execute(self, sql, params=None):
+            self.batches.append(list(params[1]))
+
+        def fetchall(self):
+            return [{"text_sha256": d, "dim": 4, "vector": spaces.encode(np.ones(4, dtype=np.float32))}
+                    for d in self.batches[-1]]
+
+    monkeypatch.setattr(ctxindex, "VECTOR_FETCH_BATCH", 1)
+    rows = _rows_at([1, 5, 3])                                            # row 1 is the newest, then row 2
+    cur = _Cur()
+    monkeypatch.setattr(ctxindex, "time", _StepClock([0.0, 2.0]))        # batch 1 at t=0, batch 2 at t=2
+    kept, mat, stopped = ctxindex._fetch_vectors_newest_first(cur, _Space, [dict(r) for r in rows], deadline=1.0)
+    assert [r["id"] for r in kept] == [1] and mat.shape == (1, 4)
+    assert cur.batches == [[f"{1:064x}"]] and "vector batch 2" in stopped
+
+    cur = _Cur()
+    monkeypatch.setattr(ctxindex, "time", _StepClock([5.0]))
+    with pytest.raises(ctxindex.Deadline):
+        ctxindex._fetch_vectors_newest_first(cur, _Space, [dict(r) for r in rows], deadline=1.0)
+    assert cur.batches == [], "nothing read, nothing to answer with"
+
+    class _NoVectors(_Cur):
+        def fetchall(self):
+            return []
+
+    cur = _NoVectors()                                                    # Codex P2b on #733: read, nothing usable
+    monkeypatch.setattr(ctxindex, "time", _StepClock([0.0, 2.0]))
+    with pytest.raises(ctxindex.Deadline):
+        ctxindex._fetch_vectors_newest_first(cur, _Space, [dict(r) for r in rows], deadline=1.0)
+
+    cur = _Cur()
+    kept, mat, stopped = ctxindex._fetch_vectors_newest_first(cur, _Space, [dict(r) for r in rows], deadline=None)
+    assert stopped is None and sorted(r["id"] for r in kept) == [0, 1, 2]
+    assert cur.batches == [[f"{1:064x}"], [f"{2:064x}"], [f"{0:064x}"]], "newest first"
+
+
+def test_a_lexical_probe_past_its_budget_answers_with_the_newest_chunks_it_reached(monkeypatch):
+    """No database: a scripted cursor. The lexical arm's probes go newest first too, and stop the same way."""
+    class _Space:
+        name, dims = "test-space", 4
+
+    class _Cur:
+        def __init__(self):
+            self.batches = []
+
+        def execute(self, sql, params=None):
+            self.batches.append(list(params[2]))
+
+        def fetchall(self):
+            return [{"text_sha256": d, "lexemes": ["probe"], "tfs": [1]} for d in self.batches[-1]]
+
+    monkeypatch.setattr(ctxsearch, "LEX_FETCH_BATCH", 1)
+    rows = _rows_at([1, 5, 3])
+    cur = _Cur()
+    monkeypatch.setattr(ctxindex, "time", _StepClock([0.0, 2.0]))
+    hits, detail = ctxsearch._score_lexical_chunks(cur, _Space, rows, ["probe"], False, deadline=1.0)
+    assert [h.chunk_id for h in hits] == [1]
+    assert detail["ran"] is True and detail["timed_out"] is True and detail["truncated"] is True
+    assert "lexical batch 2" in detail["stopped"] and detail["partial"] is False, "partial stays the index-walk flag"
+
+    cur = _Cur()
+    monkeypatch.setattr(ctxindex, "time", _StepClock([5.0]))
+    with pytest.raises(ctxindex.Deadline):
+        ctxsearch._score_lexical_chunks(cur, _Space, rows, ["probe"], False, deadline=1.0)
+    assert cur.batches == []
+
+
+def test_the_coverage_line_says_partial_whenever_a_budget_stopped_an_arm():
+    """oxxxxxx 6729d9: never partial hits without a line that says so."""
+    cov = {"subset": 900, "subset_at_least": False, "scored": 120, "truncated": True,
+           "oldest_covered": "2026-12-10T08:00:00+00:00"}
+    line = ctxsearch.coverage_line(True, cov, ["vector arm stopped before vector batch 2"], ctxindex.Filters(seat="kxxx"))
+    assert line.startswith("PARTIAL:") and "120 of 900" in line and "vector batch 2" in line
+    assert "since=" in line, "seat alone: say how to narrow it"
+    lex_only = ctxsearch.coverage_line(True, cov, ["lexical arm stopped before lexical batch 1"], ctxindex.Filters())
+    assert lex_only.startswith("PARTIAL:") and "lexical batch 1" in lex_only
+    assert ctxsearch.coverage_line(False, cov, [], ctxindex.Filters()).startswith("TRUNCATED:")
+    assert ctxsearch.coverage_line(False, dict(cov, truncated=False, scored=900), [],
+                                   ctxindex.Filters()).startswith("COMPLETE:")
+
+
+def test_a_vector_arm_past_its_budget_after_one_batch_answers_partial_not_lexical_alone(app, world, monkeypatch):
+    """DB. Red on main: a deadline at the second vector batch dropped the arm (ran False, lexical alone). Now the arm
+    runs with what it scored, and the response says PARTIAL."""
+    _batch(world, 1, [("user_text", "partial budget probe one")])         # two batches: two chunks, two digests
+    _batch(world, 2, [("user_text", "partial budget probe two")])          # (Codex P2d on #733: one never reached batch 2)
+    _tick(app, world)
+    monkeypatch.setattr(ctxindex, "VECTOR_FETCH_BATCH", 1)
+    real = ctxindex.check_deadline
+
+    def stop_at_batch_2(deadline, what):
+        if what == "vector batch 2":
+            raise ctxindex.Deadline(f"stopped before {what}: the time budget ran out")
+        return real(deadline, what)
+
+    monkeypatch.setattr(ctxindex, "check_deadline", stop_at_batch_2)
+    body = _search(app, world, "partial budget probe", k=3)
+    vec = body["arms"]["vector"]
+    assert vec["ran"] is True and vec["partial"] is True and "vector batch 2" in vec["reason"], vec
+    assert body["partial"] is True and body["truncated"] is True and body["coverage_line"].startswith("PARTIAL:")
+    assert body["coverage"]["partial"] is True and body["coverage"]["scored"] == 1, body["coverage"]
+    assert body["hits"], "the partial answer still answers"
+
+
+def test_a_sharded_search_past_its_budget_answers_with_the_shards_it_loaded(app, world, monkeypatch):
+    """DB. Red on main: a deadline at the second cold shard raised out of the arm and dropped the first shard's hits."""
+    _batch(world, 1, [("user_text", "sharded budget probe alpha")])
+    _batch(world, 2, [("user_text", "sharded budget probe beta")])
+    _tick(app, world)
+    monkeypatch.setattr(ctxindex, "EXACT_MAX", 0)
+    monkeypatch.setattr(ctxindex, "PLAN_AGGREGATE_FALLBACK", True)
+    monkeypatch.setattr(ctxindex, "SHARD_MAX", 1)
+    ctxindex.forget()
+    real = ctxindex.check_deadline
+    calls = []
+
+    def stop_at_second_shard(deadline, what):
+        if what.startswith("loading shard"):
+            calls.append(what)
+            if len(calls) == 2:
+                raise ctxindex.Deadline(f"stopped before {what}: the time budget ran out")
+        return real(deadline, what)
+
+    monkeypatch.setattr(ctxindex, "check_deadline", stop_at_second_shard)
+    body = _search(app, world, "sharded budget probe", k=3)
+    ctxindex.forget()
+    cov = body["coverage"]
+    assert body["arms"]["vector"]["ran"] is True and body["arms"]["vector"]["partial"] is True, body["arms"]
+    assert body["partial"] is True and cov["scored"] >= 1, "scored by the vector arm, not lexical alone (P2d)"
+    assert len(cov["shards_searched"]) == 1 and len(cov["shards_skipped"]) >= 1 and cov["stopped"], cov
+    assert body["hits"] and body["coverage_line"].startswith("PARTIAL:")
+
+
+
+def test_any_arm_a_budget_stopped_makes_the_answer_partial_never_complete(app, world, monkeypatch):
+    """DB. Codex P1 on #733: a lexical arm that timed out before its first batch, beside a complete vector arm, answered
+    COMPLETE; a vector arm that timed out beside lexical hits answered TRUNCATED. One rule: either arm stopped by a
+    budget, at any point, makes the answer PARTIAL."""
+    _batch(world, 1, [("user_text", "one rule budget probe")])
+    _tick(app, world)
+    monkeypatch.setattr(ctxsearch, "LEX_BUDGET_S", -1.0)
+    body = _search(app, world, "one rule budget probe", k=3)
+    assert body["arms"]["vector"]["ran"] is True and body["arms"]["lexical"]["timed_out"] is True
+    assert body["partial"] is True and body["coverage"]["partial"] is True
+    assert body["coverage_line"].startswith("PARTIAL:") and "lexical arm" in body["coverage_line"]
+    monkeypatch.setattr(ctxsearch, "LEX_BUDGET_S", 10.0)
+    monkeypatch.setattr(ctxsearch, "VECTOR_BUDGET_S", -1.0)
+    body = _search(app, world, "one rule budget probe", k=3)
+    assert body["arms"]["vector"]["ran"] is False and body["hits"], "lexical alone answers"
+    assert body["partial"] is True and body["coverage_line"].startswith("PARTIAL:") and "vector arm" in body["coverage_line"]
+    monkeypatch.setattr(ctxsearch, "VECTOR_BUDGET_S", 15.0)
+    body = _search(app, world, "one rule budget probe", k=3)
+    assert body["partial"] is False and not body["coverage_line"].startswith("PARTIAL"), "control: no budget ran out"
+
+
+def test_a_warm_shard_still_answers_after_a_cold_one_ran_out_of_time(app, world, monkeypatch):
+    """DB. Codex P2a on #733: a cold first shard that hit the deadline raised before a later WARM shard was searched."""
+    _batch(world, 1, [("user_text", "warm shard probe alpha")])
+    _batch(world, 2, [("user_text", "warm shard probe beta")])
+    _tick(app, world)
+    monkeypatch.setattr(ctxindex, "EXACT_MAX", 0)
+    monkeypatch.setattr(ctxindex, "PLAN_AGGREGATE_FALLBACK", True)
+    monkeypatch.setattr(ctxindex, "SHARD_MAX", 1)
+    ctxindex.forget()
+    _search(app, world, "warm shard probe", k=3)                          # loads and caches both shards
+    keys = ctxindex._cache.keys()
+    assert len(keys) == 2, keys
+    ctxindex._cache._drop(max(keys, key=lambda k: k[-1]))                 # the newest shard is cold again
+    real = ctxindex.check_deadline
+
+    def stop_at_first_load(deadline, what):
+        if what.startswith("loading shard"):
+            raise ctxindex.Deadline(f"stopped before {what}: the time budget ran out")
+        return real(deadline, what)
+
+    monkeypatch.setattr(ctxindex, "check_deadline", stop_at_first_load)
+    body = _search(app, world, "warm shard probe", k=3)
+    ctxindex.forget()
+    cov = body["coverage"]
+    assert body["arms"]["vector"]["ran"] is True and cov["scored"] >= 1, body["arms"]
+    assert len(cov["shards_searched"]) == 1 and len(cov["shards_skipped"]) == 1 and body["partial"] is True, cov

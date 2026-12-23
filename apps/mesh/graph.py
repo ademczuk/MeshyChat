@@ -612,10 +612,26 @@ def group_by_signer(hits: Sequence[MentionHit],
 #: fields (apps/memoryskills/redact.py ROUTING_FIELDS, in_reply_to included), so without this filter an ask whose
 #: only answer was redacted stays 'answered' forever. Applies to the direct reply and to in-thread activity; a close
 #: stays a close (closing is routing, which redaction keeps by design).
+#: A row is redacted when its redaction RECORD exists (sql_meshychat/027: memory.redact writes the record and the
+#: tombstone together; memory_id is unique and indexed). The filter used to read the tombstone's value
+#: (sr.value -> 'redacted'), which de-TOASTs every reply and thread row it tests: 30-50% of owed_counts and owed_acks
+#: on production (6 Dec 2026, read-only A/B, identical results). Every caller runs inside server_internal, which the
+#: record table's policy requires.
+#: The RECORD is the only authority (oxxxxxx the recorded rule, 6 Dec 2026), on purpose: a value that says "redacted" with no
+#: record is a claim, not a redaction. Today no peer can write it: v1 refuses the field (apps/memoryskills/validation.py,
+#: MESH_MESSAGE_V1_OPTIONAL_FIELDS) and production has refused unversioned messages since 27 Sep 2026; with
+#: MESHY_MESH_ACCEPT_UNVERSIONED on again it could be written, and honouring it would let a reply hide itself from owed.
+#: So such a reply counts as a reply, and a row whose record exists is redacted whatever its value says. Production then
+#: held 7 redactions, every one with both.
+#: tests/test_mesh_projection.py::test_only_the_redaction_record_hides_a_reply_not_a_value_that_claims_it pins both.
+#: "This reply or message (alias sr) is not redacted": ONE clause for the direct-reply check, the activity check
+#: and the set-based forms owed_counts and owed_acks use (_owed_direct_keys, _owed_caller_last), so none of them
+#: can judge a redacted message differently from the others.
+_ACTIVITY_NOT_REDACTED = "AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rx WHERE rx.memory_id = sr.id) "
 _OWED_DIRECT = ("EXISTS (SELECT 1 FROM mesh_edges rr JOIN mesh_edges ra ON ra.src_id = rr.src_id "
                 "AND ra.edge_type = 'authored_by' JOIN shared_memory sr ON sr.id = rr.src_id AND sr.is_head "
                 "WHERE rr.edge_type = 'replies_to' AND rr.dst = e.src_key AND ra.dst = ANY(%s) "
-                "AND NOT COALESCE((sr.value -> 'redacted') = 'true'::jsonb, false) )")
+                + _ACTIVITY_NOT_REDACTED + ")")
 _OWED_CLOSED = ("EXISTS (SELECT 1 FROM mesh_edges cc JOIN mesh_edges ca ON ca.src_id = cc.src_id "
                 "AND ca.edge_type = 'authored_by' JOIN shared_memory sc ON sc.id = cc.src_id AND sc.is_head "
                 "WHERE cc.edge_type = 'closes' AND cc.dst = e.src_key AND (ca.dst = ANY(%s) OR ca.dst = a.dst))")
@@ -626,7 +642,50 @@ _OWED_ACTIVITY = ("EXISTS (SELECT 1 FROM mesh_edges rt JOIN mesh_edges r ON r.sr
                   "AND r.edge_type = 'authored_by' JOIN shared_memory sr ON sr.id = rt.src_id AND sr.is_head "
                   "WHERE rt.edge_type = 'in_thread' AND rt.dst = t.dst AND r.dst = ANY(%s) "
                   "AND r.recorded_at > first_sm.created_at "
-                  "AND NOT COALESCE((sr.value -> 'redacted') = 'true'::jsonb, false) )")
+                  + _ACTIVITY_NOT_REDACTED + ")")
+
+
+def _owed_caller_last(windowed: bool, *, threads: str = "SELECT DISTINCT thread_id FROM candidates WHERE thread_id IS NOT NULL") -> str:
+    """The CTE `caller_last`: for each thread an owed ask sits in, the time of the caller's NEWEST head,
+    unredacted message there. owed_counts calls an ask active when that time is later than the ask's
+    first version: the same answer as _OWED_ACTIVITY's EXISTS (some such message is later than the ask
+    exactly when the newest one is), computed once per THREAD instead of once per ask.
+
+    The walk is newest first on mesh_edges_dst_idx (edge_type, dst, recorded_at DESC) and stops at the
+    caller's first message, so a thread costs its messages since the caller last spoke there. It orders by
+    the in_thread edge's time, and the EXISTS compares the authored_by edge's: the projection stamps every
+    edge of one version with that version's created_at (apps/mesh/normalize.py), so the two are the same
+    value (production, thread hz-build, 14,158 pairs, 0 differ, 6 Dec 2026). With a window, a message at
+    or before `since` can never be later than an ask in the window, so the walk stops there.
+
+    Read-only A/B on production, 6 Dec 2026, owed_counts for four seats, all asks and 14 days, two rounds
+    each: counts equal in 16 of 16; memory-bxxxxx 5.3 s -> 0.8-1.2 s (all) and 1.7-2.0 s -> 0.56-0.57 s
+    (14 days), txxxx 1.9 s -> 0.40-0.44 s and 0.69-0.80 s -> 0.31-0.33 s; oxxxxxx and kxxx within noise
+    or faster. A per-thread max() over ALL of the caller's messages was tried first and was slower for the
+    seat that writes the most (oxxxxxx, 1.5 s -> 2.3 s), because it read every one of them."""
+    return ("caller_last AS MATERIALIZED (SELECT th.thread_id, x.at FROM "
+            "(" + threads + ") th "
+            "CROSS JOIN LATERAL (SELECT rt.recorded_at AS at FROM mesh_edges rt "
+            "JOIN mesh_edges r ON r.src_id = rt.src_id AND r.edge_type = 'authored_by' "
+            "JOIN shared_memory sr ON sr.id = rt.src_id AND sr.is_head "
+            "WHERE rt.edge_type = 'in_thread' AND rt.dst = th.thread_id AND r.dst = ANY(%s) "
+            + ("AND rt.recorded_at > %s " if windowed else "") + _ACTIVITY_NOT_REDACTED +
+            "ORDER BY rt.recorded_at DESC LIMIT 1) x)")
+
+
+def _owed_direct_keys(keys_from: str) -> str:
+    """The CTE `direct_keys`: the asks among `keys_from` (a query yielding `key`) that the caller has replied
+    to directly, by _OWED_DIRECT's own rule (a head reply, authored under one of the caller's labels, not
+    redacted). Driven FROM the asks, one replies_to lookup per ask on mesh_edges_dst_idx. The correlated
+    EXISTS let the planner choose a hashed subplan over every message the caller ever wrote: for the seat
+    that writes the most (oxxxxxx, 25,287 messages) that hash alone was about 600 ms of each call
+    (EXPLAIN ANALYZE, production, 6 Dec 2026). Read-only A/B of owed_counts, 4 seats x (all, 14 days) x 2
+    rounds: counts equal 16 of 16, oxxxxxx 0.94-1.75 s -> 0.36-0.83 s, kxxx 14 days 0.41-0.50 s -> 0.12-0.15 s."""
+    return ("direct_keys AS MATERIALIZED (SELECT DISTINCT rr.dst AS key FROM (" + keys_from + ") ck "
+            "JOIN mesh_edges rr ON rr.edge_type = 'replies_to' AND rr.dst = ck.key "
+            "JOIN mesh_edges ra ON ra.src_id = rr.src_id AND ra.edge_type = 'authored_by' "
+            "JOIN shared_memory sr ON sr.id = rr.src_id AND sr.is_head "
+            "WHERE ra.dst = ANY(%s) " + _ACTIVITY_NOT_REDACTED + ")")
 
 #: An ask's time is its FIRST version's, not its head's: an edit writes a new version whose edges carry the
 #: edit's time (apps/memoryskills/edit.py writes no created_at; normalize.py `recorded_at=row["created_at"]`),
@@ -669,8 +728,26 @@ def owed_acks(conn, label: str | Sequence[str], *,
     direct = _OWED_DIRECT
     closed = _OWED_CLOSED
     declined = _OWED_DECLINED
-    activity = _OWED_ACTIVITY
+    # Activity is _OWED_ACTIVITY's answer read from caller_last, once per thread instead of twice per ask
+    # (SELECT and WHERE). ask_threads is every thread an ask to these labels sits in: a superset of the rows
+    # below (head, author and window are checked there), which costs a few extra walks, never a wrong answer.
+    # It is narrowed by the same keys and window as the rows, so a one-key lookup walks one thread; with a
+    # thread_id it IS that thread.
+    # Read-only A/B on production, 6 Dec 2026, against main: see the PR for the measured shapes (rows equal in
+    # every read; memory-bxxxxx's /brief owed about 2.4 s -> 0.2 s). direct stays the correlated EXISTS here:
+    # the set-based direct_keys owed_counts uses was measured here too and gained nothing, and it made a
+    # thread-plus-window read slower (34-39 -> 193-249 ms).
+    activity = "COALESCE(cl.at > first_sm.created_at, false)"
     sql = (
+        "WITH ask_threads AS MATERIALIZED ("
+        + ("SELECT %s::text AS thread_id" if thread_id is not None else
+           "SELECT DISTINCT t.dst AS thread_id FROM mesh_edges e "
+           "JOIN mesh_edges t ON t.src_id = e.src_id AND t.edge_type = 'in_thread' "
+           "WHERE e.edge_type = 'owes_ack' AND e.dst = ANY(%s)"
+           + (" AND e.src_key = ANY(%s)" if keys is not None else "")
+           # An ask in the window has a head written at or after its first version, so at or after since.
+           + (" AND e.recorded_at >= %s" if since is not None else "")) + "), "
+        + _owed_caller_last(since is not None, threads="SELECT thread_id FROM ask_threads") + " "
         "SELECT e.src_key AS key, e.src_version AS version, e.edge_type, e.dst, "
         "       e.src_field, first_sm.created_at AS recorded_at, a.dst AS author, t.dst AS thread_id, "
         f"       {activity} AS answered_in_thread, {direct} AS answered_directly, "
@@ -681,6 +758,7 @@ def owed_acks(conn, label: str | Sequence[str], *,
         "       (sm.value->'operator_words') IS NOT NULL AS relayed "
         + _HEAD_JOIN + _OWED_FIRST +
         "LEFT JOIN mesh_edges t ON t.src_id = e.src_id AND t.edge_type = 'in_thread' "
+        "LEFT JOIN caller_last cl ON cl.thread_id = t.dst "
         "WHERE e.edge_type = 'owes_ack' AND e.dst = ANY(%s) "
         "  AND (a.dst IS NULL OR a.dst <> ALL(%s)) "
         + ("  AND t.dst = %s " if thread_id is not None else "")
@@ -690,10 +768,17 @@ def owed_acks(conn, label: str | Sequence[str], *,
            "           ELSE 'open' END = ANY(%s) " if states is not None else "")
         + "ORDER BY first_sm.created_at DESC, e.src_id DESC"
     )
-    # SELECT's activity/direct/state, then WHERE's existing predicates. The filter's
-    # duplicated predicates are intentional: PostgreSQL cannot use a SELECT alias in
-    # WHERE, and moving this test after LIMIT hides in-scope asks.
-    params: list = [labels, labels, labels, labels, labels, labels, labels, labels]
+    # ask_threads and caller_last first; then SELECT's direct and state (closed, declined, direct), and
+    # WHERE's existing predicates. The filter's duplicated predicates are intentional: PostgreSQL cannot
+    # use a SELECT alias in WHERE, and moving this test after LIMIT hides in-scope asks.
+    if thread_id is not None:
+        params: list = [thread_id]
+    else:
+        params = [labels] + ([list(keys)] if keys is not None else []) + ([since] if since is not None else [])
+    params.append(labels)
+    if since is not None:
+        params.append(since)
+    params.extend([labels, labels, labels, labels, labels, labels])
     if thread_id is not None:
         params.append(thread_id)
     if keys is not None:
@@ -701,7 +786,7 @@ def owed_acks(conn, label: str | Sequence[str], *,
     if since is not None:
         params.append(since)
     if states is not None:
-        params.extend([labels, labels, labels, labels, states])
+        params.extend([labels, labels, labels, states])
     if limit is not None:
         sql += " LIMIT %s"
         params.append(int(limit))
@@ -733,7 +818,12 @@ def _owing_groups(conn, owing_labels: Sequence[str]) -> dict[str, list[str]]:
     only if labels_for still answers it for that label. So a peers.name another peer holds, or one the
     roster gives to another peer (divergence 066), owns nothing, and its peer's replies never answer an
     ask addressed to it (codex on #89, finding 2). A roster label resolves whether or not it is also some
-    peer's name (finding 3). A label no peer owns, or one two peers would, stands alone."""
+    peer's name (finding 3). A label no peer owns, or one two peers would, stands alone.
+
+    The candidates' labels come from ONE views.labels_for_peers call (at most two reads of peers),
+    not one labels_for per candidate: each labels_for scans every peers row to decide whether a name
+    is contested, so a caller owed by 20 labels paid about 20 full scans. On production, read-only,
+    6 Dec 2026: 390-620 ms per call before, 15-65 ms after, the same groups for four seats."""
     from apps.memoryskills import handlers
     from apps.mesh import views          # labels_for; views imports this module, so not at the top
 
@@ -751,11 +841,12 @@ def _owing_groups(conn, owing_labels: Sequence[str]) -> dict[str, list[str]]:
     for peer_id, roster in handlers._ROSTER_LABELS.items():
         if roster in candidates:
             candidates[roster].add(str(peer_id))
+    by_peer = views.labels_for_peers(conn, sorted({p for ids in candidates.values() for p in ids}))
     groups: dict[str, list[str]] = {}
     for label, peer_ids in candidates.items():
         owners = []
         for peer_id in sorted(peer_ids):
-            labels = [x["label"] for x in views.labels_for(conn, peer_id)]
+            labels = [x["label"] for x in by_peer[peer_id]]
             if label in labels:
                 owners.append(labels)
         groups[label] = sorted(set(owners[0])) if len(owners) == 1 else [label]
@@ -765,22 +856,30 @@ def _owing_groups(conn, owing_labels: Sequence[str]) -> dict[str, list[str]]:
 def owed_counts(conn, label: str | Sequence[str], *, since: _dt.datetime | None = None) -> dict[str, int]:
     """Count owed asks by the exact `owed_acks` predicates, without its output limit."""
     labels = _labels(label)
-    direct = _OWED_DIRECT
     closed = _OWED_CLOSED
     declined = _OWED_DECLINED
-    activity = _OWED_ACTIVITY
+    # Activity is _OWED_ACTIVITY's answer, read from caller_last once per thread (see _owed_caller_last);
+    # a direct reply is _OWED_DIRECT's answer, read from direct_keys (see _owed_direct_keys).
     state = ("CASE WHEN is_closed THEN 'closed' WHEN is_declined THEN 'declined' "
-             "WHEN is_direct THEN 'answered' WHEN is_active THEN 'active' ELSE 'open' END")
+             "WHEN d.key IS NOT NULL THEN 'answered' WHEN COALESCE(cl.at > c.first_at, false) THEN 'active' "
+             "ELSE 'open' END")
     sql = ("WITH candidates AS MATERIALIZED ("
            "SELECT " + closed + " AS is_closed, " + declined + " AS is_declined, "
-           + direct + " AS is_direct, " + activity + " AS is_active "
+           "e.src_key AS key, t.dst AS thread_id, first_sm.created_at AS first_at "
            + _HEAD_JOIN + _OWED_FIRST +
            "LEFT JOIN mesh_edges t ON t.src_id = e.src_id AND t.edge_type = 'in_thread' "
            "WHERE e.edge_type = 'owes_ack' AND e.dst = ANY(%s) "
            "AND (a.dst IS NULL OR a.dst <> ALL(%s)) "
-           + ("AND first_sm.created_at >= %s " if since is not None else "") + ") "
-           "SELECT " + state + " AS state, count(*) AS count FROM candidates GROUP BY 1")
-    params: list = [labels, labels, labels, labels, labels, labels]
+           + ("AND first_sm.created_at >= %s " if since is not None else "") + "), "
+           + _owed_direct_keys("SELECT DISTINCT key FROM candidates") + ", "
+           + _owed_caller_last(since is not None) + " "
+           "SELECT " + state + " AS state, count(*) AS count FROM candidates c "
+           "LEFT JOIN direct_keys d ON d.key = c.key "
+           "LEFT JOIN caller_last cl ON cl.thread_id = c.thread_id GROUP BY 1")
+    params: list = [labels, labels, labels, labels]
+    if since is not None:
+        params.append(since)
+    params.extend([labels, labels])
     if since is not None:
         params.append(since)
     with conn.cursor(row_factory=dict_row) as cur:
@@ -851,7 +950,7 @@ def help_wanted(conn, label: str | Sequence[str], *, since: _dt.datetime,
         "ON sr.id = rr.src_id AND sr.is_head "
         "WHERE rr.edge_type = 'replies_to' AND rr.dst = e.src_key "
         "AND sr.created_by_peer_id <> sm.created_by_peer_id "
-        "AND NOT COALESCE((sr.value -> 'redacted') = 'true'::jsonb, false)) "
+        "AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rx WHERE rx.memory_id = sr.id)) "
         "AND NOT EXISTS (SELECT 1 FROM mesh_edges cc JOIN shared_memory sc "
         "ON sc.id = cc.src_id AND sc.is_head WHERE cc.edge_type = 'closes' "
         "AND cc.dst = e.src_key) "
@@ -874,9 +973,20 @@ class Unread:
     truncated: bool
 
 
+#: The reads the two unread queries count: completed memory.read calls in the mail namespace. The namespace is written
+#: into the statement, not passed as a parameter, so the planner can use the partial index skill_calls_mesh_reads_idx
+#: (sql_meshychat/066, the same WHERE) in a generic prepared plan too: with a parameter it can't prove the index covers
+#: the scan, and falls back to every call the reader made in the window (85,344 estimated for one busy seat on
+#: production, about 173 of them mail reads; oxxxxxx). tests/test_query_cost_bounds.py holds the two texts equal.
+if not re.fullmatch(r"[a-z0-9/_-]+", MESH_CHAT_NAMESPACE):
+    raise RuntimeError(f"MESH_CHAT_NAMESPACE {MESH_CHAT_NAMESPACE!r} can't be written into SQL as a plain literal")
+_MESH_READ_FILTER = ("sc.skill_name = 'memory.read' AND sc.status = 'completed' "
+                     f"AND sc.args->'args'->>'namespace' = '{MESH_CHAT_NAMESPACE}'")
+
+
 #: The caller's completed reads of mesh mail since the window opened: ONE range of
-#: skill_calls_caller_created_idx (caller_peer_id, created_at DESC), filtered on the row, never
-#: a lookup per message. A read cannot predate the version it fetched, so reads before `since`
+#: skill_calls_mesh_reads_idx (sql_meshychat/066: caller_peer_id, created_at DESC, holding only
+#: the rows _MESH_READ_FILTER keeps), never a lookup per message. A read cannot predate the version it fetched, so reads before `since`
 #: cannot clear mail written after it. A read counts by the version it RETURNED: `memo.version`
 #: in its result, or `memo_version` once the read-result prune has replaced the result with its
 #: summary (apps/calls/retention.py). Only a read whose result says neither (pruned before the
@@ -931,8 +1041,7 @@ _UNREAD_SQL = (
     "THEN replace(btrim(sc.args->'args'->>'version', ' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)), '_', '')::numeric END END AS asked, sc.created_at "
     "FROM skill_calls sc "
     "WHERE sc.caller_peer_id = %s::uuid AND sc.created_at >= %s "
-    "AND sc.skill_name = 'memory.read' AND sc.status = 'completed' "
-    "AND sc.args->'args'->>'namespace' = %s), "
+    "AND " + _MESH_READ_FILTER + "), "
     "cleared AS MATERIALIZED ("
     "SELECT COALESCE(jsonb_object_agg(key, jsonb_build_array(returned, asked, head_at)), '{}'::jsonb) AS by_key "
     "FROM (SELECT key, max(returned) AS returned, "
@@ -1013,7 +1122,7 @@ def unread(conn, label: str | Sequence[str], *, peer_id, since: _dt.datetime,
     `memo_version`, and reads of redacted rows, take it."""
     labels = _labels(label)
     with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(_UNREAD_SQL, [str(peer_id), since, MESH_CHAT_NAMESPACE, labels, since,
+        cur.execute(_UNREAD_SQL, [str(peer_id), since, labels, since,
                                   str(peer_id), int(limit) + 1])
         rows = cur.fetchall()
     total = int(rows[0]["total"]) if rows else 0
@@ -1057,8 +1166,7 @@ _FLEET_UNREAD_SQL = (
     "THEN replace(btrim(sc.args->'args'->>'version', ' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)), '_', '')::numeric END END AS asked, sc.created_at "
     "FROM skill_calls sc "
     "WHERE sc.caller_peer_id = ANY(%s::uuid[]) AND sc.created_at >= %s "
-    "AND sc.skill_name = 'memory.read' AND sc.status = 'completed' "
-    "AND sc.args->'args'->>'namespace' = %s), "
+    "AND " + _MESH_READ_FILTER + "), "
     "cleared AS MATERIALIZED ("
     "SELECT COALESCE(jsonb_object_agg(caller_peer_id::text, by_key), '{}'::jsonb) AS by_peer "
     "FROM (SELECT caller_peer_id, "
@@ -1115,7 +1223,7 @@ def fleet_unread_counts(conn, peer_labels: Sequence[tuple[str, Sequence[str]]], 
         return out
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(_FLEET_UNREAD_SQL, [
-            flat_peers, flat_labels, peer_ids, since, MESH_CHAT_NAMESPACE,
+            flat_peers, flat_labels, peer_ids, since,
             sorted(all_labels), since, since,
         ])
         for row in cur.fetchall():
@@ -1235,7 +1343,7 @@ def awaiting(conn, label: str | Sequence[str], *, states: Sequence[str] | None =
     direct = ("EXISTS (SELECT 1 FROM mesh_edges rr JOIN mesh_edges ra ON ra.src_id = rr.src_id "
               "AND ra.edge_type = 'authored_by' JOIN shared_memory sr ON sr.id = rr.src_id AND sr.is_head "
               "WHERE rr.edge_type = 'replies_to' AND rr.dst = e.src_key AND ra.dst = ANY(lg.labels) "
-              "AND NOT COALESCE((sr.value -> 'redacted') = 'true'::jsonb, false) )")
+              "AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rx WHERE rx.memory_id = sr.id) )")
     closed = ("EXISTS (SELECT 1 FROM mesh_edges cc JOIN mesh_edges ca ON ca.src_id = cc.src_id "
               "AND ca.edge_type = 'authored_by' JOIN shared_memory sc ON sc.id = cc.src_id AND sc.is_head "
               "WHERE cc.edge_type = 'closes' AND cc.dst = e.src_key AND (ca.dst = ANY(lg.labels) OR ca.dst = a.dst))")
@@ -1246,7 +1354,7 @@ def awaiting(conn, label: str | Sequence[str], *, states: Sequence[str] | None =
                 "AND r.edge_type = 'authored_by' JOIN shared_memory sr ON sr.id = rt.src_id AND sr.is_head "
                 "WHERE rt.edge_type = 'in_thread' AND rt.dst = t.dst AND r.dst = ANY(lg.labels) "
                 "AND r.recorded_at > e.recorded_at "
-                "AND NOT COALESCE((sr.value -> 'redacted') = 'true'::jsonb, false) )")
+                "AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rx WHERE rx.memory_id = sr.id) )")
     state = ("CASE WHEN is_closed THEN 'closed' WHEN is_declined THEN 'declined' "
              "WHEN is_direct THEN 'answered' WHEN is_active THEN 'active' ELSE 'open' END")
     # State predicates used to be rendered once for SELECT and again for WHERE. In the
@@ -1325,7 +1433,7 @@ def to_close(conn, label: str | Sequence[str], *, since: _dt.datetime,
         "  JOIN mesh_edges ra ON ra.src_id = rr.src_id AND ra.edge_type = 'authored_by' "
         "  JOIN shared_memory sr ON sr.id = rr.src_id AND sr.is_head "
         "  WHERE rr.edge_type = 'replies_to' AND rr.dst = e.src_key AND ra.dst = ANY(lg.labels) "
-        "    AND NOT COALESCE((sr.value -> 'redacted') = 'true'::jsonb, false) "
+        "    AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rx WHERE rx.memory_id = sr.id) "
         "  ORDER BY sr.created_at DESC, rr.src_id DESC LIMIT 1"
         ") lr ON TRUE "
     )
@@ -1388,19 +1496,39 @@ def to_close(conn, label: str | Sequence[str], *, since: _dt.datetime,
 #: apps/meshsem/related_reads holds its own. The pair can be up to COVERAGE_TTL_S old: projected < total for
 #: under a minute after a write is expected, not a stuck projection (divergence 107). Every caller reads it
 #: inside server_internal, and the only row policies on shared_memory and mesh_edges test that flag and
-#: nothing about the caller, so one held pair serves every caller. Two misses inside one expiry both compute
-#: it; at a few requests a second per process that costs one extra count, never a wrong one.
+#: nothing about the caller, so one held pair serves every caller.
+#:
+#: ONE COUNT AT A TIME per (database, namespace) in a process, and NO READ WAITS FOR IT (19 Nov 2026).
+#: Before, every miss inside one expiry computed it. On production that morning the count took 5 to 20 s
+#: against a cold cache, so each expiry started 5 to 7 copies of it at once (pg_stat_activity, three
+#: samples), all reading the same pages, and message INSERTs beside them waited on disk past the 20 s
+#: statement timeout. Now the first miss counts; a miss while that count runs gets the pair already held
+#: (at most one count older), and with nothing held it raises CoverageUnavailable AT ONCE: a read that
+#: waited would hold its request slot and database connection for as long as the count runs, so a burst
+#: after a restart could use up the serving capacity (PR 665 runtime review, 53d405). A cold count that
+#: fails raises CoverageUnavailable too, and for COVERAGE_RETRY_S after it a miss with nothing held raises
+#: it without counting: a failing count after a restart must not become one count per read. The views
+#: answer an unavailable pair as {"projected": null, "total": null, "complete": false} and keep the rest
+#: of the answer (views._coverage).
 #:
 #: The count runs with no parallel workers, in a savepoint (divergence 107, amended 4 Nov 2026). Its parallel
 #: hash join takes dynamic shared memory, and production's Postgres container has Docker's default 64 MB
 #: /dev/shm: `could not resize shared memory segment` (DiskFull) made 33 mail reads answer 500 on 4 Nov, over a
 #: number those reads only carry. Serial took 760-900 ms against 420-510, once a minute per process. When the
 #: count fails anyway the read serves the pair already held and holds it one more TTL, so a stall costs one
-#: failed count a minute, not one per read. With nothing held the error stands: there is no pair to serve.
+#: failed count a minute, not one per read. With nothing held there is no pair to serve: CoverageUnavailable.
 COVERAGE_TTL_S = 60.0
+#: After a cold count fails, how long a miss with nothing held answers unavailable instead of counting again.
+COVERAGE_RETRY_S = 10.0
 _coverage_held: dict[tuple, tuple[float, tuple[int, int]]] = {}
+_coverage_inflight: dict[tuple, object] = {}
+_coverage_failed: dict[tuple, float] = {}
 _coverage_lock = threading.Lock()
 _clock = time.monotonic
+
+
+class CoverageUnavailable(RuntimeError):
+    """No coverage pair is held, and none can be had now without a second count or a repeated failed one."""
 
 
 def _coverage_key(conn, namespace: str) -> tuple:
@@ -1411,9 +1539,13 @@ def _coverage_key(conn, namespace: str) -> tuple:
 
 
 def forget_coverage() -> None:
-    """Drop every held pair. The test suite's one database serves every test of a run."""
+    """Drop every held pair and failure time. The test suite's one database serves every test of a run.
+
+    A count running now keeps its in-flight mark (its own `finally` removes it): dropping the mark
+    would let a second count of the same key start beside it."""
     with _coverage_lock:
         _coverage_held.clear()
+        _coverage_failed.clear()
 
 
 def coverage(conn, *, namespace: str = MESH_CHAT_NAMESPACE) -> tuple[int, int]:
@@ -1427,12 +1559,35 @@ def coverage(conn, *, namespace: str = MESH_CHAT_NAMESPACE) -> tuple[int, int]:
     count(DISTINCT e.src_id) over the join it replaced, because the join matched e.src_id
     against sm.id, the primary key: 1,253 ms against 3,665 ms on production, the same pair.
     The numerator still has no `key LIKE 'msg/%'` and the total still has it.
+
+    One count at a time per key in this process, and no caller waits for another's (the note
+    above): a miss while another caller counts gets the held pair, or with nothing held raises
+    CoverageUnavailable at once, as does a miss within COVERAGE_RETRY_S of a failed cold count.
     """
     key = _coverage_key(conn, namespace)
     with _coverage_lock:
         held = _coverage_held.get(key)
         if held is not None and _clock() - held[0] < COVERAGE_TTL_S:
             return held[1]
+        if key in _coverage_inflight:
+            if held is not None:
+                return held[1]
+            raise CoverageUnavailable("a coverage count is running in this process and no pair is held")
+        failed_at = _coverage_failed.get(key)
+        if held is None and failed_at is not None and _clock() - failed_at < COVERAGE_RETRY_S:
+            raise CoverageUnavailable("the last coverage count failed under %g s ago and no pair is held"
+                                      % COVERAGE_RETRY_S)
+        mark = _coverage_inflight[key] = object()
+    try:
+        return _count_and_hold(conn, namespace, key, held)
+    finally:
+        with _coverage_lock:
+            if _coverage_inflight.get(key) is mark:
+                del _coverage_inflight[key]
+
+
+def _count_and_hold(conn, namespace: str, key: tuple, held) -> tuple[int, int]:
+    """The count itself, and what is held after it (coverage's one counting caller)."""
     try:
         with conn.transaction(), conn.cursor() as cur:
             cur.execute("SELECT current_setting('max_parallel_workers_per_gather')")
@@ -1451,7 +1606,10 @@ def coverage(conn, *, namespace: str = MESH_CHAT_NAMESPACE) -> tuple[int, int]:
             cur.execute("SELECT set_config('max_parallel_workers_per_gather', %s, true)", (workers_were,))
     except psycopg.Error as exc:
         if held is None:
-            raise
+            log.warning("coverage count failed (%s) with no pair held", type(exc).__name__)
+            with _coverage_lock:
+                _coverage_failed[key] = _clock()
+            raise CoverageUnavailable("the coverage count failed (%s)" % type(exc).__name__) from exc
         log.warning("coverage count failed (%s); serving the held pair", type(exc).__name__)
         with _coverage_lock:
             _coverage_held[key] = (_clock(), held[1])
@@ -1459,6 +1617,7 @@ def coverage(conn, *, namespace: str = MESH_CHAT_NAMESPACE) -> tuple[int, int]:
     pair = (int(projected), int(total))
     with _coverage_lock:
         _coverage_held[key] = (_clock(), pair)
+        _coverage_failed.pop(key, None)
     return pair
 
 

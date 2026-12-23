@@ -128,12 +128,15 @@ const SPARK_MS = 3_600_000 // the sparklines cover the last hour
 const STOP_BLOCK_MS = 15 * 60_000
 const HELD_PEEK_MS = 5_000
 const HELD_STOP_SHOWN = 5
+const OWED_STOP_SHOWN = 5 // an owed-asks block names at most this many keys
+const OWED_STOP_FORGET_MS = 12 * 3_600_000 // a key a block named may block again after this long (a later session, say)
+const OWED_STOP_KEPT = 200 // named keys remembered at most
 const HELD_KEY = /^msg\/[A-Za-z0-9][A-Za-z0-9._:-]{0,80}$/ // a server key is about 30 characters; 80 leaves no sentence
 // delivery_bank.peek_bank for the Claude channel's bank, read-only and lock-free: keys, sender labels and held times
 // only, never the spool's preview text. argv: the client checkout, the spool, the identity's name.
 const HELD_PY = 'import json,os,sys\nsys.path.insert(0, os.path.join(sys.argv[1], "tools", "postbox"))\nimport delivery_bank\n' +
   'i = delivery_bank.peek_bank(sys.argv[2], consumer="claude-channel", ident=sys.argv[3])\n' +
-  'print(json.dumps({"held": [{"key": h.get("key"), "from": h.get("from"), "held_at": h.get("held_at")} for h in (i.get("held") or [])], "error": i.get("error")}))\n'
+  'print(json.dumps({"held": [{"key": h.get("key"), "from": h.get("from"), "held_at": h.get("held_at"), "role": h.get("role")} for h in (i.get("held") or [])], "error": i.get("error")}))\n'
 const HEALTH_STALE_MS = 12 * 60_000 // the postbox polls the server every 5 minutes; three missed is stale
 const AMBER = 0xffb000 // a minute with mail to this seat
 const STEEL = 0x5f87af // a minute with cc mail only
@@ -210,6 +213,7 @@ const offsetsAtom = atom({ plugin: 'meshy-mod', key: 'offsets' }, {})
 const activityAtom = atom({ plugin: 'meshy-mod', key: 'activity' }, []) // inbound mail of the last hour: { t, to }
 const healthAtom = atom({ plugin: 'meshy-mod', key: 'health' }, []) // per identity: { name, level, line }
 const owedAtom = atom({ plugin: 'meshy-mod', key: 'owed' }, {}) // identity name -> { at, ok, why, items, truncated }
+const owedStopAtom = atom({ plugin: 'meshy-mod', key: 'owed-stop' }, { named: {}, at: 0 }) // key -> when a block named it; at: the last block
 
 // Lost on a module reload, which is fine: session.start runs again after one and rebuilds them.
 let idents = []
@@ -266,6 +270,12 @@ let fleetOpen = false // whether this module knows /fleet is open, when $.ui.pan
 // when it last blocked. Module memory: a reload starts them over, which costs at most one more block.
 let stopNamed = new Set()
 let stopBlockedAt = -Infinity
+// The Stop guard for owed asks (mistake loop lesson 02, oxxxxxx). OFF unless meshy-mod.json has
+// "stop_on_owed": true. What a block named and when it last blocked live in owedStopAtom, not in module memory: a
+// plugin reload starts module memory over, and a seat could then be blocked on the same key at every reload (Codex
+// on #749).
+let stopOnOwed = false
+let owedFailSeen = false // an owed refresh has seen an identity fail and none has succeeded whole since: nothing blocks
 let fleetClosedByUser = false // set while /fleet closes so a queued ui.render does not restart it (#499)
 let fleetRenderRecovering = false // one cold or lagged ui.render recovery launch at a time (#499)
 let fleetLastIssue = '' // why the last refresh stored no answer (it threw, or was dropped as stuck), shown while asking
@@ -431,15 +441,17 @@ export function register(on) {
       const found = await heldForStop($)
       if (found.errors.length) await toastQuiet($, 'meshy-mod: the held list could not be read (' + found.errors.join('; ') + '); nothing was blocked')
       const fresh = found.rows.filter((h) => !stopNamed.has(h.key) && !found.named.has(h.key))
-      if (!fresh.length) return r
       const now = await safeNow($)
-      if (now - stopBlockedAt < STOP_BLOCK_MS) {
+      if (fresh.length) {
+        if (now - stopBlockedAt >= STOP_BLOCK_MS) {
+          stopBlockedAt = now
+          for (const h of fresh.slice(0, HELD_STOP_SHOWN)) stopNamed.add(h.key)
+          return { ...(r || {}), block: 'meshy-mod: ' + heldText(fresh) + ' Read them, or say that none needs a reply.' }
+        }
         await toastQuiet($, 'meshy-mod: ' + heldText(fresh))
-        return r
       }
-      stopBlockedAt = now
-      for (const h of fresh.slice(0, HELD_STOP_SHOWN)) stopNamed.add(h.key)
-      return { ...(r || {}), block: 'meshy-mod: ' + heldText(fresh) + ' Read them, or say that none needs a reply.' }
+      const owes = await owedForStop($, now)
+      return owes ? { ...(r || {}), block: owes } : r
     } catch {
       return r // fail open: a guard that cannot judge never holds a stop
     }
@@ -868,14 +880,20 @@ export function register(on) {
       }))
     }
     if (waiting.length) {
-      const who = waiting.slice(-4).map((m) => (m.tag === 'RECALL' ? 'edit by ' : '') + m.from + ' ' + age(now, m.at) + (asks.has(m.identity + '|' + m.key) ? ' (asks you)' : '')).join(', ')
+      // The newest four are named; the rest are counted, so the names never read as the whole count (13 Dec 2026:
+      // "12 for you, not read yet: pxx 4h, pxx 3h, memory-bxxxxx 3h, antigravity 69m  0: inbox" read as 4 messages
+      // and an empty inbox, the "0:" being the button's hotkey).
+      const shown = waiting.slice(-4)
+      const more = waiting.length - shown.length
+      const who = shown.map((m) => (m.tag === 'RECALL' ? 'edit by ' : '') + m.from + ' ' + age(now, m.at) + (asks.has(m.identity + '|' + m.key) ? ' (asks you)' : '')).join(', ')
+        + (more > 0 ? ', and ' + more + ' more' : '')
       rows.push(Box({
         flexDirection: 'row',
         paddingX: 1,
         children: [
           Text({ color: 'yellow', bold: true, children: ['MeshyChat'] }),
           Text({ children: ['  ' + waiting.length + ' for you, not read yet: ' + who + '  '] }),
-          Button({ key: 'band-inbox', label: 'inbox', hotkey: '0', plain: true, onPress: () => openInbox($) }),
+          Button({ key: 'band-inbox', label: 'open the inbox', hotkey: '0', plain: true, onPress: () => openInbox($) }),
         ],
       }))
       const cells = Math.min(30, Number(e.props.bodyColumns || 0) - 2 - 37)
@@ -1223,6 +1241,7 @@ async function loadIdents($) {
   }
   announceIn = modCfg.announce === 'status' ? 'status' : 'toast'
   cardsHookOn = modCfg.cards_hook === true
+  stopOnOwed = modCfg.stop_on_owed === true
   applyFleetSeats(modCfg.fleet_seats)
   if (wanted.length === 0) return []
   const path = (await $.env.get('MESHY_POSTBOX_CONFIG')) || home + '/.meshychat/postbox/config.json'
@@ -2086,7 +2105,14 @@ async function refreshOwed($, fresh = false) {
   owedRunning = (async () => {
     try {
       const next = {}
-      for (const id of idents.filter((i) => i.enabled)) next[id.name] = { at: await safeNow($), ...(await fetchList($, id, 'owed')) }
+      for (const id of idents.filter((i) => i.enabled)) {
+        const at = await safeNow($)
+        const got = await fetchList($, id, 'owed')
+        // Known at once, before the other identities answer: a stop must not block on the older list meanwhile.
+        if (!got.ok) owedFailSeen = true
+        next[id.name] = { at, ...got }
+      }
+      if (Object.values(next).every((o) => o.ok)) owedFailSeen = false
       await update($, owedAtom, () => holdSettled(next, settledAt))
       await refreshStatus($)
       $.ui.invalidate('ui.render')
@@ -3706,22 +3732,71 @@ async function heldForStop($) {
       if (typeof h?.key !== 'string' || !HELD_KEY.test(h.key)) continue
       const label = String(h.from || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 32) || 'unknown'
       const at = Date.parse(String(h.held_at || ''))
-      rows.push({ key: h.key, label, ageMs: now && Number.isFinite(at) ? Math.max(0, now - at) : 0 })
+      rows.push({ key: h.key, label, ageMs: now && Number.isFinite(at) ? Math.max(0, now - at) : 0, role: typeof h.role === 'string' ? h.role : null })
     }
   }
   rows.sort((a, b) => b.ageMs - a.ageMs)
   return { rows, named, errors }
 }
 
-// "N cc message(s) held without a wake: key (label, age), ... (+M)": keys, labels and ages only.
+// "N cc message(s) held without a wake: key (label, age), ... (+M)": keys, labels and ages only. The noun follows
+// held_stop.cjs's rule (the command hook, hooks/held_stop.cjs heldText): "cc message" while every held row is a cc
+// copy or names no role, "message" once one is not, since a wake guard's hop limit holds to-mail too (#726 r1: this
+// path said "cc" for every row, so a seat running both hooks got two descriptions of one held message).
+// Open asks this seat owes, named before a turn ends (mistake loop lesson 02: a seat said "done" while an ask
+// addressed to it was still open). Opt-in per seat: meshy-mod.json "stop_on_owed": true. The block's text, or null.
+// - Only OPEN asks: an active one (this seat posted in the thread, not as a reply) is counted elsewhere, never here.
+// - A key a block named does not block again for OWED_STOP_FORGET_MS, and a block comes at most once in
+//   STOP_BLOCK_MS, so an ask the seat has decided to leave open never holds it in a loop. Both are kept in
+//   owedStopAtom, so a plugin reload changes neither.
+// - Keys, sender labels and ages only: a block's reason reaches the model, and an ask's text is its sender's.
+// - It fails open. No block unless the clock answers, no identity failed in the refresh that is running or last
+//   ran, and every enabled identity's list counts, has a usable time and is fresh (as owedCount requires).
+async function owedForStop($, now) {
+  if (!stopOnOwed || owedFailSeen) return null
+  const owed = await read($, owedAtom)
+  const lists = idents.filter((i) => i.enabled).map((id) => (owed || {})[id.name])
+  // A list's time must be usable against the clock: taken with a working clock (at > 0), not after "now" (which is 0
+  // when the clock fails, so a failed clock blocks nothing and records no zero cooldown), and not stale.
+  if (lists.length === 0 || lists.some((o) => !o || !o.ok || !(o.at > 0) || o.at > now + 60_000 || now - o.at > OWED_STALE_MS)) return null
+  const st = await read($, owedStopAtom)
+  const named = st && st.named && typeof st.named === 'object' ? st.named : {}
+  const lastAt = st && Number.isFinite(st.at) ? st.at : 0
+  const recent = (k) => Number.isFinite(named[k]) && named[k] > 0 && named[k] <= now && now - named[k] < OWED_STOP_FORGET_MS
+  const seen = new Set()
+  const fresh = []
+  for (const o of lists) {
+    for (const it of o.items) {
+      if (it.state !== 'open' || seen.has(it.key)) continue // an ask owed under two identities is one ask
+      seen.add(it.key)
+      // A key goes into a Stop reason, which the model reads. The owed list accepts keys up to 200 characters
+      // (MSG_KEY); the held path caps a shown key at 80 (HELD_KEY). The same cap here: a longer key is a sender's
+      // room for a sentence, so it is neither named nor a reason to block (Claude read of #749, P2-2).
+      if (!HELD_KEY.test(it.key)) continue
+      if (!recent(it.key)) fresh.push(it)
+    }
+  }
+  if (!fresh.length) return null
+  if (lastAt > 0 && lastAt <= now && now - lastAt < STOP_BLOCK_MS) return null
+  const shown = fresh.slice(0, OWED_STOP_SHOWN)
+  const keep = Object.fromEntries(Object.entries(named).filter(([k]) => recent(k)).slice(-OWED_STOP_KEPT))
+  for (const it of shown) keep[it.key] = now
+  await update($, owedStopAtom, () => ({ named: keep, at: now })) // a write that fails throws: the caller fails open
+  const more = fresh.length - shown.length
+  return 'meshy-mod: this seat still owes a reply to ' + fresh.length + ' open ask' + (fresh.length === 1 ? '' : 's') + ': ' +
+    shown.map((it) => it.key + ' (from ' + (it.from || 'unknown') + ', ' + age(now, it.at) + ')').join(', ') + (more > 0 ? ' (+' + more + ')' : '') +
+    '. Answer each with send --in-reply-to, close it, or say why it waits.'
+}
+
 function heldText(rows) {
+  const noun = rows.every((h) => h.role === null || h.role === undefined || h.role === 'cc') ? ' cc message' : ' message'
   const age = (ms) => {
     const m = Math.floor(ms / 60_000)
     return m < 1 ? '<1m' : m < 60 ? m + 'm' : Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') + 'm'
   }
   const shown = rows.slice(0, HELD_STOP_SHOWN).map((h) => h.key + ' (' + h.label + ', ' + age(h.ageMs) + ')')
   const more = rows.length - HELD_STOP_SHOWN
-  return rows.length + ' cc message' + (rows.length === 1 ? ' is' : 's are') + ' held for this seat without a wake: ' +
+  return rows.length + noun + (rows.length === 1 ? ' is' : 's are') + ' held for this seat without a wake: ' +
     shown.join(', ') + (more > 0 ? ' (+' + more + ')' : '') + '.'
 }
 

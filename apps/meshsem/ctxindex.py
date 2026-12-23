@@ -27,6 +27,7 @@ Scores are cosines of unit-normalised vectors (search.VectorIndex's convention).
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import datetime as _dt
 import logging
@@ -39,7 +40,7 @@ from psycopg.rows import dict_row, tuple_row
 
 from apps.core import env
 
-from . import spaces
+from . import ctxsig, spaces
 
 log = logging.getLogger("meshychat.meshsem.ctxindex")
 
@@ -182,13 +183,25 @@ class Coverage:
     oldest_covered: _dt.datetime | None = None
     #: The count stopped at _subset_cap(): more chunks than any search can score, so `truncated` is true regardless.
     subset_at_least: bool = False
+    #: The time budget ran out after something was scored (PR A, 11 Dec 2026): what stopped it. The hits are then the
+    #: best of the NEWEST chunks scored, and `truncated` is true.
+    stopped: str | None = None
+    #: The signature path (ctxsig): every text was looked at, by its sign code, but only the nearest RESCORE_N were
+    #: scored exactly, so a hit can be missed (measured: the exact top 10 inside the 2,000 nearest 98.8% of the time).
+    #: On that path `subset` is counted no further than EXACT_MAX + 1 (subset_at_least says so), and `truncated` means
+    #: only that more chunks were newer than the codes than one search reads.
+    approximate: str | None = None
 
     def as_dict(self) -> dict:
-        return {"path": self.path, "subset": self.subset, "subset_at_least": self.subset_at_least,
-                "scored": self.scored, "truncated": self.truncated,
-                "shards_searched": [list(s) for s in self.shards_searched],
-                "shards_skipped": [list(s) for s in self.shards_skipped],
-                "oldest_covered": None if self.oldest_covered is None else self.oldest_covered.isoformat()}
+        out = {"path": self.path, "subset": self.subset, "subset_at_least": self.subset_at_least,
+               "scored": self.scored, "truncated": self.truncated,
+               "partial": self.stopped is not None, "stopped": self.stopped,
+               "shards_searched": [list(s) for s in self.shards_searched],
+               "shards_skipped": [list(s) for s in self.shards_skipped],
+               "oldest_covered": None if self.oldest_covered is None else self.oldest_covered.isoformat()}
+        if self.approximate is not None:
+            out["approximate"] = self.approximate
+        return out
 
 
 def _unit(vec: np.ndarray) -> np.ndarray | None:
@@ -254,18 +267,73 @@ def _fetch_vectors_by_digest(cur, space: spaces.Space, chunk_rows: list[dict], *
     unit_by_digest: dict[str, np.ndarray] = {}
     for start in range(0, len(digests), VECTOR_FETCH_BATCH):
         check_deadline(deadline, f"vector batch {start // VECTOR_FETCH_BATCH + 1}")
-        batch = digests[start:start + VECTOR_FETCH_BATCH]
-        cur.execute("SELECT text_sha256, dim, vector FROM mesh_ctx_vectors WHERE space = %s AND text_sha256 = ANY(%s::text[])",
-                    (space.name, batch))
-        for vr in cur.fetchall():
-            if int(vr["dim"]) != space.dims:
-                continue
-            try:
-                u = _unit(spaces.decode(vr["vector"], space.dims))
-            except ValueError:
-                continue
-            if u is not None:
-                unit_by_digest[vr["text_sha256"]] = u
+        _fetch_units(cur, space, digests[start:start + VECTOR_FETCH_BATCH], unit_by_digest)
+    return _kept_with_units(chunk_rows, unit_by_digest, space)
+
+
+def _fetch_units(cur, space: spaces.Space, batch: list[str], unit_by_digest: dict[str, np.ndarray]) -> None:
+    """One sorted primary-key batch of mesh_ctx_vectors, decoded and unit-normalised into `unit_by_digest`."""
+    cur.execute("SELECT text_sha256, dim, vector FROM mesh_ctx_vectors WHERE space = %s AND text_sha256 = ANY(%s::text[])",
+                (space.name, batch))
+    for vr in cur.fetchall():
+        if int(vr["dim"]) != space.dims:
+            continue
+        try:
+            u = _unit(spaces.decode(vr["vector"], space.dims))
+        except ValueError:
+            continue
+        if u is not None:
+            unit_by_digest[vr["text_sha256"]] = u
+
+
+def digest_windows(rows: list[dict], size: int) -> list[list[str]]:
+    """The rows' unique text_sha256 digests, NEWEST time_last first, in windows of `size`; each window sorted, so a
+    fetch of one still walks its table's primary key in key order. What a time budget stops is then the oldest."""
+    windows: list[list[str]] = []
+    seen: set[str] = set()
+    window: list[str] = []
+    for r in sorted(rows, key=lambda r: r["time_last"], reverse=True):
+        d = r["text_sha256"]
+        if d in seen:
+            continue
+        seen.add(d)
+        window.append(d)
+        if len(window) == size:
+            windows.append(sorted(window))
+            window = []
+    if window:
+        windows.append(sorted(window))
+    return windows
+
+
+def _fetch_vectors_newest_first(cur, space: spaces.Space, chunk_rows: list[dict], *,
+                                deadline: float | None) -> tuple[list[dict], np.ndarray, str | None]:
+    """_fetch_vectors_by_digest for a request with a time budget (PR A, 11 Dec 2026). The digests go in newest-first
+    windows (digest_windows), and a deadline that passes AFTER the first window stops the fetch instead of failing it:
+    the rows whose vectors arrived, the newest, come back with what stopped it. A deadline already past before the
+    first window raises Deadline, as before: nothing was read, so there is nothing to answer with."""
+    if not chunk_rows:
+        return [], np.zeros((0, space.dims), dtype=np.float32), None
+    unit_by_digest: dict[str, np.ndarray] = {}
+    stopped = None
+    for n, batch in enumerate(digest_windows(chunk_rows, VECTOR_FETCH_BATCH)):
+        try:
+            check_deadline(deadline, f"vector batch {n + 1}")
+        except Deadline as exc:
+            if n == 0:
+                raise
+            stopped = str(exc)
+            break
+        _fetch_units(cur, space, batch, unit_by_digest)
+    kept, mat = _kept_with_units(chunk_rows, unit_by_digest, space)
+    if stopped is not None and not kept:             # read something, none of it usable: nothing to answer with
+        raise Deadline(stopped)
+    return kept, mat, stopped
+
+
+def _kept_with_units(chunk_rows: list[dict], unit_by_digest: dict[str, np.ndarray],
+                     space: spaces.Space) -> tuple[list[dict], np.ndarray]:
+    """The rows that have a usable vector, text_sha256 stripped, and their unit vectors stacked in the same order."""
     kept, vecs = [], []
     for r in chunk_rows:
         sha = r.pop("text_sha256")
@@ -355,6 +423,8 @@ class _Shard:
         #: keeps both, so ctx_chunk_changes.updates is folded in (sql_meshychat/049, codex-pxx-cli round 2 P2-3).
         self.version = version
         self.complete = True
+        #: Set when a time budget stopped the load part-way (PR A): the shard holds the newest rows only, uncached.
+        self.stopped: str | None = None
         self.loaded = time.monotonic()
         self.nbytes = _retained_bytes(rows, mat)
 
@@ -614,7 +684,11 @@ def _load_shard(cur, space: spaces.Space, namespace: str, seat: str, month: _dt.
         complete = len(loaded) == rows               # a delete since planning leaves the range short
         if complete:
             _put_shard_meta(skey, loaded, rows, updates)
-        kept, mat = _fetch_vectors_by_digest(cur, space, loaded, deadline=deadline)
+        stopped = None
+        if deadline is None:
+            kept, mat = _fetch_vectors_by_digest(cur, space, loaded)
+        else:
+            kept, mat, stopped = _fetch_vectors_newest_first(cur, space, loaded, deadline=deadline)
     else:
         cur.execute(f"SELECT {_ROW_COLS} {_JOIN} WHERE c.space = %s AND c.namespace = %s AND c.seat = %s "
                     f"AND c.time_last >= %s AND c.time_last < %s AND c.id BETWEEN %s AND %s AND c.current ORDER BY c.id",
@@ -622,8 +696,10 @@ def _load_shard(cur, space: spaces.Space, namespace: str, seat: str, month: _dt.
         loaded = cur.fetchall()
         complete = len(loaded) == rows
         kept, mat = _matrix(loaded, space.dims)
+        stopped = None
     shard = _Shard(skey, kept, mat, (rows, updates))
-    shard.complete = complete
+    shard.complete = complete and stopped is None
+    shard.stopped = stopped
     return shard
 
 
@@ -640,9 +716,17 @@ def _load_shard_filtered(cur, space: spaces.Space, namespace: str, seat: str, mo
                 f"AND c.time_last >= %s AND c.time_last < %s AND c.id BETWEEN %s AND %s AND c.current ORDER BY c.id",
                 [*args_f, seat, eff_start, end, lo, hi])
     loaded = cur.fetchall()
-    kept, mat = _fetch_vectors_by_digest(cur, space, loaded, deadline=deadline)
+    stopped = None
+    if deadline is None:
+        kept, mat = _fetch_vectors_by_digest(cur, space, loaded)
+    else:
+        kept, mat, stopped = _fetch_vectors_newest_first(cur, space, loaded, deadline=deadline)
     skey = (space.name, namespace, seat, start.strftime("%Y-%m"), lo, hi)
     shard = _Shard(skey, kept, mat, (rows, updates))
+    shard.stopped = stopped
+    if stopped is not None:
+        shard.complete = False
+        return shard
     now_stamp, now_updates = _chunk_changes(cur, space)
     if now_stamp != stamp:
         if now_updates != updates or PLAN_AGGREGATE_FALLBACK:
@@ -683,11 +767,121 @@ def _latest_gens(cur, space: spaces.Space, namespace: str, pairs: set[tuple[str,
     return {(r["seat"], r["src"]): r["gen"] for r in cur.fetchall()}
 
 
+#: _recency_order's one statement: per (seat, month) of the probed shards, the seat's newest CURRENT turn in that month,
+#: its time and its id. It asks for an ORDER and a LIMIT and carries no aggregate, and it runs with sorts off
+#: (_sorts_off), so the one plan left is a backward walk of mesh_ctx_chunks_current_space_seat_time (052: current rows
+#: only) that stops at its first entry. One entry read per (seat, month), whatever the seat's history or its number of
+#: shards. The id says WHICH of the seat's shards holds that turn.
+_RECENCY_SQL = ("SELECT r.i, n.time_last AS newest, n.id AS newest_id "
+                "FROM unnest(%s::text[], %s::timestamptz[], %s::timestamptz[]) "
+                "WITH ORDINALITY AS r(seat, month_start, month_end, i) "
+                "LEFT JOIN LATERAL (SELECT c.time_last, c.id FROM mesh_ctx_chunks c WHERE c.space = %s "
+                "AND c.namespace = %s AND c.current AND c.seat = r.seat AND c.time_last >= r.month_start "
+                "AND c.time_last < r.month_end ORDER BY c.time_last DESC LIMIT 1) n ON true")
+
+
+@contextlib.contextmanager
+def _sorts_off(cur):
+    """Sorts off for the statements inside, and put back before the block ends (the mechanism of divergence 046, as
+    apps/cards/store.py and apps/calls/chain_head.py use it).
+
+    WHY (11 Dec 2026): Postgres takes no index hint. The first recency statement (#731) left the plan to the planner,
+    and in one serial gate run of four it read mesh_ctx_chunks through mesh_ctx_chunks_seat_src_gen, which holds
+    superseded rows. A statement that asks for an order has two kinds of plan, an index that yields the order or a
+    sort over some other read; with sorts off only the first is left.
+
+    The setting is local to a transaction, so the block opens one: a real one on an autocommit connection, where the
+    setting would otherwise end with its own statement, and a savepoint inside the caller's. In the savepoint case the
+    setting would outlive the block, so the earlier value is put back at the end. A failure inside rolls the block
+    back, and the setting with it."""
+    with cur.connection.transaction():
+        cur.execute("SELECT current_setting('enable_sort') AS was")
+        row = cur.fetchone()
+        was = row["was"] if isinstance(row, dict) else row[0]
+        cur.execute("SELECT set_config('enable_sort', 'off', true)")
+        yield
+        cur.execute("SELECT set_config('enable_sort', %s, true)", [was])
+
+
+def _recency_order(cur, space: spaces.Space, namespace: str, plan: list, matching: set[int]) -> list[int]:
+    """Plan positions in the order a sharded search takes them (rule 4, newest first ACROSS seats).
+
+    The plan is ordered month, seat NAME, shard, so walking it spent MAX_SHARDS_PER_QUERY on the first seats by name.
+    Here the newest whole months of matching shards that can fill MAX_SHARDS_PER_QUERY are ordered like this:
+    newest month first; inside a month every seat's FIRST shard before any seat's second, and so on; inside each such
+    round the seats by the time of their newest current turn in that month, newest first, the highest id breaking a
+    tie. So a cross-seat query reaches as many seats as it has slots, the most recently active first, and a seat's
+    other shards wait until every seat has had a turn.
+
+    A seat's FIRST shard is the one that HOLDS its newest turn, not the one with the highest ids: ids say when a chunk
+    was INSERTED, and a late backfill of old turns holds the highest ids of its month, across seats (Codex on #731)
+    and inside one seat (Codex on #738). The seat's newest turn is read with its id (_RECENCY_SQL), one entry per
+    (seat, month), for every seat-month that competes: one with more than one shard, or in a month two or more seats
+    share. A single seat with a single shard needs no read.
+
+    KNOWN LIMIT: after its first shard, a seat's remaining shards go by id. Their own newest times are not read: with
+    this schema that read walks past every newer row of the seat before it meets the shard's id range (for a seat-month
+    of six 50,000-row shards, up to 750,000 entries, on every sharded request). Follow-up: carry each shard's newest
+    time in ctx_shard_plan.
+
+    The other matching shards follow (older months, newest first, then id), and the non-matching ones last (the caller
+    skips them)."""
+    by_month = sorted(matching, key=lambda j: (plan[j][1], plan[j][3]), reverse=True)
+    probe: list[int] = []
+    for i in by_month:
+        if len(probe) >= MAX_SHARDS_PER_QUERY and plan[i][1] != plan[probe[-1]][1]:
+            break
+        probe.append(i)
+    shards_of: collections.Counter = collections.Counter()
+    seats_in: dict = collections.defaultdict(set)
+    for i in probe:
+        shards_of[(plan[i][0], plan[i][1])] += 1
+        seats_in[plan[i][1]].add(plan[i][0])
+    pairs = sorted(pair for pair, count in shards_of.items() if count > 1 or len(seats_in[pair[1]]) > 1)
+    newest: dict = {}
+    newest_id: dict = {}
+    if pairs:
+        bounds = [_month_bounds(month) for _seat, month in pairs]
+        with _sorts_off(cur):
+            cur.execute(_RECENCY_SQL, [[seat for seat, _month in pairs], [b[0] for b in bounds],
+                                       [b[1] for b in bounds], space.name, namespace])
+            rows = cur.fetchall()
+        for row in rows:
+            if row["newest"] is not None:
+                newest[pairs[int(row["i"]) - 1]] = row["newest"]
+                newest_id[pairs[int(row["i"]) - 1]] = row["newest_id"]
+
+    def holds_newest(j: int) -> bool:
+        turn_id = newest_id.get((plan[j][0], plan[j][1]))
+        return turn_id is not None and plan[j][2] <= turn_id <= plan[j][3]
+
+    turn: dict[int, int] = {}                             # 0 for a seat's first shard of the month, 1 for its next
+    rounds: collections.Counter = collections.Counter()
+    for i in sorted(probe, key=lambda j: (holds_newest(j), plan[j][3]), reverse=True):
+        pair = (plan[i][0], plan[i][1])
+        turn[i] = rounds[pair]
+        rounds[pair] += 1
+    head = sorted(probe, key=lambda j: (plan[j][1], -turn[j], newest.get((plan[j][0], plan[j][1]), plan[j][1]),
+                                        plan[j][3]), reverse=True)
+    taken = set(probe)
+    return head + [i for i in by_month if i not in taken] + [i for i in range(len(plan)) if i not in matching]
+
+
+def _count_to(cur, where: str, args: list, limit: int) -> int:
+    """The chunks the filters select, counted no further than `limit`."""
+    cur.execute(f"SELECT count(*) AS n FROM (SELECT 1 FROM mesh_ctx_chunks c WHERE {where} LIMIT %s) s", [*args, limit])
+    return int(cur.fetchone()["n"])
+
+
 def _search_core(conn, space: spaces.Space, namespace: str, qvec, f: Filters | None = None, *, k: int = 50,
-                 cache: ShardCache | None = None, want_exact_chunks: bool = False, deadline: float | None = None
-                 ) -> tuple[list[Hit], Coverage, list[dict] | None]:
+                 cache: ShardCache | None = None, want_exact_chunks: bool = False, deadline: float | None = None,
+                 sig_k: int | None = None) -> tuple[list[Hit], Coverage, list[dict] | None]:
     """`deadline` (time.monotonic(); None for none) is checked after the count, before every vector batch and before
-    every cold shard load, and raises Deadline: nothing partial is returned, and nothing partial is cached."""
+    every cold shard load. Past it with nothing scored it raises Deadline, as before. Once something was scored, the
+    exact and the sharded path answer with the newest scored so far and say so (Coverage.stopped); the sign-code path
+    still raises. Nothing partial is cached.
+    `sig_k`: how many chunks the signature path is asked for when that is fewer than k (None: k). There every further
+    hundred texts is one more chunk read, which the other paths do not pay, so its caller says how deep it needs it."""
     if not namespace:
         raise ValueError("a context index read must name its namespace")
     f = dataclasses.replace(f or Filters(), namespace=namespace)
@@ -698,31 +892,53 @@ def _search_core(conn, space: spaces.Space, namespace: str, qvec, f: Filters | N
     where, args = f.sql_latest(space)
     with conn.cursor(row_factory=dict_row) as cur:
         cap = _subset_cap()
-        cur.execute(f"SELECT count(*) AS n FROM (SELECT 1 FROM mesh_ctx_chunks c WHERE {where} LIMIT %s) s",
-                    [*args, cap])
-        subset = int(cur.fetchone()["n"])
+        # With the signature path ready for this request the count only has to tell "at most EXACT_MAX" from "more", so
+        # it stops one past EXACT_MAX: counted to `cap` it took 2 to 2.5 s of a 3 to 4 s search (18 Dec 2026).
+        quick = ctxsig.usable_for(f) and ctxsig.index_for(space, namespace) is not None
+        counted_to = EXACT_MAX + 1 if quick else cap
+        subset = _count_to(cur, where, args, counted_to)
         check_deadline(deadline, "the chunk read")
         if subset <= EXACT_MAX:                                               # rule 2
+            stopped = None
             if PREFILTER_COLD_SHARDS:
                 cur.execute(f"SELECT {_CHUNK_COLS} FROM mesh_ctx_chunks c WHERE {where}", args)
                 raw_chunks = cur.fetchall()
                 exact_chunks = [dict(r) for r in raw_chunks] if want_exact_chunks else None
-                rows, mat = _fetch_vectors_by_digest(cur, space, raw_chunks, deadline=deadline)
+                if deadline is None:
+                    rows, mat = _fetch_vectors_by_digest(cur, space, raw_chunks)
+                else:                                      # PR A: past the budget, the newest scored so far answer
+                    rows, mat, stopped = _fetch_vectors_newest_first(cur, space, raw_chunks, deadline=deadline)
             else:
                 cur.execute(f"SELECT {_ROW_COLS} {_JOIN} WHERE {where}", args)
                 rows, mat = _matrix(cur.fetchall(), space.dims)
                 exact_chunks = None
             oldest = min((r["time_first"] for r in rows), default=None)  # rows: only those with a usable vector
             return (_top(rows, mat, qunit, k),
-                    Coverage("exact", subset, len(rows), len(rows) < subset, oldest_covered=oldest),
+                    Coverage("exact", subset, len(rows), len(rows) < subset or stopped is not None,
+                             oldest_covered=oldest, stopped=stopped),
                     exact_chunks)
+        sig = _signature_search(cur, space, namespace, qunit, f, subset=subset, cap=counted_to,
+                                k=k if sig_k is None else min(k, sig_k), deadline=deadline)
+        if sig is not None:                                                   # ctxsig: no shards for this request
+            return sig[0], sig[1], None
+        if counted_to != cap:             # the signature path declined after all: the sharded path's own count, as before
+            subset = _count_to(cur, where, args, cap)
+            check_deadline(deadline, "the chunk read")
         plan, updates, stamp = _shard_plan_with_stamp(cur, space, f)
         matching = _matching(cur, space, f, plan)
         cov = Coverage("sharded", subset, 0, False, subset_at_least=subset >= cap)
         best: list[Hit] = []
         changed = False
         loaded: list[_Shard] = []
-        for i, (seat, month, lo, hi, rows) in enumerate(plan):
+        stopped = None                                   # PR A: what ran the budget out, once something was loaded
+        # Rule 4, newest first ACROSS seats (10 Dec 2026): the plan is ordered month, then seat NAME, then shard, so a
+        # cross-seat query walked it alphabetically and spent MAX_SHARDS_PER_QUERY on the first seats by name. A 12 h
+        # fleet query on production searched axxxxxxxxxx, dxxxxx, exxxx-session and codex-bxxxxx-cli and skipped seven
+        # seats with newer chunks.
+        check_deadline(deadline, "the shard order read")
+        order = _recency_order(cur, space, namespace, plan, matching)
+        for i in order:
+            seat, month, lo, hi, rows = plan[i]
             if i not in matching:                        # nothing in it the filters keep: neither searched nor skipped
                 continue
             key = (space.name, namespace, seat, month.strftime("%Y-%m"), lo, hi)
@@ -730,19 +946,30 @@ def _search_core(conn, space: spaces.Space, namespace: str, qvec, f: Filters | N
                 cov.shards_skipped.append(key[2:])
                 continue
             shard = cache.get(key, (rows, updates))
+            if shard is None and stopped is not None:    # past the budget: a cold shard is skipped, a warm one still runs
+                cov.shards_skipped.append(key[2:])
+                continue
             if shard is None:
-                check_deadline(deadline, f"loading shard {key[2:]}")
-                if PREFILTER_COLD_SHARDS and _narrowed_shard(f, month):
-                    shard = _load_shard_filtered(cur, space, namespace, seat, month, lo, hi, rows, updates, f,
-                                                 stamp=stamp, deadline=deadline)
-                    if not shard.complete:
-                        changed = True
-                else:
-                    shard = _load_shard(cur, space, namespace, seat, month, lo, hi, rows, updates, deadline=deadline)
-                    if shard.complete:
-                        cache.put(shard)
+                try:
+                    check_deadline(deadline, f"loading shard {key[2:]}")
+                    if PREFILTER_COLD_SHARDS and _narrowed_shard(f, month):
+                        shard = _load_shard_filtered(cur, space, namespace, seat, month, lo, hi, rows, updates, f,
+                                                     stamp=stamp, deadline=deadline)
+                        if not shard.complete:
+                            changed = True
                     else:
-                        changed = True                   # rows left the range since planning: say so, cache nothing
+                        shard = _load_shard(cur, space, namespace, seat, month, lo, hi, rows, updates,
+                                            deadline=deadline)
+                        if shard.complete:
+                            cache.put(shard)
+                        else:
+                            changed = True               # rows left the range since planning: say so, cache nothing
+                except Deadline as exc:
+                    stopped = str(exc)                   # PR A: later WARM shards still run (Codex P2a on #733)
+                    cov.shards_skipped.append(key[2:])
+                    continue
+                if shard.stopped is not None:            # the budget ran out inside this shard: its newest rows count
+                    stopped = shard.stopped
             loaded.append(shard)
             cov.shards_searched.append(key[2:])
         latest = _latest_gens(cur, space, namespace, {(r["seat"], r["src"]) for s in loaded for r in s.rows})
@@ -754,13 +981,107 @@ def _search_core(conn, space: spaces.Space, namespace: str, qvec, f: Filters | N
                 cov.scored += len(rows)
                 first = min(r["time_first"] for r in rows)
                 cov.oldest_covered = first if cov.oldest_covered is None else min(cov.oldest_covered, first)
-        cov.truncated = cov.scored < subset or bool(cov.shards_skipped) or changed
+        if stopped is not None and cov.scored == 0:
+            # ONE rule for "nothing to answer with": no shard was loaded, or shards were loaded but no row of theirs
+            # could be scored (no usable vector, or none the filters keep), and the budget ran out. That is the
+            # caller's timeout, never an empty answer called partial (GitHub Codex on #733 at 2ab893d2). With no shard
+            # loaded, _latest_gens above reads nothing (no pairs).
+            raise Deadline(stopped)
+        cov.stopped = stopped
+        cov.truncated = cov.scored < subset or bool(cov.shards_skipped) or changed or stopped is not None
     seen, unique = set(), []
     for h in _order(best):                               # dedupe by chunk id before the cut (pxx P2-3)
         if h.chunk_id not in seen:
             seen.add(h.chunk_id)
             unique.append(h)
     return unique[:k], cov, None
+
+
+#: Distinct texts per chunk read of the signature path: the best texts first, and the reads stop once k chunks are kept.
+SIG_CHUNK_BATCH = 100
+#: Chunks read per text before the newest SAME_TEXT_MAX of them are kept. The same words recur (a reminder, a repeated
+#: tool result: about 200 chunks per repeated text on 18 Dec 2026, some far more), so the read is capped per text. Past
+#: the cap the kept chunks are the newest of the ones read, not of all: for a text that often, any of its turns serves.
+SIG_SAME_TEXT_READ = 200
+#: Chunk rows newer than the builder's watermark that one search reads (newest first) and scores exactly. The builder
+#: runs every few minutes; about 87,000 chunks arrive a day (18 Dec 2026), so this is over half an hour of arrivals.
+SIG_TAIL_MAX = 2000
+
+
+def _signature_search(cur, space: spaces.Space, namespace: str, qunit: np.ndarray, f: Filters, *, subset: int,
+                      cap: int, k: int, deadline: float | None) -> tuple[list[Hit], Coverage] | None:
+    """The signature path (apps/meshsem/ctxsig.py): None when it does not apply to this request (no index, switched
+    off, a src, project or until filter, a since filter without the times file, a seat filter without the seats file
+    or for a seat the builder has not met), and the sharded path answers.
+
+    The RESCORE_N nearest texts by sign code, and the texts of the chunks written after the builder's watermark (at
+    most SIG_TAIL_MAX rows, newest first), are read in full by digest (mesh_ctx_vectors_pkey, sorted batches, the
+    deadline checked before each) and scored exactly; their chunks are then read under the request's filters, newest
+    indexed gen only, at most SAME_TEXT_MAX newest chunks per text, best text first, until k chunks are kept. A text
+    whose vector cannot be read is left out, as on the other paths."""
+    if not ctxsig.usable_for(f):
+        return None
+    idx = ctxsig.index_for(space, namespace)
+    if idx is None:
+        return None
+    since = seat_bit = None
+    if f.since is not None:
+        if idx.times is None:
+            return None
+        since = ctxsig.minute_of(f.since)
+    if f.seat is not None:
+        seat_bit = idx.seat_bit(f.seat)
+        if seat_bit is None:
+            return None
+    mark = idx.watermark                                  # this request's snapshot: read before the scan, used after it
+    try:
+        near = idx.nearest(qunit, ctxsig.RESCORE_N, since_minute=since, seat_bit=seat_bit, deadline=deadline,
+                           check=check_deadline)
+    except (OSError, ValueError) as exc:                  # a file cut or replaced under the map: no index this time
+        log.warning("ctxindex: the signature scan failed (%s); the sharded path answers", exc)
+        return None
+    where, args = f.sql_latest(space)
+    check_deadline(deadline, "signature tail read")
+    cur.execute(f"SELECT c.text_sha256 FROM mesh_ctx_chunks c WHERE {where} AND c.id > %s ORDER BY c.id DESC LIMIT %s",
+                [*args, mark, SIG_TAIL_MAX + 1])
+    tail = [r["text_sha256"] for r in cur.fetchall()]
+    tail_cut = len(tail) > SIG_TAIL_MAX                   # more new chunks than one search reads: say so
+    newer = set(tail[:SIG_TAIL_MAX])
+    digests = sorted({d for d, _ in near} | newer)
+    exact: dict[str, float] = {}
+    for start in range(0, len(digests), VECTOR_FETCH_BATCH):
+        check_deadline(deadline, f"signature rescore batch {start // VECTOR_FETCH_BATCH + 1}")
+        cur.execute("SELECT text_sha256, dim, vector FROM mesh_ctx_vectors WHERE space = %s AND text_sha256 = ANY(%s::text[])",
+                    (space.name, digests[start:start + VECTOR_FETCH_BATCH]))
+        for vr in cur.fetchall():
+            if int(vr["dim"]) != space.dims:
+                continue
+            try:
+                u = _unit(spaces.decode(vr["vector"], space.dims))
+            except ValueError:
+                continue
+            if u is not None:
+                exact[vr["text_sha256"]] = float(u @ qunit)
+    ranked = sorted(exact, key=lambda d: (-exact[d], d))
+    hits: list[Hit] = []
+    for start in range(0, len(ranked), SIG_CHUNK_BATCH):
+        if len(hits) >= k:
+            break
+        check_deadline(deadline, f"signature chunk batch {start // SIG_CHUNK_BATCH + 1}")
+        # Per text one probe of mesh_ctx_chunks_digest (space, text_sha256), at most SIG_SAME_TEXT_READ rows that pass
+        # the filters; the window then ranks those rows only (tests/test_query_cost_bounds.py's ledger).
+        cur.execute(f"SELECT {_CHUNK_COLS} FROM (SELECT x.*, row_number() OVER (PARTITION BY x.text_sha256 "
+                    f"ORDER BY x.time_last DESC, x.id DESC) AS same_rank FROM unnest(%s::text[]) AS d(sha) "
+                    f"CROSS JOIN LATERAL (SELECT c.* FROM mesh_ctx_chunks c WHERE {where} AND c.text_sha256 = d.sha "
+                    f"LIMIT %s) x) c WHERE c.same_rank <= %s",
+                    [ranked[start:start + SIG_CHUNK_BATCH], *args, SIG_SAME_TEXT_READ, ctxsig.SAME_TEXT_MAX])
+        hits.extend(_hit(r, exact[r["text_sha256"]]) for r in cur.fetchall() if r["text_sha256"] in exact)
+    ordered = _order(hits)[:k]
+    cov = Coverage("signatures", subset, len(exact), tail_cut, subset_at_least=subset >= cap,
+                   oldest_covered=min((h.time_first for h in ordered), default=None),
+                   approximate="%d-bit codes over %d texts; the nearest %d scored exactly, and %d newer than the codes" % (
+                       ctxsig.BITS_BYTES * 8, idx.rows, ctxsig.RESCORE_N, len(newer)))
+    return ordered, cov
 
 
 def search(conn, space: spaces.Space, namespace: str, qvec, f: Filters | None = None, *, k: int = 50,

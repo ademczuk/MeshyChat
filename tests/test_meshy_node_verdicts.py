@@ -1274,3 +1274,140 @@ def test_unauthenticated_stale_rejection_never_replaces_blocking_or_verified_ver
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+# ---- whose GO counts, and what a GO says about itself (16 Dec 2026, after chaseai-yt/council) -----------------
+
+_SHA = "f6db5330aa11223344556677889900aabbccddee"
+
+
+def _said(author, text, n=0):
+    return {"author": author, "signature_verified": True, "body": text, "key": "msg/%d-%s" % (n, author),
+            "recorded_at": "2026-12-16T20:%02d:00+00:00" % n}
+
+
+def _go(author, n=0, tail="", p2=0):
+    return _said(author, "VERDICT: CODE GO; HEAD: %s; P1: 0; P2: %d%s" % (_SHA, p2, tail), n)
+
+
+def _fix(author, n=0):
+    return _said(author, "VERDICT: FIX FIRST; HEAD: %s; P1: 1; P2: 0" % _SHA, n)
+
+
+def _quorum(*messages, builder="txxxx", **kw):
+    return verdicts.evaluate_quorum(list(messages), target_sha=_SHA, builder=builder, require_cross_family=True, **kw)
+
+
+def test_only_a_go_from_another_family_makes_the_quorum():
+    same = _quorum(_go("pxx"))
+    assert same["quorum_met"] is False and same["verified_go_seats"] == []
+    assert same["not_independent_go_seats"] == ["pxx"]
+    both = _quorum(_go("pxx"), _go("codex-bxxxxx-cli", 1))
+    assert both["quorum_met"] is True and both["verified_go_seats"] == ["codex-bxxxxx-cli"]
+
+
+def test_a_rejection_blocks_whatever_the_family():
+    """Switched on as it was, the rule dropped a same-family FIX FIRST together with the GO: the fault went unseen."""
+    out = _quorum(_go("codex-bxxxxx-cli"), _fix("pxx", 1))
+    assert out["quorum_met"] is False and out["blocked_seats"] == ["pxx"]
+    unknown = _quorum(_go("codex-bxxxxx-cli"), _fix("zed", 1))
+    assert unknown["quorum_met"] is False and unknown["blocked_seats"] == ["zed"]
+
+
+def test_a_same_family_go_clears_that_seats_own_block_and_answers_for_a_required_seat():
+    cleared = _quorum(_go("codex-bxxxxx-cli"), _fix("pxx", 1), _go("pxx", 2))
+    assert cleared["quorum_met"] is True and cleared["blocked_seats"] == []
+    named = _quorum(_go("codex-bxxxxx-cli"), _go("pxx", 1), required_seats=["pxx", "codex-bxxxxx-cli"])
+    assert named["quorum_met"] is True
+    alone = _quorum(_go("pxx", 1), required_seats=["pxx"])
+    assert alone["quorum_met"] is False, "a required seat does not make its own family independent"
+    back = _quorum(_go("codex-bxxxxx-cli"), _go("pxx", 1), _said("pxx", "Wait, I found something. Do not merge.", 2))
+    assert back["quorum_met"] is False and back["blocked_seats"] == ["pxx"], "prose takes a same-family GO back too"
+
+
+def test_a_go_is_warned_about_what_it_does_not_say_and_is_not_refused():
+    bare = _quorum(_go("codex-bxxxxx-cli", p2=1))
+    assert bare["quorum_met"] is True, "a warning refuses nothing"
+    assert [w.split(": ")[1] for w in bare["warnings"]] == [
+        "W_VERDICT_NO_READ", "W_VERDICT_NO_NOT_READ", "W_VERDICT_OPEN_P2"]
+    lines = _quorum(_go("codex-bxxxxx-cli", p2=1, tail="\n\n**RAN** the worker tests\n- NOT RUN: the full suite\n"
+                                                      "ACCEPTED: the P2 about limit=0, no caller uses it"))
+    assert lines["warnings"] == []
+    fields = _quorum(_go("codex-bxxxxx-cli", tail="; READ: node.py; NOT-READ: the tests"))
+    assert fields["warnings"] == []
+    only_not = _quorum(_go("codex-bxxxxx-cli", tail="\nNOT READ: the tests"))
+    assert [w.split(": ")[1] for w in only_not["warnings"]] == ["W_VERDICT_NO_READ"]
+    assert _quorum(_fix("codex-bxxxxx-cli"))["warnings"] == [], "only a GO is asked"
+
+
+def test_a_wrong_family_field_does_not_hide_a_rejection():
+    """The fresh Claude on #763: FAMILY_SPOOF dropped the whole message, so the fault went unseen after all."""
+    for author, family in (("zed", "gemini"), ("pxx", "opus")):
+        wrong = _said(author, "VERDICT: FIX FIRST; HEAD: %s; FAMILY: %s; P1: 1; P2: 0" % (_SHA, family), 1)
+        for cross in (True, False):
+            out = verdicts.evaluate_quorum([_go("codex-bxxxxx-cli"), wrong], target_sha=_SHA, builder="txxxx",
+                                           require_cross_family=cross)
+            assert out["quorum_met"] is False and out["blocked_seats"] == [author]
+            assert [r["code"] for r in out["standing_refusals"]] == ["FAMILY_SPOOF"]
+    spoof = _quorum(_said("zed", "VERDICT: CODE GO; HEAD: %s; FAMILY: gemini; P1: 0; P2: 0" % _SHA))
+    assert spoof["verified_go_seats"] == [] and "zed" not in spoof["seats"], "a wrong family still makes no GO"
+
+
+def test_an_unsigned_same_family_go_takes_nothing_away():
+    unsigned = {**_go("pxx", 1), "signature_verified": False}
+    assert _quorum(_go("codex-bxxxxx-cli"), unsigned)["quorum_met"] is True
+    blocked = _quorum(_go("codex-bxxxxx-cli"), _fix("pxx"), unsigned)
+    assert blocked["quorum_met"] is False and blocked["blocked_seats"] == ["pxx"], "and it clears no block"
+
+
+@pytest.mark.parametrize("fields", ["P1: 1; P2: 0", "P1: 1; P1: 0; P2: 0", "P2: 0", "P1: 0; HEAD: f6db533"],
+                         ids=["open-p1", "p1-twice", "no-p1", "head-twice"])
+def test_a_signed_same_family_go_with_a_wrong_header_blocks_like_any_other(fields):
+    """Both readers of #763 found a gap in each cleverer rule: a fault named in such a GO went unseen."""
+    wrong = _said("pxx", "VERDICT: CODE GO; HEAD: %s; %s" % (_SHA, fields), 2)
+    for before in ([], [_go("pxx", 1)]):
+        for cross in (True, False):
+            out = verdicts.evaluate_quorum([_go("codex-bxxxxx-cli"), *before, wrong], target_sha=_SHA, builder="txxxx",
+                                           require_cross_family=cross)
+            assert out["quorum_met"] is False and out["blocked_seats"] == ["pxx"] and out["seats"]["pxx"]["problems"]
+    again = _quorum(_go("codex-bxxxxx-cli"), wrong, _go("pxx", 3))
+    assert again["quorum_met"] is True, "a right GO after it clears it"
+
+
+def test_only_the_reviewers_own_words_say_what_was_read():
+    template = "\n> READ: node.py\n> NOT READ: the tests\n> ACCEPTED: the P2\n"
+    fenced = "\n```\nREAD: node.py\nNOT READ: the tests\nACCEPTED: the P2\n```\n"
+    for quoted in (template, fenced):
+        assert len(_quorum(_go("codex-bxxxxx-cli", p2=1, tail=quoted))["warnings"]) == 3
+    empty = _quorum(_go("codex-bxxxxx-cli", p2=1, tail="\nREAD:\nNOT READ:\n**ACCEPTED:**\n"))
+    assert len(empty["warnings"]) == 3, "a heading with nothing under it says nothing"
+    form = _quorum(_go("codex-bxxxxx-cli", p2=1, tail="\n- READ:\n- NOT READ:\n- ACCEPTED:"))
+    assert len(form["warnings"]) == 3, "nor does an unfilled form"
+    spacious = _quorum(_go("codex-bxxxxx-cli", tail="\n## READ\n\n- node.py\n\n## NOT READ\n\n- the full suite\n"))
+    assert spacious["warnings"] == []
+    listed = _quorum(_go("codex-bxxxxx-cli", tail="\nREAD:\n- node.py\nNOT READ:\n1. the tests\n"))
+    assert listed["warnings"] == []
+    spaced = _quorum(_go("codex-bxxxxx-cli", tail="; READ: node.py; NOT READ: the tests"))
+    assert spaced["warnings"] == [], "the field may be written with a space"
+
+
+def test_a_body_of_empty_lines_is_judged_at_once():
+    import time
+    start = time.monotonic()
+    _quorum(_go("codex-bxxxxx-cli", tail="\n" * 60000))
+    assert time.monotonic() - start < 5
+
+
+def test_gate_check_with_the_family_rule_still_shows_a_same_family_rejection(tmp_path, capsys):
+    path = tmp_path / "messages.json"
+
+    def check(messages, *more):
+        path.write_text(json.dumps(messages), encoding="utf-8")
+        code = cli.main(["gate-check", "--messages-file", str(path), "--target-sha", _SHA, "--builder", "txxxx", *more])
+        return code, json.loads(capsys.readouterr().out)
+    code, out = check([_go("pxx")])
+    assert code == 0 and out["warnings"], "the rule is asked for, not the default"
+    code, out = check([_go("pxx")], "--require-cross-family")
+    assert code == 1 and out["not_independent_go_seats"] == ["pxx"]
+    code, out = check([_go("codex-bxxxxx-cli"), _fix("pxx", 1)], "--require-cross-family")
+    assert code == 1 and out["blocked_seats"] == ["pxx"]

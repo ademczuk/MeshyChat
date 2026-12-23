@@ -89,6 +89,13 @@ class _Cursor:
         return self.result
 
 
+def test_the_pools_query_leaves_out_a_redacted_message_by_its_record():
+    """No database here: the sentence itself. tests/test_meshsem_routes.py redacts a message under warm indexes."""
+    assert search._CANDIDATES.endswith(
+        "AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rx WHERE rx.memory_id = sm.id)")
+    assert "tags" not in search._CANDIDATES, "a tag is the writer's to set"
+
+
 def _call(fused, db, *, exclude_ids=(), exclude_thread=None):
     return search._pool(db, fused, gate=False, exclude_ids=set(exclude_ids),
                         exclude_thread=exclude_thread)

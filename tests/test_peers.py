@@ -1249,20 +1249,24 @@ def test_publishing_a_card_replaces_the_previous_one(owner_conn, app_conn, clien
 
 # ====================================================================== route scaffolding
 
+#: A fixed peer id for the routes below. It must not be random: pytest-xdist workers each import
+#: this file, and parametrize ids built from uuid4() differ per worker, so xdist refuses to run.
+_ANY_PEER_ID = "4f2b8c1e-6a3d-4e5f-9b7a-0c1d2e3f4a5b"
+
 #: Every route this app mounts, a method it does not route, and the Allow it answers.
 _WRONG_METHOD = [
     ("post", "/v1/peers/presence", "GET"),
     ("get", "/v1/peers/me/presence", "POST"),
     ("delete", "/v1/peers/me/keys", "POST, GET"),
     ("get", "/v1/peers/me/keys/some-kid", "DELETE"),
-    ("post", f"/v1/peers/{uuid.uuid4()}/keys/active", "GET"),
-    ("post", f"/agents/{uuid.uuid4()}/jwks.json", "GET"),
-    ("post", f"/agents/{uuid.uuid4()}/agent-card.json", "GET"),
+    ("post", f"/v1/peers/{_ANY_PEER_ID}/keys/active", "GET"),
+    ("post", f"/agents/{_ANY_PEER_ID}/jwks.json", "GET"),
+    ("post", f"/agents/{_ANY_PEER_ID}/agent-card.json", "GET"),
     ("get", "/v1/peers/me/agent-card", "POST"),
     ("post", "/v1/peers/me/invocation-webhook", "PUT, DELETE"),
     ("delete", "/v1/peers", "POST, GET"),
-    ("get", f"/v1/peers/{uuid.uuid4()}/keys", "POST"),
-    ("get", f"/v1/peers/{uuid.uuid4()}/tokens", "POST"),
+    ("get", f"/v1/peers/{_ANY_PEER_ID}/keys", "POST"),
+    ("get", f"/v1/peers/{_ANY_PEER_ID}/tokens", "POST"),
 ]
 
 

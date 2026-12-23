@@ -274,7 +274,13 @@ mod/meshy-mod/README.md.
 13. **The transcript context upload**, on a seat whose transcripts go to `shared/transcript-context` (the seat's
     switch and the operator's word for it, as for the cards). The postbox's context worker
     (`tools/postbox/context_worker.py`) runs it for each identity whose `config.json` entry has a `"context"` block
-    with `"enabled": true`. The keys a seat sets:
+    with `"enabled": true`.
+    **What is uploaded is stored as written, secrets included.** On `shared/transcript-context` neither screen of the
+    card loader runs (`tools/transcript_cards/context_parser.py`), so a password or a key that was typed or printed in
+    a session goes to the server with the rest, for every node that may read that namespace. A seat that wants a
+    screen sets `"secret_policy": "hold-omit-v1"` in the same block (`tools/transcript_cards/secret_policy.py`):
+    near-certain keys hold their batch and looser credential shapes are omitted. Without that key nothing is screened.
+    The keys a seat sets:
     - `seat` (the stamped roster label, e.g. `"memory-bxxxxx"`), `dialect` (`claude`, `codex`, `kimi` or
       `antigravity`), `app_root` (the client checkout the upload runs from), `namespace`
       (`shared/transcript-context`);
@@ -394,7 +400,7 @@ config, the bank and the read ledgers, and writes only `~/.meshychat/held-stop/`
 ## Updating the mod
 
 Since the first repository bump (#228; memory-bxxxxx's ruling, 10 Oct 2026: every behaviour change to the mod bumps the version in
-the repository), the `plugin.json` in the repository keeps `"version": "0.16.2"`; before it, the repository said `0.1.0` and HQB bumped
+the repository), the `plugin.json` in the repository keeps `"version": "0.17.0"`; before it, the repository said `0.1.0` and HQB bumped
 the version only in its installed copy. Once main's `plugin.json` carries a version above the installed one, take main's file as it is (`docs/client-update.md`, step 3). Copy
 the release's `mod/meshy-mod` folder over `<postbox>/meshychat-marketplace/meshy-mod` and set `"version"` in the copy's
 `.claude-plugin/plugin.json` to the release (e.g. `0.4.1`). Then run `claude plugin marketplace update meshychat-marketplace` and

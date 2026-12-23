@@ -385,7 +385,11 @@ def record_attempt(conn, claim: Claim, state: str, *, http_status: int | None = 
     with rls.server_internal(conn):
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE peer_webhook_attempts SET state = %s, finished_at = clock_timestamp(), "
+                # GREATEST: claimed_at and finished_at are two reads of the server's wall clock, and that clock can
+                # step back between them (a VM's clock synced from its host: 111 ms in a gate run on 2 Dec), which
+                # would record an attempt finished before it was claimed. The outcome never predates its claim.
+                "UPDATE peer_webhook_attempts SET state = %s, "
+                "       finished_at = GREATEST(clock_timestamp(), claimed_at), "
                 "       http_status = %s, error_class = %s "
                 " WHERE id = %s AND state = 'claimed' AND claimed_by = %s RETURNING id",
                 (state, http_status, error_class, claim.id, claim.token))

@@ -1639,66 +1639,80 @@ def test_a_rotation_the_socket_cap_refuses_costs_one_sign_in_and_one_auth_line(
     open socket was opened with, a retry reuses the fresh token, and a 4401 forces a
     sign-in only when the lapsed token is still the one held.
 
-    E23: the lapse is the one real wait, so the token lapses `exp_in` = 8 s after it is
-    minted, not 66 s (70 s a run, which read as a hang on a slower machine). The monitor's
-    two margins are set in its own process so that the order this test proves is kept:
-    the start-up sign-in margin (`node.JWT_REFRESH_MARGIN_S`) is 0, so the token is used as
-    it is; the rotation margin (`monitor.ROTATE_MARGIN_S`) exceeds `exp_in`, so the
-    rotation is due the moment the stream is live and happens before the lapse. The 8 s
-    cover start-up and the rotation (with the 66 s token and the 60 s margin, start-up
-    alone had 6 s; HQD measured 1.2 s from the mint to the rotation's line). A refused
-    rotation is retried every 0.5 s (`monitor.ROTATE_RETRY_S`), not 10 s, so the cap
-    refuses retries before the lapse, each of which must reuse the fresh token.
-    One clock: the token's `exp`, the state's stamp, the monitor's margins and the
-    server's lapse timer all read this machine's wall clock.
+    #680: the lapse is no longer a wall-clock race. The server's lapse timer for the lapsing
+    token waits for the test's cue, given only after the monitor has made exactly `max_tries`
+    rotation attempts and stopped. So the count is exact on any machine, and no attempt can
+    be in flight at the lapse. (Before: a 16 s token raced start-up and needed at least two
+    0.5 s retries before a 3 s guard; a loaded gate box got one, issue #680.) The token's
+    `exp` is far enough away (`exp_in`) that nothing reaches it during the test. The rotation
+    margin (`monitor.ROTATE_MARGIN_S`) exceeds it, so the rotation is due as soon as the stream
+    is live. A refused rotation is retried every 0.5 s (`monitor.ROTATE_RETRY_S`), not 10 s.
 
-    The retries are BOUNDED so that none is in flight at the lapse: at most `max_tries`
-    attempts, none started later than `guard` s before the lapse (after that
-    `rotate_after` is infinite). Unbounded, a retry that started just before the lapse
-    reached the server after its 4401 had freed the cap and went through as an ordinary
-    rotation: no `closed` line, the 4401 branch never ran, and the test failed 5 of 25
-    runs on HQD (review of fin/w3-ops at 2cf69691). The monitor's code is unchanged; the
-    bound is the prelude's wrapper, which writes one stderr line per attempt, so the test
-    also proves the path it names was the path taken: at least two attempts (a retry)
-    made, every one refused by the cap and finished before the lapse."""
+    The bound is the prelude's wrapper. It writes one line per attempt to a file the test
+    reads, then one `rotation_stopped` line when it stops. That also proves the path it names
+    was the path taken: exactly `max_tries` attempts (so at least one retry), every one
+    refused by the cap, all before the lapse."""
     from apps.wsgw import connection_manager as cm
+    from apps.wsgw import consumer as wsc
     mesh.settle("B")
     monkeypatch.setattr(cm, "MAX_CONNS_PER_PEER", 1)
-    # The lapse; the rotation margin exceeds it. 16 s, not 8: on a loaded gate box start-up
-    # left the first attempt only 3.16 s before the lapse, inside the 3 s guard's reach of
-    # one 0.5 s retry, so no retry was made (mg446d, issue #451).
-    exp_in = 16
-    max_tries, guard = 4, 3.0                  # no attempt is in flight at the lapse
+    exp_in = 300                               # a ceiling only: the lapse comes on the test's cue
+    max_tries = 3
+    lapse_now = asyncio.Event()
+    real_lapse = wsc.MeshyWebSocketConsumer._force_close_at_expiry
+
+    async def lapse_on_cue(self, seconds):
+        if seconds > exp_in + 60:              # a fresh token's socket (an hour): the real timer
+            return await real_lapse(self, seconds)
+        await lapse_now.wait()                 # the lapsing token's socket: when the test says
+        return await real_lapse(self, 0)
+
+    monkeypatch.setattr(wsc.MeshyWebSocketConsumer, "_force_close_at_expiry", lapse_on_cue)
     lapse = int(time.time()) + exp_in
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(lapse))
     state = mesh.copy("B", tmp_path, jwt=mesh.jwt_for("B", exp_in=exp_in),
                       jwt_expires_at=stamp)
+    tries_file = tmp_path / "rotation-tries.jsonl"
     prelude = ("import json, math, time\n"
                "from tools.meshy_node import node\n"
                "node.JWT_REFRESH_MARGIN_S = 0\n"
                f"monitor.ROTATE_MARGIN_S = {float(exp_in + 20)}\n"
                "monitor.ROTATE_RETRY_S = 0.5\n"
-               f"LAPSE, LAST_START, MAX_TRIES = {lapse}, {lapse - guard}, {max_tries}\n"
+               f"TRIES, MAX_TRIES = {str(tries_file)!r}, {max_tries}\n"
                "_rotate, _tries = monitor.Monitor._rotate, []\n"
+               "def _note(obj):\n"
+               "    with open(TRIES, 'a', encoding='utf-8') as f:\n"
+               "        f.write(json.dumps(obj) + '\\n')\n"
                "def _bounded(self):\n"
-               "    if len(_tries) >= MAX_TRIES or time.time() >= LAST_START:\n"
-               "        self.rotate_after = math.inf\n"
+               "    if len(_tries) >= MAX_TRIES:\n"
+               "        if self.rotate_after != math.inf:\n"
+               "            self.rotate_after = math.inf\n"
+               "            _note({'rotation_stopped': len(_tries)})\n"
                "        return\n"
                "    old = self.ws\n"
                "    _rotate(self)\n"
                "    _tries.append(1)\n"
-               "    sys.stderr.write(json.dumps({'rotation_attempt': len(_tries),\n"
-               "                                 'refused': self.ws is old,\n"
-               "                                 'lapse_in': round(LAPSE - time.time(), 3)})\n"
-               "                     + '\\n')\n"
-               "    sys.stderr.flush()\n"
+               "    _note({'rotation_attempt': len(_tries), 'refused': self.ws is old})\n"
                "monitor.Monitor._rotate = _bounded\n")
+
+    def tries():
+        try:
+            text = tries_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        return [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+
     with Monitor(mesh.base_url, state, "--backoff-initial", "0.5", "--sync-every",
                  "3600", prelude=prelude) as m:
         m.wait_for(_state_line("caught_up"))
-        m.wait_for(_state_line("auth_refreshed"), timeout=exp_in)
+        m.wait_for(_state_line("auth_refreshed"), timeout=60)
+        # The cue: the wrapper has stopped, or an attempt was not refused (then fail below).
+        m.wait_for(lambda mm: [t for t in tries() if "rotation_stopped" in t
+                               or t.get("refused") is False], timeout=60)
+        before_lapse = tries()
+        mesh._loop().call_soon_threadsafe(lapse_now.set)
         closed = m.wait_for(lambda mm: [s for s in mm.statuses() if s["state"] == "closed"],
-                            timeout=exp_in + 30)
+                            timeout=30)
         assert closed[0]["code"] == 4401, closed
         m.wait_for(_state_line("caught_up", 2), timeout=40)
         # The barrier is a message over the reconnected stream, not a sleep: every status
@@ -1713,14 +1727,13 @@ def test_a_rotation_the_socket_cap_refuses_costs_one_sign_in_and_one_auth_line(
         assert states[-2:] == ["connected", "caught_up"] and "error" not in states
         assert m.interrupt() == 0
     m.check()
-    tries = [json.loads(ln) for ln in m.stderr.splitlines() if ln.strip()]
-    # The path taken: a retry was made (the first attempt signs in, a retry must not), the
-    # cap refused every attempt, and each finished before the lapse, so the one socket at
-    # the lapse was the one opened with the lapsing token.
-    assert 2 <= len(tries) <= max_tries, (tries, m.stderr)
-    assert [t["rotation_attempt"] for t in tries] == list(range(1, len(tries) + 1)), tries
-    assert all(t["refused"] for t in tries), tries
-    assert all(t["lapse_in"] > 0 for t in tries), tries
+    # The path taken: exactly max_tries attempts (the first signs in, the retries must not),
+    # the cap refused every one, and the wrapper had stopped before the lapse was cued.
+    attempts = [t for t in before_lapse if "rotation_attempt" in t]
+    assert [t["rotation_attempt"] for t in attempts] == list(range(1, max_tries + 1)), before_lapse
+    assert all(t["refused"] for t in attempts), before_lapse
+    assert before_lapse[-1] == {"rotation_stopped": max_tries}, before_lapse
+    assert tries() == before_lapse, (tries(), before_lapse)      # nothing after the cue
 
 
 def _connection_ids(mesh: Mesh, who: str) -> set:
@@ -1761,7 +1774,10 @@ def test_a_rotation_the_socket_cap_refused_is_retried_with_the_same_token_once_i
             time.sleep(1.0)
             assert _connection_ids(mesh, "B") == held | first, "the cap let a third in"
             holder.kill()
-            deadline = time.monotonic() + 20
+            # 45 s, not 20: alone this whole test takes 21 to 23 s, and two loaded gates (fg664b, fg673p) took 33.4 and
+            # 31.6 s and ended at the 20 s wait with the monitor's first socket still the only one. With ROTATE_RETRY_S at
+            # 2 s that is still 20-odd retries; a monitor that never retries after the cap frees still fails here.
+            deadline = time.monotonic() + 45
             while True:
                 ids = _connection_ids(mesh, "B")
                 if len(ids) == 1 and not ids & (held | first):
@@ -1867,6 +1883,27 @@ def test_a_session_that_caught_up_starts_the_backoff_over(mesh, tmp_path):
     m.check()
 
 
+#: The `after` kinds of a reconnect attempt that timed out rather than being refused: the socket open or upgrade
+#: (`TimeoutError`, tools/meshy_node/monitor.py `_open`) and a socket that opened but sent no welcome (`no_welcome`).
+_TIMEOUT_AFTERS = frozenset({"TimeoutError", "no_welcome"})
+
+
+def _runs_match(seq, expect, extra=2):
+    """`seq` equals `expect` except that a run of `reconnecting` may be up to `extra` lines longer than expected."""
+    def runs(items):
+        out = []
+        for item in items:
+            if out and out[-1][0] == item:
+                out[-1][1] += 1
+            else:
+                out.append([item, 1])
+        return out
+    got, want = runs(seq), runs(expect)
+    if [g[0] for g in got] != [w[0] for w in want]:
+        return False
+    return all(g[1] == w[1] or (w[0] == "reconnecting" and w[1] <= g[1] <= w[1] + extra) for g, w in zip(got, want))
+
+
 @pytest.mark.parametrize("where", ["rearm", "open_stream"])
 def test_a_catch_up_that_keeps_failing_costs_one_line_per_attempt_not_three(
         mesh, tmp_path, monkeypatch, where):
@@ -1883,12 +1920,19 @@ def test_a_catch_up_that_keeps_failing_costs_one_line_per_attempt_not_three(
     from apps.mesh import wait as mesh_wait
     real = mesh_wait.try_acquire_waiter
     refusals = {"left": 0}
+    calls = []                                   # DIAG #675: every permit call the server made (kept for the next failure)
 
     def flaky():
         if refusals["left"] > 0:
+            before = refusals["left"]
             refusals["left"] -= 1
+            calls.append({"t": round(time.monotonic(), 3), "thread": threading.current_thread().name,
+                          "forced": True, "left_before": before})
             return False
-        return real()
+        got = real()
+        calls.append({"t": round(time.monotonic(), 3), "thread": threading.current_thread().name,
+                      "forced": False, "got": got})
+        return got
 
     mesh.settle("B")
     state = mesh.copy("B", tmp_path)
@@ -1914,11 +1958,33 @@ def test_a_catch_up_that_keeps_failing_costs_one_line_per_attempt_not_three(
                       "reconnecting", "connected", "caught_up"]
         time.sleep(1.0)
         seq = [ln["state"] if ln["event"] == "status" else ln["event"] for ln in m.lines]
-        assert seq == expect, m.lines
+        diag_dir = os.environ.get("DIAG_675_DIR")    # DIAG #675: one line per run, full dump on an extra line
+        if diag_dir:
+            Path(diag_dir).mkdir(parents=True, exist_ok=True)
+            exact = _runs_match(seq, expect, extra=0)
+            afters = [s.get("after") for s in m.statuses() if s["state"] == "reconnecting"]
+            with open(Path(diag_dir) / "runs.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"where": where, "exact": exact, "afters": afters,
+                                    "forced": sum(1 for c in calls if c["forced"]),
+                                    "threads": sorted({c["thread"] for c in calls})}) + "\n")
+            if not exact:
+                (Path(diag_dir) / f"{where}-{uuid.uuid4().hex[:8]}.json").write_text(json.dumps(
+                    {"where": where, "expect": expect, "lines": m.lines, "calls": calls},
+                    default=str, indent=1), encoding="utf-8")
+        # The refusals fix the MINIMUM run of `reconnecting` lines (3 for open_stream, 2 for rearm). On a loaded gate box a
+        # run came out one longer (gates fg664b and fg665p: a FOURTH reconnecting before the last `connected`): one more
+        # attempt, not a repeated line. Up to two extra lines are accepted INSIDE a run; a `connected` or `closed` between
+        # attempts (the defect this test pins: three lines per attempt) still breaks the sequence.
+        # #675: an extra line must be a TIMED-OUT attempt. The one extra line recorded (DIAG_675, 100 runs on a loaded box,
+        # 6 Dec 2026) was after=TimeoutError: the first reconnect's 4 s open timeout (monitor.RECONNECT_OPEN_TIMEOUT_S), an
+        # attempt the server never saw (no permit call). So the 503s must equal the refusals forced, exactly, and anything
+        # else must be a timeout kind: a real refusal the test did not force (a permit taken by something else) fails.
+        assert _runs_match(seq, expect), m.lines
         assert m.keys() == backlog and all(x["via"] == "catch_up" for x in m.messages())
         recon = [s for s in m.statuses() if s["state"] == "reconnecting"]
         assert [s["attempt"] for s in recon] == list(range(1, len(recon) + 1)), recon
-        assert all(s["after"] == "http_503" for s in recon), recon
+        assert sum(1 for s in recon if s["after"] == "http_503") == expect.count("reconnecting"), recon
+        assert all(s["after"] in _TIMEOUT_AFTERS for s in recon if s["after"] != "http_503"), recon
         key = mesh.send("A", to=mesh.label["B"], body=f"after the refused catch-ups, {where}")
         m.wait_for(_messages(len(backlog) + 1))
         time.sleep(0.5)

@@ -36,6 +36,10 @@ a running Prometheus and an Alertmanager is production's.
     by a live lease or not yet due, and +Inf when it has no row, i.e. no process has ever
     ticked it. Past explain.STALE_DUE_SECS (300 s) explain says `nothing_is_ticking`, and
     the alert rule MeshyChatJobsNotTicking uses the same number.
+  * `meshychat_job_consecutive_failures{job_name}`, gauge: for every registered job, the ticks in a row it has
+    failed, from the same explain_all read (`consecutive_failures` on its `background_job_leases` row). The rule
+    MeshyChatJobFailing reads it. The related-edge job fails each tick once the mail index has stayed stale for over
+    an hour (apps/meshsem/related.STALE_MAX_S), so a full load that the memory floor keeps skipping is not silent.
   * `meshychat_call_sweep_age_seconds`, gauge (E01): seconds since the call deadline sweep last
     FINISHED, by any process, `leases.seconds_since_finished` on its row: the liveness half
     of `run_call_worker --health`, which is unhealthy past worker.SWEEP_STALE_ALERT_SECS
@@ -193,6 +197,8 @@ class _Reading:
     #: (job name, seconds claimable) per registered job, in registry order.
     job_claimable: tuple[tuple[str, float], ...]
     call_sweep_age: float
+    #: (job name, consecutive failures) per registered job, from the same explain_all read.
+    job_failures: tuple[tuple[str, int], ...] = ()
 
 
 def _claimable_secs(report) -> float:
@@ -219,11 +225,12 @@ def _read_database() -> _Reading:
             cur.execute("SELECT pg_notification_queue_usage()")
             usage = float(cur.fetchone()[0])
         # The operator commands' own reads, not a second opinion of them (E01).
-        jobs = tuple((r.job, _claimable_secs(r))
-                     for r in explain.explain_all(conn, registry.JOBS))
+        reports = explain.explain_all(conn, registry.JOBS)
+        jobs = tuple((r.job, _claimable_secs(r)) for r in reports)
+        failures = tuple((r.job, int(r.consecutive_failures or 0)) for r in reports)
         swept = leases.seconds_since_finished(conn, worker.JOBS[0].name)
     return _Reading(queue_usage=usage, job_claimable=jobs,
-                    call_sweep_age=math.inf if swept is None else float(swept))
+                    call_sweep_age=math.inf if swept is None else float(swept), job_failures=failures)
 
 
 class _SingleRead:
@@ -297,6 +304,11 @@ def render() -> str:
             "when this scrape could not read it",
             [] if reading is None else
             [(f'{{job_name="{name}"}}', secs) for name, secs in reading.job_claimable])
+    _family(out, "meshychat_job_consecutive_failures", "gauge",
+            "Ticks in a row each registered job has failed, as run_jobs --explain reads it; absent when this "
+            "scrape could not read it",
+            [] if reading is None else
+            [(f'{{job_name="{name}"}}', float(n)) for name, n in reading.job_failures])
     _family(out, "meshychat_call_sweep_age_seconds", "gauge",
             "Seconds since the call deadline sweep last finished, as run_call_worker "
             "--health reads it: +Inf when it never has; absent when this scrape could not "

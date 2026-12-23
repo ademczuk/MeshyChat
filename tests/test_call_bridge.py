@@ -43,6 +43,7 @@ Run:  .venv/Scripts/python.exe -m pytest tests/test_call_bridge.py -q -p no:cach
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import datetime as _dt
 import json
@@ -653,8 +654,8 @@ async def test_a_presence_row_is_written_only_once_the_call_bridge_is_listening(
     try:
         early, early_id = await _connect(peer["peer_id"])
         socks.append(early)
-        # The bridge's listener thread reaches the held recovery sweep a moment AFTER the connect returns; on a loaded
-        # machine the immediate is_set() was False (a full run failed there on this control). Wait for it (the
+        # The bridge's listener thread reaches the held recovery sweep a moment AFTER the connect returns; on a loaded gate
+        # box the immediate is_set() was False (gate fg673n: "control: the bridge was started and is held"). Wait for it (the
         # gate's own bounded wait); a bridge that never starts or is never held still fails this control.
         assert await gate.wait_entered(), "control: the bridge was started and is held"
         assert bridge.is_listening() is False
@@ -739,6 +740,18 @@ async def test_the_row_goes_with_its_socket_and_the_peers_other_socket_keeps_its
     try:
         assert set(_rows(owner, one_id, two_id)) == {one_id, two_id}
         await one.disconnect()
+        # The delete runs AFTER the socket leaves the registry (consumer.py's step order) and can commit after disconnect()
+        # returns; on a loaded gate box the check below saw both rows (gate fg674b: one extra row id, the disconnected
+        # socket's own). Wait for that row to go; a delete that took the WRONG rows fails the assertion on the first poll that
+        # no longer sees two_id.
+        def _one_gone_and_two_kept():
+            rows = set(_rows(owner, one_id, two_id))
+            # On EVERY poll, not only the last: a delete that took both rows would be repaired by the next presence beat
+            # (CallBridge._beat upserts every still-registered socket, here two_id), which would let the equality below pass.
+            assert two_id in rows, "delete took the wrong rows: the other socket's row went"
+            return rows == {two_id}
+
+        await _until(_one_gone_and_two_kept, "the disconnected socket's row deleted, and only that row")
         assert set(_rows(owner, one_id, two_id)) == {two_id}, "delete took the wrong rows"
     finally:
         await two.disconnect()
@@ -1048,7 +1061,7 @@ def test_the_worker_token_is_drawn_when_the_bridge_starts():
 
 #: How long the first test below holds the peer row. The production bounds are shorter: a
 #: beat's or an insert's statement gives up after 5 s, and a detach waits at most 1 s.
-STALL_HOLD_SECS = 7.0
+STALL_HOLD_SECS = 9.0  # 7.0 left 1.6 s over the 5 s insert bound; a loaded HQB gate used it all (PR 667's, 19 Nov)
 
 
 def test_the_bounds_the_stall_tests_rely_on():
@@ -1059,6 +1072,10 @@ def test_the_bounds_the_stall_tests_rely_on():
     bridge = call_notify.CALL_BRIDGE
     assert bridge.statement_timeout_ms == call_notify.STATEMENT_TIMEOUT_MS
     assert bridge.detach_wait_secs == call_notify.DETACH_LOCK_WAIT_SECS
+    # The loaded stall test allows scheduler slack. Pin the timeout the server applies
+    # on the connection factory shared by the insert and the beat.
+    with contextlib.closing(bridge._connect()) as conn:
+        assert conn.execute("SHOW statement_timeout").fetchone()[0] == "5s"
     # A stalled statement never outlasts a beat interval.
     assert call_notify.STATEMENT_TIMEOUT_MS < 1000 * hub_presence.BEAT_INTERVAL_SECS
     assert call_notify.CONNECT_TIMEOUT_SECS < hub_presence.BEAT_INTERVAL_SECS
@@ -1067,9 +1084,9 @@ def test_the_bounds_the_stall_tests_rely_on():
 @pytest.mark.asyncio
 async def test_a_beat_and_an_insert_stuck_on_a_locked_peer_row_give_up_within_their_bound(
         owner, bridge_tuned):
-    """Peer L's row is held FOR UPDATE for 7 s. A socket for L connects: its insert and every
-    beat after its register wait on the row. Both give up within their 5 s bound: the socket's
-    connect ends while the row is still held (its row is written by a beat later), a beat
+    """Peer L's row is held FOR UPDATE for 9 s. A socket for L connects: its insert and every
+    beat after its register wait on the row. Both give up before the row lock is released.
+    The socket's connect ends (its row is written by a beat later), a beat
     error is counted, and the listener, free again, counts a notification sent during the
     stall. Released, the next beat writes L's row (the control) and the errors stop."""
     bridge = bridge_tuned(beat_secs=0.2, reoffer_secs=3600)

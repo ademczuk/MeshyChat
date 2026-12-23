@@ -65,11 +65,16 @@ _DECLARED = (
     "              OR (r.src_id = e.dst_id AND r.dst = s.key))))"
 )
 
+#: Both ends as a reader may see them. Neither is redacted: memory.redact deletes a message's edges, but the job can store
+#: one to a message redacted between its pool read and its insert (review of #755, 16 Dec 2026). The record decides, as in
+#: search._CANDIDATES and apps/mesh/graph.py; a tag is the writer's to set.
 _VISIBLE = (
     "JOIN shared_memory s ON s.id = e.src_id AND s.is_head AND s.namespace = %(ns)s "
     "  AND (%(open)s OR s.embed_policy = 'allowed') "
+    "  AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rs WHERE rs.memory_id = s.id) "
     "JOIN shared_memory d ON d.id = e.dst_id AND d.is_head AND d.namespace = %(ns)s "
     "  AND (%(open)s OR d.embed_policy = 'allowed') "
+    "  AND NOT EXISTS (SELECT 1 FROM shared_memory_redaction rd WHERE rd.memory_id = d.id) "
 )
 
 _EDGES_OF = (

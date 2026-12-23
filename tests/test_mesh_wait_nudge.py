@@ -459,11 +459,11 @@ def test_a_listen_connection_that_stalls_without_closing_is_found_and_waiters_po
         client, owner, monkeypatch):
     """The reviewer's repro as a test. A subscriber of its own LISTENs through a proxy that
     is then frozen; an addressed waiter parks (a 12 s wait, the poll at 2 s) and a row for it
-    lands at 0.8 s, which no NOTIFY can bring through the frozen path. The subscriber finds
-    its LISTEN deaf (its own probe does not come back), drops its waiters to the poll, and
-    the row is answered in seconds. Before this change: 204 at the deadline, the subscriber
-    still reporting it was listening. CONTROL: before the freeze it was listening, and
-    through the same proxy unfrozen a nudge arrives."""
+    lands once the subscriber starts a probe on the frozen path. No NOTIFY can get through.
+    The subscriber finds its LISTEN deaf, drops its waiters to the poll, and the row is
+    answered in seconds. LISTEN must be dropped within the waiter's test budget. Before
+    the fix the subscriber still reported listening at the deadline. CONTROL: through
+    the same proxy unfrozen, LISTEN starts and a nudge arrives."""
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
     wake = _wake()
     target = conninfo_to_dict(DSN)
@@ -486,22 +486,51 @@ def test_a_listen_connection_that_stalls_without_closing_is_found_and_waiters_po
         assert _until(lambda: sub.stats().get("notifications", 0) > heard, 5.0), \
             "control: no nudge through the unfrozen proxy"
 
+        probe_started = threading.Event()
+        listen_lost = threading.Event()
+        lost_at = None
+        send_probe, lost = sub._send_probe, sub._lost
+
+        def observe_probe(token):
+            probe_started.set()
+            send_probe(token)
+
+        def observe_loss():
+            nonlocal lost_at
+            lost()
+            if lost_at is None and not sub.is_listening():
+                lost_at = time.monotonic()
+                listen_lost.set()
+
+        monkeypatch.setattr(sub, "_send_probe", observe_probe)
+        monkeypatch.setattr(sub, "_lost", observe_loss)
         proxy.frozen.set()
-        t, result = _park_in_thread(receiver["peer_id"], since=since, timeout=12)
-        time.sleep(0.8)
+        wait_secs = 12
+        parked_at = time.monotonic()
+        park_deadline = parked_at + wait_secs
+        t, result = _park_in_thread(receiver["peer_id"], since=since, timeout=wait_secs)
+        assert probe_started.wait(max(0.0, park_deadline - time.monotonic())), sub.stats()
         row = _row(owner, sender, {"to": receiver["name"]})
+        row_at = time.monotonic()
         t.join(20)
         assert not t.is_alive(), "the waiter never returned"
         r = result["r"]
         assert r.status_code == 200, (r.status_code, r.content[:300], result["took"],
                                       sub.is_listening(), sub.stats())
         assert [m["key"] for m in json.loads(r.content)["messages"]] == [row["key"]]
-        assert result["took"] < 6.0, (result["took"], sub.stats())
-        # Found deaf within 10 s, not at this instant: the waiter can be answered (by the 2 s
-        # poll) before the 1 s probe has timed out, and on a loaded gate box it was, with the
-        # subscriber still reporting listening (mg446h, issue #451). One that never notices
-        # the frozen path still fails here.
-        assert _until(lambda: not sub.is_listening(), 10.0), sub.stats()
+        # Answered within seconds of the row (the deaf LISTEN's wake_all, then the 2 s poll), not at the 12 s
+        # deadline (#451, #463). This excludes time spent starting the waiter and planting the row.
+        # D1, which never handles the expired probe, can fail at the 200 above instead.
+        assert _woken_within(result["ended"], row_at, parked_at, wait_secs, 6.0), (
+            result["ended"] - row_at, row_at - parked_at, result["took"], sub.stats())
+        # A 200 alone can arrive before the probe expires. Start the row write only after
+        # observing the probe so the test also covers an actual loss with the same wait budget.
+        # Record the transition time even if this thread resumes after the deadline.
+        assert listen_lost.wait(max(0.0, park_deadline - time.monotonic())), (
+            "stalled LISTEN was not dropped", sub.stats())
+        assert lost_at < park_deadline and sub.stats().get("deaf", 0) > 0, (
+            "stalled LISTEN was not dropped by the probe within the wait budget",
+            lost_at, park_deadline, sub.stats())
     finally:
         sub.stop(timeout=5.0)
         proxy.close()

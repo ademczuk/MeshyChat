@@ -119,7 +119,15 @@ SOURCE_BUDGET_S = 20.0
 RERANK_CHUNK = 10
 #: Statuses the registered job reports as an ERROR (E1: a failure must not read as a pass).
 ERROR_STATUSES = frozenset({"rerank_unavailable", "rerank_not_admitted",
-                            "rerank_provider_changed", "concurrent_walk"})
+                            "rerank_provider_changed", "concurrent_walk", "index_stale_too_long"})
+#: How long the mail index may stay stale (its full load skipped for lack of memory, search.SKIPPED_SHORT_OF_MEMORY)
+#: before the tick fails. Until then a stale tick relates nothing, keeps the watermark and is not an error: the
+#: operator's memory floor causes it. After it, every tick fails (index_stale_too_long), so a skip that lasts shows in the
+#: job's consecutive_failures and in the MeshyChatJobFailing alert (Codex on #673). Neither status is written to
+#: mesh_related_projection, whose last_status CHECK (sql_meshychat/013) doesn't list them.
+STALE_MAX_S = 3600.0
+#: When each space's mail index was first found stale in this process, by _clock. A refresh that is not stale clears it.
+_stale_since: dict[str, float] = {}
 #: HTTP answers that say the reranker is UNAVAILABLE, not that it refuses an input.
 OUTAGE_HTTP = frozenset({408, 429, 502, 503, 504})
 #: The budget of the canary re-check that makes a source with a refused pair final.
@@ -590,10 +598,22 @@ def catch_up(conn, *, space: spaces.Space | None = None, max_batch: int = DEFAUL
         ceiling = search._ceiling()
         pools: dict[int, list] = {}
         with rls.server_internal(conn) as c:
-            idx.refresh(c, ceiling=ceiling, wait=True)     # a background tick: queue behind a running refresh
-            lex.refresh(c, ceiling=ceiling, wait=True)
-            for i in bounded:
-                pools[i] = build_pool(c, space, plan[i][1], gate=gate, idx=idx, lex=lex)
+            # A background tick: queue behind a running refresh.
+            stale = idx.refresh(c, ceiling=ceiling, wait=True) == search.SKIPPED_SHORT_OF_MEMORY
+            if not stale:
+                lex.refresh(c, ceiling=ceiling, wait=True)
+                for i in bounded:
+                    pools[i] = build_pool(c, space, plan[i][1], gate=gate, idx=idx, lex=lex)
+        if stale:
+            # Codex on #673: pools from a stale index miss what arrived while its full load was skipped, and the
+            # watermark below would then move past those rows for good. Nothing is related, the watermark stays, and
+            # the next tick tries again.
+            stale_s = _clock() - _stale_since.setdefault(space.name, _clock())
+            status = "index_stale_too_long" if stale_s > STALE_MAX_S else "index_stale"
+            detail = (f"the mail index has skipped its full load for lack of memory ({search.RELOAD_MIN_AVAILABLE_ENV}) "
+                      f"for {stale_s:.0f} s; nothing was related and the watermark stays")
+            return Report(status=status, detail=detail, rows_read=len(rows), attempts=tuple(attempts), **base)
+        _stale_since.pop(space.name, None)
 
         def confirm() -> str | None:
             """None when the pinned reranker still passes its canaries, else why not."""

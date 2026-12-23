@@ -466,6 +466,11 @@ def aggregate_literals(source: str) -> list[int]:
 
 
 #: file -> the number of aggregate-bearing SQL literals in it, 2026-09-26 (6d70836 + E16).
+#: BOUNDED BY CONSTRUCTION, 29 Nov 2026 (divergence 114): apps/meshsem/safesearch.py. Its daily-cap count reads the
+#: asker's OWN outcome-ok audit rows of the last 24 hours (the partial index safe_search_audit_peer_at), which the cap
+#: itself holds to DAILY_LIMIT (20) plus one per process racing past it; its transcript ranking counts and sums over
+#: the CTE `cand`, capped at EXAMINE + 1 (401) of the asker's own chunks, each unnesting one chunk's terms. Both run
+#: under the route's 5 s statement timeout.
 #: MEASURED: apps/memoryskills/handlers.py's windowed-history count (the test above).
 #: EXEMPT, with the reason: handlers.py's memory.prune (an admin-gated, namespace-wide bulk
 #: delete by design; its min(version) is one probe of the (namespace, key, version) index per
@@ -543,7 +548,7 @@ def aggregate_literals(source: str) -> list[int]:
 #: superseding time). It replaced a correlated NOT EXISTS that was quadratic in a seat's cards and passed the
 #: statement timeout on every Context write at 2,410 heads (prod, 1 Nov); read-only on prod the new form answered
 #: for that seat in about 1.2 s wall, interpreter start included.
-#: apps/mesh/usage.py, two more since divergence 101 (#238) and TKT-4629, on a request path, UNMEASURED: `_subset_summary`'s
+#: apps/mesh/usage.py, two more since divergence 101 (#238) and TKT-4236, on a request path, UNMEASURED: `_subset_summary`'s
 #: sum/count(DISTINCT) GROUP BY route and `_subset_daily`'s sum GROUP BY day, seat, route (serving GET /v1/cards/usage over
 #: 045's eight card routes and GET /v1/mesh/transcript-usage over 058's five transcript routes). Both read only the
 #: named route subset (`route = ANY(%s)`) inside a window of days capped at RETENTION_DAYS (90), so at most
@@ -565,6 +570,15 @@ def aggregate_literals(source: str) -> list[int]:
 #: test_a_sharded_requests_count_and_probes_do_not_grow_with_superseded_history holds both to that, against the
 #: pre-051 predicate as its growing control. Still UNMEASURED: rows a src, project or until filter rejects inside the
 #: ranges walked (the LIMIT caps the rows that survive the filters, not the rows read).
+#: The signature path's chunk read (`_signature_search`, 18 Dec 2026; only with MESHY_CTX_SIG_DIR set): a row_number()
+#: window over the chunks of at most SIG_CHUNK_BATCH (100) texts per statement, each text read through one probe of
+#: mesh_ctx_chunks_digest (space, text_sha256) that stops at SIG_SAME_TEXT_READ (200) rows passing the filters, so the
+#: window ranks at most 20,000 rows; the statements stop once k chunks are kept, at most
+#: ceil((RESCORE_N + SIG_TAIL_MAX) / SIG_CHUNK_BATCH) = 40 of them, the deadline checked before each. BOUNDED BY
+#: CONSTRUCTION on the rows that pass; UNMEASURED, as above: rows of a much-repeated text that the seat or since filter
+#: rejects inside the probe (the LIMIT caps the rows that survive, not the rows read). No database test holds it yet.
+#: With that path ready for a request, the subset count above stops at EXACT_MAX + 1 instead of _subset_cap(), and is
+#: made a second time to _subset_cap() only when the signature path then declines (the same literal, `_count_to`).
 #: `_plan_rows` reads ctx_shard_plan (sql_meshychat/053), one primary-key range per (space, namespace): O(shards).
 #: Its statement triggers keep it equal to the aggregate `_plan_rows_aggregate` computes, whose count/min/max GROUP BY
 #: seat, month reads EVERY current chunk of the namespace (15M rows passed the 30 s statement timeout, memory-bxxxxx
@@ -630,10 +644,11 @@ AGGREGATE_LEDGER = {
     "apps/mesh/work.py": 2,
     "apps/meshaudit/store.py": 3,
     "apps/meshguard/repository.py": 1,
-    "apps/meshsem/ctxindex.py": 6,
+    "apps/meshsem/ctxindex.py": 7,
     "apps/meshsem/ctxsearch.py": 2,
     "apps/meshsem/graphsearch.py": 2,
     "apps/meshsem/related_reads.py": 5,
+    "apps/meshsem/safesearch.py": 2,
     "apps/meshsem/store.py": 1,
     "apps/meshsum/admission.py": 6,
     "apps/meshsum/facts.py": 2,
@@ -875,9 +890,27 @@ def test_the_server_runs_the_bounded_urgent_rate_count():
 UNREAD_CALLS_INDEX = "CREATE INDEX uc_caller_created ON uc_calls USING btree (caller_peer_id, created_at DESC)"
 
 
+def _mesh_reads_index() -> str:
+    """sql_meshychat/066's partial index, read from the migration and re-pointed at uc_calls, so the fixture has both of
+    production's indexes for the unread reads."""
+    text = (Path(__file__).resolve().parent.parent / "sql_meshychat/066_skill_calls_mesh_reads_idx.sql").read_text(
+        encoding="utf-8")
+    stmt = text[text.index("\nCREATE INDEX CONCURRENTLY") + 1:].strip().rstrip(";")
+    stmt = stmt.replace("CREATE INDEX CONCURRENTLY skill_calls_mesh_reads_idx", "CREATE INDEX uc_mesh_reads")
+    return re.sub(r"\bskill_calls\b", "uc_calls", stmt)
+
+
+def _index_names(conn, sql: str, params) -> set[str]:
+    """The exact Index Name of every node in the statement's plan (EXPLAIN, not run)."""
+    with conn.cursor() as cur:
+        cur.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+        plan = cur.fetchone()[0][0]["Plan"]
+    return {n["Index Name"] for n in _plan_nodes(plan) if "Index Name" in n}
+
+
 def _unread_cleared_statement() -> str:
     """The `reads` and `cleared` CTEs of the statement graph.unread RUNS (taken from graph._UNREAD_SQL, not copied),
-    ended with a read of the object and re-pointed at the session-local table. Parameters: reader, since, namespace."""
+    ended with a read of the object and re-pointed at the session-local table. Parameters: reader, since (the namespace is in the text, graph._MESH_READ_FILTER)."""
     from apps.mesh import graph
     sql = graph._UNREAD_SQL
     head = sql[:sql.index("pending AS (")].rstrip().rstrip(",")
@@ -926,7 +959,7 @@ def test_the_unread_cleared_aggregate_reads_one_readers_window_and_grows_with_it
     sql = _unread_cleared_statement()
     reader = str(uuid.uuid4())
     since = _d.datetime.now(_d.timezone.utc) - _d.timedelta(days=2)
-    params = [reader, since, "shared/mesh-chat"]
+    params = [reader, since]
 
     with psycopg.connect(DSN) as c:
         c.autocommit = True
@@ -934,6 +967,7 @@ def test_the_unread_cleared_aggregate_reads_one_readers_window_and_grows_with_it
             cur.execute("CREATE TEMP TABLE uc_calls (caller_peer_id uuid NOT NULL, created_at timestamptz NOT NULL,"
                         " skill_name text NOT NULL, status text NOT NULL, args jsonb, result jsonb)")
             cur.execute(UNREAD_CALLS_INDEX)
+            cur.execute(_mesh_reads_index())
 
             def measure(**sizes):
                 cur.execute("TRUNCATE uc_calls")
@@ -944,8 +978,8 @@ def test_the_unread_cleared_aggregate_reads_one_readers_window_and_grows_with_it
 
             base, obj = measure(keys=100, per_key=2, history=1000, others=4000)
             assert len(obj) == 100, f"the object must hold the 100 planted keys, held {len(obj)}"
-            shape = plan_text(c, sql, params)
-            assert "uc_caller_created" in shape, f"the reads are not one range of the (caller, created_at) index: {shape}"
+            names = _index_names(c, sql, params)
+            assert "uc_mesh_reads" in names, f"the reads are not one range of 066's partial index: {names}"
             more_history, obj = measure(keys=100, per_key=2, history=4000, others=16000)
             assert len(obj) == 100, len(obj)
             more_keys, obj = measure(keys=200, per_key=2, history=1000, others=4000)
@@ -984,13 +1018,13 @@ def _fleet_unread_cleared_statement() -> str:
 
 def test_the_fleet_unread_cleared_aggregate_reads_covered_readers_window_alone():
     """B5 scaling test for `graph._FLEET_UNREAD_SQL`'s `reads` + `cleared` CTEs across a batch of covered
-    readers: uses `uc_caller_created`, does not grow with 4x pre-window history or 4x non-covered callers'
+    readers: uses `uc_mesh_reads` (066), does not grow with 4x pre-window history or 4x non-covered callers'
     reads, and grows linearly when covered readers' distinct keys in the window double."""
     import datetime as _d
     sql = _fleet_unread_cleared_statement()
     readers = [str(uuid.uuid4()) for _ in range(4)]
     since = _d.datetime.now(_d.timezone.utc) - _d.timedelta(days=2)
-    params = [readers, since, "shared/mesh-chat"]
+    params = [readers, since]
 
     def plant_batch(cur, *, keys_per_reader: int, history_per_reader: int, others: int) -> None:
         rows = []
@@ -1016,6 +1050,7 @@ def test_the_fleet_unread_cleared_aggregate_reads_covered_readers_window_alone()
             cur.execute("CREATE TEMP TABLE uc_calls (caller_peer_id uuid NOT NULL, created_at timestamptz NOT NULL,"
                         " skill_name text NOT NULL, status text NOT NULL, args jsonb, result jsonb)")
             cur.execute(UNREAD_CALLS_INDEX)
+            cur.execute(_mesh_reads_index())
 
             def measure(**sizes):
                 cur.execute("TRUNCATE uc_calls")
@@ -1026,8 +1061,8 @@ def test_the_fleet_unread_cleared_aggregate_reads_covered_readers_window_alone()
 
             base, obj = measure(keys_per_reader=40, history_per_reader=400, others=4000)
             assert set(obj) == set(readers) and all(len(v) == 40 for v in obj.values()), len(obj)
-            shape = plan_text(c, sql, params)
-            assert "uc_caller_created" in shape, shape
+            names = _index_names(c, sql, params)
+            assert "uc_mesh_reads" in names, names
             more_history, obj = measure(keys_per_reader=40, history_per_reader=1600, others=16000)
             assert set(obj) == set(readers) and all(len(v) == 40 for v in obj.values())
             more_keys, obj = measure(keys_per_reader=80, history_per_reader=400, others=4000)
@@ -1046,6 +1081,130 @@ def test_the_fleet_unread_cleared_aggregate_reads_covered_readers_window_alone()
     assert ctl_large >= ctl_small + 3000, (ctl_small, ctl_large)
     assert more_history <= base + 16, (base, more_history)
     assert 1.6 * base <= more_keys <= 2.4 * base + 16, (base, more_keys)
+
+
+def test_the_mesh_read_filter_is_the_partial_index_where():
+    """graph._MESH_READ_FILTER and 066's WHERE are the same text apart from the alias: Postgres uses a partial index only
+    when it can prove the query's filter implies the index's, and a literal it can't match is a full scan again."""
+    from apps.mesh import graph
+    text = (Path(__file__).resolve().parent.parent / "sql_meshychat/066_skill_calls_mesh_reads_idx.sql").read_text(
+        encoding="utf-8")
+    where = text[text.index("WHERE ", text.index("\nCREATE INDEX CONCURRENTLY")) + len("WHERE "):].strip().rstrip(";")
+    assert " ".join(graph._MESH_READ_FILTER.replace("sc.", "").split()) == " ".join(where.split())
+    for sql in (graph._UNREAD_SQL, graph._FLEET_UNREAD_SQL):
+        assert graph._MESH_READ_FILTER in sql and "'namespace' = %s" not in sql
+
+
+def _plant_other_calls(cur, *, reader: str, n: int, since) -> None:
+    """N calls by READER inside the window that the unread reads must not count: writes, reads of another namespace,
+    and failed mail reads."""
+    rows = []
+    for i in range(n):
+        kind = i % 3
+        skill = "memory.write" if kind == 0 else "memory.read"
+        status = "failed" if kind == 2 else "completed"
+        ns = "shared/other" if kind == 1 else "shared/mesh-chat"
+        rows.append((reader, since + _dt.timedelta(seconds=10 + i), skill, status,
+                     json.dumps({"args": {"namespace": ns, "key": f"k/{i}"}}), json.dumps({"op": skill})))
+    cur.executemany("INSERT INTO uc_calls (caller_peer_id, created_at, skill_name, status, args, result) "
+                    "VALUES (%s::uuid, %s, %s, %s, %s::jsonb, %s::jsonb)", rows)
+    cur.execute("ANALYZE uc_calls")
+
+
+def test_the_unread_reads_do_not_grow_with_the_readers_other_calls():
+    """B1 of the 1 Dec 2026 timeout diagnosis (oxxxxxx 81e89d): with only (caller_peer_id, created_at) to scan by, the
+    reads CTE fetched every call the reader made in the window and filtered the mail reads out on the heap row. With
+    066's partial index, four times the reader's OTHER calls in the window reads the same rows. CONTROL: the same
+    statement with 066's index dropped does read them (so a flat reading is a reading, and it shows what 066 buys)."""
+    import datetime as _d
+    sql = _unread_cleared_statement()
+    reader = str(uuid.uuid4())
+    since = _d.datetime.now(_d.timezone.utc) - _d.timedelta(days=2)
+    params = [reader, since]
+
+    with psycopg.connect(DSN) as c:
+        c.autocommit = True
+        with c.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE uc_calls (caller_peer_id uuid NOT NULL, created_at timestamptz NOT NULL,"
+                        " skill_name text NOT NULL, status text NOT NULL, args jsonb, result jsonb)")
+            cur.execute(UNREAD_CALLS_INDEX)
+            cur.execute(_mesh_reads_index())
+
+            def measure(other: int):
+                cur.execute("TRUNCATE uc_calls")
+                _plant_reads(cur, reader=reader, since=since, keys=100, per_key=2, history=200, others=4000)
+                _plant_other_calls(cur, reader=reader, n=other, since=since)
+                n = _heap_rows_read(c, sql, params)
+                cur.execute(sql, params)
+                return n, cur.fetchone()[0]
+
+            few, obj = measure(2000)
+            assert len(obj) == 100, f"the object must hold the 100 planted mail keys, held {len(obj)}"
+            assert "uc_mesh_reads" in _index_names(c, sql, params)
+            many, obj = measure(8000)
+            assert len(obj) == 100, len(obj)
+
+            cur.execute("DROP INDEX uc_mesh_reads")
+            ctl_few, _ = measure(2000)
+            ctl_many, _ = measure(8000)
+            cur.execute("DROP TABLE uc_calls")
+
+    assert ctl_many >= ctl_few + 4000, (
+        f"CONTROL: without 066's index the reader's other calls must be seen to cost ({ctl_few} to {ctl_many})")
+    assert many <= few + 10, (
+        f"the reads read {few} rows, then {many} with four times the reader's other calls: they are not bounded to "
+        f"the reader's mail reads. Statement: {sql}")
+
+
+def test_a_generic_plan_of_the_unread_reads_uses_the_partial_index():
+    """The server's connections prepare a statement after a few runs, and Postgres may then keep a GENERIC plan, made
+    without the parameter values. A partial index is usable there only if the namespace is in the text (with it as a
+    parameter, the planner can't prove the index covers the scan). Forced generic plan, so this holds for every plan.
+    CONTROL: the same statement with the namespace turned back into a parameter loses the index, so the instrument can
+    tell the two apart. EXPLAIN EXECUTE is a utility statement, which takes no bound parameters: its arguments go in as
+    client-side literals (psycopg.ClientCursor, as tests/test_files.py does), while $1, $2 stay inside the PREPARE."""
+    import datetime as _d
+    from apps.mesh import graph
+    sql = _unread_cleared_statement()
+    assert sql.count("%s") == 2, "the reads take the reader and the window; the namespace must be in the text"
+    literal = f"'{graph.MESH_CHAT_NAMESPACE}'"
+    assert sql.count(literal) == 1, sql
+
+    def numbered(text: str) -> str:
+        for i in (1, 2):
+            text = text.replace("%s", f"${i}", 1)
+        return text
+
+    reader = str(uuid.uuid4())
+    since = _d.datetime.now(_d.timezone.utc) - _d.timedelta(days=2)
+    names = {}
+    with psycopg.connect(DSN) as c:
+        c.autocommit = True
+        with c.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE uc_calls (caller_peer_id uuid NOT NULL, created_at timestamptz NOT NULL,"
+                        " skill_name text NOT NULL, status text NOT NULL, args jsonb, result jsonb)")
+            cur.execute(UNREAD_CALLS_INDEX)
+            cur.execute(_mesh_reads_index())
+            _plant_reads(cur, reader=reader, since=since, keys=100, per_key=2, history=200, others=8000)
+            _plant_other_calls(cur, reader=reader, n=8000, since=since)
+            cur.execute("SET plan_cache_mode = force_generic_plan")
+            cur.execute("PREPARE unread066(uuid, timestamptz) AS " + numbered(sql))
+            cur.execute("PREPARE unread066p(uuid, timestamptz, text) AS " + numbered(sql).replace(literal, "$3"))
+        with psycopg.ClientCursor(c) as cc:
+            for kind, call, args in (("literal", "unread066(%s, %s)", [reader, since]),
+                                     ("parameter", "unread066p(%s, %s, %s)",
+                                      [reader, since, graph.MESH_CHAT_NAMESPACE])):
+                cc.execute("EXPLAIN (FORMAT JSON) EXECUTE " + call, args)
+                plan = cc.fetchone()[0][0]["Plan"]
+                names[kind] = {n["Index Name"] for n in _plan_nodes(plan) if "Index Name" in n}
+        with c.cursor() as cur:
+            cur.execute("DEALLOCATE unread066")
+            cur.execute("DEALLOCATE unread066p")
+            cur.execute("RESET plan_cache_mode")
+            cur.execute("DROP TABLE uc_calls")
+    assert "uc_mesh_reads" not in names["parameter"], (
+        f"CONTROL: with the namespace as a parameter a generic plan must not use 066's index: {names['parameter']}")
+    assert "uc_mesh_reads" in names["literal"], f"a generic plan does not use 066's partial index: {names['literal']}"
 
 
 def test_the_server_runs_the_bounded_directive_rate_count():

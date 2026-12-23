@@ -35,7 +35,7 @@ from apps.calls import webhooks
 from apps.wsgw.revocation import notify as notify_revocation
 
 from . import cards, db, errors, keys, presence
-from .auth import authenticate_peer
+from .auth import authenticate_peer, require_listener
 from .timefmt import format_rfc3339
 
 
@@ -406,6 +406,9 @@ def mint_peer_token(request, conn, peer_id):
     owner.require_scope(TOKENS_MINT)
     if not _owns_active_peer(conn, pid, owner.owner_id):
         raise errors.not_found()
+    # A peer bound to one listener gets a token only on that listener
+    # (apps/core/listener_binding.py), as its own sign-in and refresh do.
+    require_listener(pid, request)
     cfg = get_config()
     # No issuer is the same condition as sign-in: a token with no `iss` would verify
     # nowhere.

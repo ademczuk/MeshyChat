@@ -41,15 +41,20 @@ from __future__ import annotations
 import dataclasses
 import datetime as _dt
 import hashlib
+import logging
 import time
 
+import psycopg
 from psycopg.rows import dict_row
 
 from apps.context import validation as ctx_validation
 from apps.core import env, rls
+from apps.jobs import step as job_step
 from apps.jobs.result import TickResult
 
 from . import graphtext, lexical, providers, spaces, store
+
+log = logging.getLogger("meshychat.meshsem.ctxjob")
 
 #: Manifests read per tick: the declared cost bound (B5).
 MAX_MANIFESTS = 32
@@ -59,6 +64,15 @@ SUB_BATCH = 32
 EMBED_PER_TICK = 256
 CHUNK_CHARS = 1500
 CHUNK_OVERLAP = 200
+#: A chunk's most UTF-8 bytes. The embedder's context is 2,048 tokens (llama-server --ctx-size/--ubatch-size 2048 on
+#: embeddinggemma-300m), and ONE input over it is refused with HTTP 500 "input (N tokens) is too large", failing the whole
+#: request. A token covers at least one byte, so bytes bound tokens from above whatever the script; 1,800 leaves room for
+#: the document prompt and the special tokens. CHUNK_CHARS alone does not: 1,500 CJK or emoji characters are 3,000 to 6,000
+#: bytes (measured 22 Nov 2026: mostly non-ASCII 1,500-character chunks were refused alone, which froze manifest 23828 and
+#: everything behind it). ASCII text of 1,500 characters is 1,500 bytes and is never touched, so its digests do not change.
+EMBED_MAX_BYTES = 1800
+#: The smallest window the byte split falls back to: 64 characters are at most 256 bytes.
+_MIN_SPLIT_CHARS = 64
 #: Non-transient failures of one manifest before it is dead-lettered (design step 6.6).
 MAX_ATTEMPTS = 5
 #: Orphaned vectors deleted per sweep.
@@ -72,6 +86,22 @@ SWEEP_EVERY_S = 3600
 ORPHAN_GRACE_S = 3600
 #: The mail embedder is "more than one tick behind" when its next run is this far overdue (its interval is 60 s).
 MAIL_BEHIND_S = 120
+#: The orphan sweep's own statement limit (ms), inside its own savepoint (_sweep_guarded). The sweep is housekeeping:
+#: it must never stop the walk. On production from Sat 14 Nov 2026 (time withheld) its anti-join over mesh_ctx_vectors
+#: (933k rows, 4.6 GB) ran into the job's 30 s statement timeout on every tick; the failure rolled back the tick
+#: whole, swept_at with it, so the sweep was due again on the next tick and the walk never ran (6,114 manifests
+#: behind on Thu 19 Nov). Now a sweep past this limit is rolled back alone, swept_at is set so it is tried again
+#: only after SWEEP_EVERY_S, and the walk goes on.
+SWEEP_TIMEOUT_MS = 8000
+#: WHAT THE WINDOW BOUNDS (codex-bxxxxx-cli 3dd7bb, a decision, not an oversight): every housekeeping statement AFTER
+#: the first is cut by the server at the window's end. The first statement (_OPEN_WINDOW: a settings read, no table,
+#: no lock) and the savepoint commands themselves run under the caller's own limit. So the walk regains control within
+#: the window plus a few utility round trips, not within a strict client-side wall-clock bound. A strict bound would
+#: need a client-side cancel watchdog; it is not added, because the walk's own statements have no wall-clock cutoff
+#: either (the job runner's body is synchronous, bounded only by its per-statement limit), and the failure this fixes
+#: was a 30 s anti-join, not a slow utility command.
+#: The cool-down mark's own limit (ms), for its statement and its lock wait (_mark_swept).
+COOLDOWN_LIMIT_MS = 2000
 
 _SELECT_MANIFESTS = (
     "SELECT o.seq, sm.id, sm.key, sm.value FROM ctx_commit_order o "
@@ -104,6 +134,13 @@ class Unreadable(ValueError):
     """A manifest or one of its items cannot be read as context.v1: a NON-transient failure."""
 
 
+class ChunkRefused(Unreadable):
+    """The embedder answers a canary-only call but refuses ONE chunk on its own (for example "input is too large"). A
+    NON-transient failure of the manifest: it counts toward MAX_ATTEMPTS and dead-letters, so one chunk can never hold
+    the watermark, and every manifest behind it, for good (manifest 23828, 20 to 22 Nov 2026: 79 ticks, none dead-lettered,
+    because every refusal was read as an outage). The message names sizes and the provider's verdict, never the text."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Chunk:
     chunk_no: int
@@ -131,6 +168,9 @@ class Report:
     orphans_swept: int
     stopped: str | None
     more: bool
+    #: What each embed provider did when the walk stopped on "provider_unavailable"
+    #: (providers.EmbedUnavailable.attempts); empty otherwise.
+    attempts: tuple = ()
 
 
 # ------------------------------------------------------------------ the text rules (no database)
@@ -165,8 +205,29 @@ def in_turn_text(v: dict) -> bool:
     return v.get("item") != "omitted" and isinstance(v.get("text"), str) and bool(v["text"].strip())
 
 
-def turn_chunks(items: list[dict], *, max_chars: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP) -> list[Chunk]:
-    """Turn-aware chunks of one batch's items (dicts with ordinal, item, text, time; in any order). See the module doc."""
+def _fit_spans(text: str, start: int, end: int, overlap: int, max_bytes: int = EMBED_MAX_BYTES) -> list[tuple[int, int]]:
+    """Spans (offsets into `text`) covering text[start:end], each within EMBED_MAX_BYTES of UTF-8. The span itself when
+    it already fits, which is every ASCII chunk. Otherwise the span is re-cut with a smaller window, the same break rules
+    (graphtext.chunk_spans), until every piece fits; at 64 characters it must."""
+    piece = text[start:end]
+    size = len(piece.encode("utf-8"))
+    if size <= max_bytes:
+        return [(start, end)]
+    window = max(_MIN_SPLIT_CHARS, len(piece) * max_bytes // size)
+    while True:
+        spans = graphtext.chunk_spans(piece, max_chars=window, overlap=min(overlap, window // 4))
+        if window <= _MIN_SPLIT_CHARS or all(len(piece[a:b].encode("utf-8")) <= max_bytes for a, b in spans):
+            return [(start + a, start + b) for a, b in spans]
+        window = max(_MIN_SPLIT_CHARS, window * 3 // 4)
+
+
+def turn_chunks(items: list[dict], *, max_chars: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP,
+                max_bytes: int | None = EMBED_MAX_BYTES) -> list[Chunk]:
+    """Turn-aware chunks of one batch's items (dicts with ordinal, item, text, time; in any order). See the module doc.
+
+    `max_bytes` is EMBED_MAX_BYTES for every NEW cut. `None` is the rule before it existed (character windows only): a
+    chunk indexed under that rule keeps its stored spans, so the search that rebuilds a hit's text tries it too
+    (ctxsearch._rebuild_manifest_group, Codex on #679)."""
     ordered = sorted(items, key=lambda v: int(v["ordinal"]))
     turns: list[list[dict]] = []
     for v in ordered:
@@ -186,7 +247,10 @@ def turn_chunks(items: list[dict], *, max_chars: int = CHUNK_CHARS, overlap: int
             parts.append(block)
             pos += len(block)
         text = "\n\n".join(parts)
-        for start, end in graphtext.chunk_spans(text, max_chars=max_chars, overlap=overlap):
+        spans = graphtext.chunk_spans(text, max_chars=max_chars, overlap=overlap)
+        if max_bytes is not None:
+            spans = [s for a, b in spans for s in _fit_spans(text, a, b, overlap, max_bytes)]
+        for start, end in spans:
             inside = [r for r in ranges if r[0] < end and r[1] > start]
             # The chunk spans the EARLIEST and LATEST of its items' times, not the first and last item's: times
             # inside a turn need not increase with the ordinal (pxx, Codex on #389/#390), and the `since`
@@ -236,10 +300,187 @@ def _space_lock(cur, space: spaces.Space) -> None:
     cur.execute("SELECT pg_advisory_xact_lock(1835233134, hashtext(%s))", (space.name,))
 
 
-def _sweep_orphans(cur, space: spaces.Space) -> int:
-    """Vectors (and their lexical terms, sql_meshychat/048) that no chunk occurrence names any more. Returns vectors."""
-    _space_lock(cur, space)
+class _SweepOutOfTime(Exception):
+    """The sweep's share of the housekeeping window is spent before its next statement (_sweep_limit)."""
+
+
+class _SweepSkipped(Exception):
+    """The sweep cannot run safely now (its space lock is held by a writer); a later tick runs it. No cool-down mark."""
+
+
+#: The exact primary message Postgres gives a statement cancelled by statement_timeout, in the C and English locales.
+TIMEOUT_MESSAGE = "canceling statement due to statement timeout"
+#: Housekeeping shorter than this is not started at all (nothing to mark: no maintenance SQL ran).
+MIN_SWEEP_S = 0.5
+#: A cool-down mark with less time than this left is not attempted; the sweep is then due again next tick.
+MIN_MARK_MS = 200
+
+
+def _sweep_limit(cur, until: float | None) -> None:
+    """Before each sweep statement: the time left until `until` becomes that statement's limit, so the statements
+    together stay inside one window (Codex on #667). Nothing when `until` is None; _SweepOutOfTime when nothing is
+    left."""
+    if until is None:
+        return
+    left_ms = int((until - _now()) * 1000)
+    if left_ms <= 0:
+        raise _SweepOutOfTime()
+    cur.execute("SELECT set_config('statement_timeout', %s, true)", (str(left_ms),))
+
+
+def _locale_ok(lc_messages: str | None) -> bool:
+    """Whether this session's server messages are in a locale whose statement-timeout text TIMEOUT_MESSAGE matches:
+    C, POSIX or English. Postgres gives a statement timeout and an explicit cancel the same SQLSTATE 57014 and tells
+    them apart only by the message (codex-bxxxxx-cli on #667), so with any other locale housekeeping is skipped."""
+    lc = (lc_messages or "").strip().lower()
+    return lc in ("c", "posix") or lc.startswith("c.") or lc.startswith("en")
+
+
+def _statement_timed_out(exc: BaseException) -> bool:
+    """A QueryCanceled raised by statement_timeout, not by an explicit cancel (the primary message, see _locale_ok)."""
+    diag = getattr(exc, "diag", None)
+    primary = getattr(diag, "message_primary", None)
+    if primary:
+        return primary.strip().lower() == TIMEOUT_MESSAGE
+    return TIMEOUT_MESSAGE in str(exc).lower()
+
+
+def _sweep_budget(deadline: float | None) -> float:
+    """The whole housekeeping window in seconds (sweep AND its cool-down mark): SWEEP_TIMEOUT_MS, and never more than
+    a third of the tick's time left, so two thirds stay reserved for the walk."""
+    budget = SWEEP_TIMEOUT_MS / 1000.0
+    if deadline is not None:
+        budget = min(budget, max(0.0, deadline - _now()) / 3.0)
+    return budget
+
+
+#: The ONE statement of the housekeeping that runs before its window is in force: it reads the session's current
+#: statement and lock limits and its message locale (a MATERIALIZED CTE, so it is evaluated before the outer target list
+#: even if the planner could flatten a plain subquery, codex-kxxx-cli b6d9b4) and then sets the window as the
+#: statement limit. It reads no table and takes no lock (codex-bxxxxx-cli 1d7241, codex-kxxx-cli 2b353d).
+_OPEN_WINDOW = ("WITH w AS MATERIALIZED (SELECT current_setting('statement_timeout') AS was, "
+                "current_setting('lock_timeout') AS was_lock, current_setting('lc_messages') AS lc) "
+                "SELECT w.was, w.was_lock, w.lc, set_config('statement_timeout', %s, true) AS window FROM w")
+#: Puts back exactly the limits _OPEN_WINDOW read (a caller's own session-level SETs included).
+_RESTORE_LIMITS = "SELECT set_config('statement_timeout', %s, true), set_config('lock_timeout', %s, true)"
+
+
+def _sweep_guarded(conn, cur, space: spaces.Space, deadline: float | None = None) -> int:
+    """The orphan sweep as optional housekeeping that can never take the walk's time (the note at SWEEP_TIMEOUT_MS).
+
+    One window, _sweep_budget, and ONE housekeeping savepoint whose first statement (_OPEN_WINDOW, no table, no lock)
+    reads the current limits and the message locale and sets the window as the statement limit, so the locale is known
+    before anything can time out under the window and everything after runs under it (codex-bxxxxx-cli 1d7241,
+    codex-kxxx-cli 2b353d). The sweep gets the window less COOLDOWN_LIMIT_MS, in a savepoint of
+    its own, and gives up its space lock rather than wait for it (_SweepSkipped, no mark). A sweep that runs out of its
+    share is rolled back alone and marked (_mark_swept). The limits come back as _OPEN_WINDOW read them (a caller's
+    session-level SETs included) on the way out, or with the savepoint when it is rolled back. Nothing starts when the window is
+    under MIN_SWEEP_S; a locale _statement_timed_out cannot read skips it; a statement timeout anywhere in the
+    housekeeping rolls it back and the walk goes on; an explicit cancel, a lock timeout of the sweep and every other
+    error stand."""
+    window = _sweep_budget(deadline)
+    if window < MIN_SWEEP_S:
+        log.info("ctx orphan sweep for %s skipped: %.2f s of housekeeping window left", space.name, window)
+        return 0
+    start = _now()
+    hk_until = start + window
+    sweep_until = hk_until - COOLDOWN_LIMIT_MS / 1000.0
+    if sweep_until - start < MIN_SWEEP_S:
+        sweep_until = hk_until                      # too short to keep a mark reserve: the mark is then skipped
+    try:
+        with conn.transaction():
+            cur.execute(_OPEN_WINDOW, (str(int(window * 1000)),))
+            row = cur.fetchone()
+            restore = (row["was"], row["was_lock"])
+            if not _locale_ok(row["lc"]):
+                log.warning("ctx orphan sweep for %s skipped: lc_messages %r is not C or English, so a statement "
+                            "timeout cannot be told from a cancel", space.name, row["lc"])
+                raise _SweepSkipped("unsupported locale")   # rolled back: the limits come back with no statement
+            swept = _sweep_inner(conn, cur, space, start, sweep_until, hk_until)
+            cur.execute(_RESTORE_LIMITS, restore)
+        return swept
+    except _SweepSkipped:
+        return 0
+    except psycopg.errors.QueryCanceled as exc:
+        if not _statement_timed_out(exc):
+            raise
+        log.warning("ctx orphan sweep for %s: its housekeeping ran out of its %.1f s window and was rolled back; the "
+                    "walk goes on", space.name, window)
+        return 0
+
+
+def _sweep_inner(conn, cur, space: spaces.Space, start: float, sweep_until: float, hk_until: float) -> int:
+    """Inside the housekeeping savepoint: the sweep in its own savepoint, then the mark when it ran out of time."""
+    try:
+        with conn.transaction():
+            return _sweep_orphans(cur, space, sweep_until)
+    except _SweepSkipped as why:
+        log.info("ctx orphan sweep for %s skipped: %s", space.name, why)
+        return 0
+    except _SweepOutOfTime:
+        pass
+    except psycopg.errors.QueryCanceled as exc:
+        if not _statement_timed_out(exc):
+            raise
+    log.warning("ctx orphan sweep for %s ran out of its %.1f s and was rolled back; the walk goes on",
+                space.name, sweep_until - start)
+    _mark_swept(conn, cur, space, hk_until)
+    return 0
+
+
+def _mark_swept(conn, cur, space: spaces.Space, until: float) -> bool:
+    """The cool-down mark after a sweep that ran out of time, inside what is left of the housekeeping window (at most
+    COOLDOWN_LIMIT_MS) for its statement and its lock wait, in a savepoint of its own. Not attempted under MIN_MARK_MS.
+    False (and a warning) when it is not written: the sweep is then due again on the next tick. The housekeeping
+    savepoint around it puts the limits back."""
+    left_ms = min(COOLDOWN_LIMIT_MS, int((until - _now()) * 1000))
+    if left_ms < MIN_MARK_MS:
+        log.warning("ctx orphan sweep for %s: no time left for its cool-down mark (%d ms); the sweep runs again next "
+                    "tick", space.name, left_ms)
+        return False
+    try:
+        with conn.transaction():
+            cur.execute("SELECT set_config('statement_timeout', %s, true), set_config('lock_timeout', %s, true)",
+                        (str(left_ms), str(left_ms)))
+            cur.execute("INSERT INTO ctx_index_state (space, swept_at) VALUES (%s, now()) "
+                        "ON CONFLICT (space) DO UPDATE SET swept_at = now()", (space.name,))
+        return True
+    except (psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable) as exc:
+        if isinstance(exc, psycopg.errors.QueryCanceled) and not _statement_timed_out(exc):
+            raise
+        log.warning("ctx orphan sweep for %s: its cool-down mark could not be written in %d ms (%s); the sweep runs "
+                    "again next tick", space.name, left_ms, type(exc).__name__)
+        return False
+
+
+def _try_space_lock(cur, space: spaces.Space) -> bool:
+    """_space_lock's lock, tried and never waited for: the optional sweep gives way to a writer holding it."""
+    cur.execute("SELECT pg_try_advisory_xact_lock(1835233134, hashtext(%s)) AS got", (space.name,))
+    return bool(cur.fetchone()["got"])
+
+
+def _sweep_orphans(cur, space: spaces.Space, until: float | None = None) -> int:
+    """Vectors (and their lexical terms, sql_meshychat/048) that no chunk occurrence names any more. Returns vectors.
+
+    With `until` (a _now() time, from _sweep_guarded): a due check with no lock first, then the space lock TRIED, not
+    waited for (a writer holds it: _SweepSkipped), then the due check again under the lock; every statement first gets
+    the time left as its limit (_sweep_limit). Without `until` (direct calls): the space lock is waited for, as before.
+    """
+    _sweep_limit(cur, until)
+    cur.execute("SELECT swept_at IS NULL OR swept_at <= now() - make_interval(secs => %s) AS due "
+                "FROM ctx_index_state WHERE space = %s", (SWEEP_EVERY_S, space.name))
+    first = cur.fetchone()
+    if first is not None and not first["due"]:
+        return 0
+    if until is None:
+        _space_lock(cur, space)
+    else:
+        _sweep_limit(cur, until)
+        if not _try_space_lock(cur, space):
+            raise _SweepSkipped("its space lock is held by a writer; a later tick sweeps")
+    _sweep_limit(cur, until)
     cur.execute("INSERT INTO ctx_index_state (space) VALUES (%s) ON CONFLICT (space) DO NOTHING", (space.name,))
+    _sweep_limit(cur, until)
     cur.execute("SELECT swept_at IS NULL OR swept_at <= now() - make_interval(secs => %s) AS due "
                 "FROM ctx_index_state WHERE space = %s FOR UPDATE", (SWEEP_EVERY_S, space.name))
     if not cur.fetchone()["due"]:
@@ -247,6 +488,7 @@ def _sweep_orphans(cur, space: spaces.Space) -> int:
     # Unfinished manifests' kept vectors (sql_meshychat/050): every kept seq still to walk (above the watermark with its
     # commit-order row present, or a dead letter marked for replay) keeps the set alive, and the set spares everything
     # unreferenced since kept_at, whatever its age. Seqs written, dead-lettered or gone drop out here; an empty set clears.
+    _sweep_limit(cur, until)
     cur.execute("SELECT s.kept_seqs, s.kept_at, ARRAY(SELECT k FROM unnest(s.kept_seqs) AS k WHERE "
                 " (k > COALESCE(s.watermark_seq, 0) AND EXISTS (SELECT 1 FROM ctx_commit_order o WHERE o.seq = k)) "
                 " OR EXISTS (SELECT 1 FROM ctx_dead_letter d WHERE d.space = s.space AND d.seq = k AND d.state = 'replay')"
@@ -255,9 +497,12 @@ def _sweep_orphans(cur, space: spaces.Space) -> int:
     live = list(k["live"])
     spare = k["kept_at"] if live else None
     if k["kept_at"] is not None and not live:
+        _sweep_limit(cur, until)
         cur.execute("UPDATE ctx_index_state SET kept_seqs = NULL, kept_at = NULL WHERE space = %s", (space.name,))
     elif live != sorted(k["kept_seqs"] or []):
+        _sweep_limit(cur, until)
         cur.execute("UPDATE ctx_index_state SET kept_seqs = %s WHERE space = %s", (live, space.name))
+    _sweep_limit(cur, until)
     cur.execute("DELETE FROM mesh_ctx_vectors v WHERE (v.space, v.text_sha256) IN ("
                 " SELECT x.space, x.text_sha256 FROM mesh_ctx_vectors x WHERE x.space = %s AND NOT EXISTS ("
                 "  SELECT 1 FROM mesh_ctx_chunks c WHERE c.space = x.space AND c.text_sha256 = x.text_sha256)"
@@ -266,12 +511,14 @@ def _sweep_orphans(cur, space: spaces.Space) -> int:
                 (space.name, ORPHAN_GRACE_S, spare, spare, ORPHAN_SWEEP))
     swept = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
     # Lexical rows are written only with their chunks (never ahead, as kept vectors are), so they need no grace.
+    _sweep_limit(cur, until)
     cur.execute("DELETE FROM mesh_ctx_lexical l WHERE (l.space, l.text_sha256) IN ("
                 " SELECT x.space, x.text_sha256 FROM mesh_ctx_lexical x WHERE x.space = %s AND NOT EXISTS ("
                 "  SELECT 1 FROM mesh_ctx_chunks c WHERE c.space = x.space AND c.text_sha256 = x.text_sha256)"
                 " LIMIT %s)", (space.name, ORPHAN_SWEEP))
     lex = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
     if swept < ORPHAN_SWEEP and lex < ORPHAN_SWEEP:
+        _sweep_limit(cur, until)
         cur.execute("UPDATE ctx_index_state SET swept_at = now() WHERE space = %s", (space.name,))
     return swept
 
@@ -409,11 +656,12 @@ def _dead_letter(cur, space: spaces.Space, manifest: dict, reason: str, attempts
                 "state = 'dead', at = now()", (manifest["seq"], manifest["id"], space.name, reason[:500], attempts))
 
 
-def _reference(conn, space: spaces.Space, budget_s: float):
+def _reference(conn, space: spaces.Space, budget_s: float, attempts_out: list | None = None):
     """The space's reference canaries, recorded (write-once, store.record_reference) when none exists yet. Returns the
     STORED reference, so vectors embedded after this are admitted against what the space actually holds, whoever
-    recorded it first. None when no provider is admitted. Used by the main walk and by replay alike (pxx point
-    4: a replay with no main work must still be able to run)."""
+    recorded it first. None when no provider is admitted; then `attempts_out`, when given, receives what each provider
+    did (EmbedUnavailable.attempts), so the job's failure line can name it. Used by the main walk and by replay alike
+    (pxx point 4: a replay with no main work must still be able to run)."""
     with rls.projection_writer(conn):
         with conn.cursor(row_factory=dict_row) as cur:
             store.ensure_state(cur, space)
@@ -422,7 +670,9 @@ def _reference(conn, space: spaces.Space, budget_s: float):
         return ref
     try:
         got = providers.embed_in_space(space, [], None, budget_s=budget_s, record_if_unreferenced=True)
-    except providers.EmbedUnavailable:
+    except providers.EmbedUnavailable as unavailable:
+        if attempts_out is not None:
+            attempts_out.extend(unavailable.attempts)
         return None
     with rls.projection_writer(conn):
         with conn.cursor(row_factory=dict_row) as cur:
@@ -479,10 +729,117 @@ def _embed(space: spaces.Space, todo: list[tuple[str, str]], reference, deadline
         except providers.EmbedUnavailable as exc:
             if out:
                 raise _Deadline(out) from exc
-            raise
+            for d, vec in _isolate(space, part, reference, deadline, exc).items():
+                out[d] = spaces.encode(vec)
+            continue
         for (_p, d), vec in zip(part, got.vectors):
             out[d] = spaces.encode(vec)
     return out
+
+
+def _left(deadline: float | None) -> float:
+    return 20.0 if deadline is None else deadline - _now()
+
+
+def _verdicts(exc: providers.EmbedUnavailable) -> str:
+    """What each provider did, without any text of the request: id, verdict and the provider's own short reason."""
+    return "; ".join(f"{a.get('id')}: {a.get('verdict')} {str(a.get('reason', ''))[:80]}".strip()
+                     for a in exc.attempts)[:240] or str(exc)[:240]
+
+
+#: HTTP statuses by which a server REFUSES the request's content (llama-server answers 500 "input is too large", 400 and 413 for
+#: a malformed or oversized body). A timeout, a transport error, 429/502/503/504 (busy, loading, proxy), a non-JSON answer and a
+#: canary miss are not refusals of the content: they stay transient (Codex on #679).
+_REFUSAL_STATUS = ("HTTP 400", "HTTP 413", "HTTP 422")
+
+
+#: An opted-in diagnostic call that cannot fit in what is left of the tick is not started (its transport timeout would otherwise be
+#: floored above the balance and it could finish after the cutoff): Codex round 6 on #679.
+_MIN_CALL_S = providers.MIN_CUTOFF_CALL_S
+
+
+def _refusers(exc: providers.EmbedUnavailable) -> set[str] | None:
+    """The ids of the providers that ANSWERED with a refusal, or None when the evidence is not conclusive: a provider that was
+    asked and failed any other way, or an eligible provider skipped for lack of budget (`not_tried`: its answer is unknown)."""
+    if any(a.get("verdict") == "not_tried" for a in exc.attempts):
+        return None
+    failed = [a for a in exc.attempts if a.get("verdict") == "failed"]           # only providers that were asked and ERRORED vote
+    if not failed or not all(_says_refused(a) for a in failed):
+        return None
+    return {str(a.get("id")) for a in failed}
+
+
+def _says_refused(attempt: dict) -> bool:
+    """One failed attempt is a refusal of the content: an HTTP 400/413/422, or an HTTP 500 whose body said the input was too
+    large (providers.ProviderError.too_large). A bare 500 can be a server fault, so it does not count (nxxxxx on #679)."""
+    reason = str(attempt.get("reason", ""))
+    return reason in _REFUSAL_STATUS or (reason == "HTTP 500" and bool(attempt.get("too_large")))
+
+
+def _cutoff(deadline: float | None) -> dict:
+    """The tick's absolute deadline as the provider layer's `cutoff`: every attempt, the transport and the HTTP 500 body loop
+    of an isolation call end by it (round 6, Codex on #679). No deadline: no cutoff."""
+    return {} if deadline is None else {"cutoff": deadline}
+
+
+def _healthy(space: spaces.Space, reference, deadline: float | None) -> str | None:
+    """The id of the provider that admits a canary-only call right now, within what is left of the tick; None when none does
+    or the call cannot fit (the actual remaining balance is the budget, with no floor)."""
+    left = _left(deadline)
+    if left < _MIN_CALL_S:
+        return None
+    try:
+        got = providers.embed_in_space(space, [], reference, budget_s=left, **_cutoff(deadline))
+    except providers.EmbedUnavailable:
+        return None
+    return str(got.provider_id)
+
+
+def _isolate(space: spaces.Space, part: list[tuple[str, str]], reference, deadline: float | None,
+             first: providers.EmbedUnavailable) -> dict:
+    """A sub-batch was refused: tell an outage from one refused chunk. When a canary-only call is not admitted the embedder
+    is down or has drifted, and `first` is raised unchanged (transient, as before). When it is admitted, the batch is split
+    in halves until the chunk it refuses alone is found, which raises ChunkRefused when a provider ANSWERED that chunk with a
+    refusal (_refusers) and that SAME provider then admits a canary-only call before the tick's deadline; the halves that
+    pass are returned. An opted-in call that fails without conclusive refusal evidence (a timeout, a busy status, a budget
+    skip) ends the search at once, with no further content calls this tick (transient: the next tick repeats it).
+    The tick's deadline bounds the whole search (an unfinished search raises `first`, or _Deadline carrying the halves it
+    had already embedded)."""
+    if _healthy(space, reference, deadline) is None:
+        raise first
+    found: dict = {}
+
+    def run(items: list[tuple[str, str]]) -> None:
+        left = _left(deadline)
+        if left < _MIN_CALL_S:
+            raise first
+        try:
+            got = providers.embed_in_space(space, [p for p, _d in items], reference, budget_s=left, inspect_refusal=True,
+                                           **_cutoff(deadline))
+        except providers.EmbedUnavailable as exc:
+            refusers = _refusers(exc)
+            if refusers is None:
+                raise first from None                  # transient or incomplete evidence: do not split, do not call again
+            if len(items) > 1:
+                mid = len(items) // 2
+                run(items[:mid])
+                run(items[mid:])
+                return
+            probe = _healthy(space, reference, deadline)
+            if probe is None or probe not in refusers or _left(deadline) <= 0:
+                raise first from None      # the refuser dropped out, another provider answered, or the canary returned after the cutoff
+            raise ChunkRefused(f"the embedder refuses one chunk of {len(items[0][0])} characters "
+                               f"({len(items[0][0].encode('utf-8'))} bytes) while it admits canaries: {_verdicts(exc)}") from None
+        for (_p, d), vec in zip(items, got.vectors):
+            found[d] = vec
+
+    try:
+        run(part)
+    except providers.EmbedUnavailable as exc:
+        if found:                                      # halves already admitted are progress, not lost: keep them
+            raise _Deadline({d: spaces.encode(v) for d, v in found.items()}) from exc
+        raise
+    return found
 
 
 def _known(cur, space: spaces.Space, digests: list[str]) -> set[str]:
@@ -520,6 +877,17 @@ DEADLINE_STUCK_TICKS = 3
 YIELD_MAX_S = 1800
 
 
+#: The only step names a failed run can report. They are fixed words from this file, never data. The registry gives them
+#: to the runner (Job.steps), which stores no other. Each is set (job_step.at) just BEFORE its step, so after a failure it
+#: names the step that failed. The commits after the main read and the main write have names of their own; otherwise
+#: they would be blamed on the last statement. "record_failure" and "replay" each cover their whole step, commits included.
+STEPS = frozenset({
+    "start", "read_begin", "settings", "orphan_sweep", "mail_check", "state", "gate_change", "rebuild_lexical",
+    "select_manifests", "load_items", "known_vectors", "read_commit", "reference", "plan", "embed", "keep_vectors",
+    "write_begin", "write_lock", "write_manifest", "write_state", "write_commit", "record_failure", "replay", "report",
+})
+
+
 def catch_up(conn, *, space: spaces.Space | None = None, max_manifests: int = MAX_MANIFESTS,
              embed_per_tick: int = EMBED_PER_TICK, deadline_s: float | None = 30.0) -> Report:
     """One bounded tick. Idempotent. `conn`: autocommit, no open transaction (rls.py).
@@ -527,6 +895,8 @@ def catch_up(conn, *, space: spaces.Space | None = None, max_manifests: int = MA
     THE EMBED BOUND: the first manifest of a tick is embedded whole however many chunks it has (graphwalk's rule): a
     manifest larger than the bound would otherwise never be indexed. Every later manifest stops the tick when it would
     pass `embed_per_tick`. The deadline is checked before every embed call."""
+    job_step.at("start")
+    outage: str | None = None                                # the step that found no embed provider
     space = space or store.configured_space()
     gate = store.forbidden_rows_open()
     if not enabled():
@@ -534,19 +904,27 @@ def catch_up(conn, *, space: spaces.Space | None = None, max_manifests: int = MA
     deadline = None if deadline_s is None else _now() + deadline_s
     overridden = False
 
+    job_step.at("read_begin")
     with rls.projection_writer(conn):
         with conn.cursor(row_factory=dict_row) as cur:
+            job_step.at("settings")
             ns = _check_config(cur)
-            swept = _sweep_orphans(cur, space)
+            job_step.at("orphan_sweep")
+            swept = _sweep_guarded(conn, cur, space, deadline)
+            job_step.at("mail_check")
             if _mail_behind(cur):
                 since = _yield_since.setdefault(space.name, time.monotonic())
                 if time.monotonic() - since < YIELD_MAX_S:
-                    return Report(space.name, True, gate, 0, 0, 0, 0, 0, 0, 0, swept, "yield_to_mail", True)
+                    report = Report(space.name, True, gate, 0, 0, 0, 0, 0, 0, 0, swept, "yield_to_mail", True)
+                    job_step.at("read_commit")
+                    return report
                 overridden = True
             else:
                 _yield_since.pop(space.name, None)
+            job_step.at("state")
             state = _ensure_state(cur, space)
             if bool(state["gate_open"]) != gate:
+                job_step.at("gate_change")
                 # The embed_policy gate changed. OPENING it restarts the walk: manifests walked past while it was closed
                 # were indexed with no text, and must be walked again (Codex on #390; a re-walk is idempotent, and
                 # unchanged digests make no embed call). CLOSING it walks on; search refuses to serve while closed.
@@ -564,6 +942,7 @@ def catch_up(conn, *, space: spaces.Space | None = None, max_manifests: int = MA
                                 "updated_at = now() WHERE space = %s", (space.name,))
                 state = _ensure_state(cur, space)
             if state["lexical_derivation"] != lexical.DERIVATION:
+                job_step.at("rebuild_lexical")
                 # The lexical rows were built before 048 or with another tokenizer (pxx point 1): drop the
                 # space's rows of any other derivation and restart the walk, recording where it had reached so search
                 # can say the lexical arm is partial until it gets there again.
@@ -576,62 +955,87 @@ def catch_up(conn, *, space: spaces.Space | None = None, max_manifests: int = MA
                 state = _ensure_state(cur, space)
             after = int(state["watermark_seq"] or 0)
             epoch = int(state["walk_epoch"])
+            job_step.at("select_manifests")
             cur.execute(_SELECT_MANIFESTS, {"after": after, "ns": ns, "space": space.name, "limit": int(max_manifests)})
             manifests = cur.fetchall()
             plans = []
+            job_step.at("load_items")
             for m in manifests:
                 try:
                     coords, items = _load_items(cur, ns, m)
                     plans.append((m, coords, items, None))
                 except Unreadable as exc:
                     plans.append((m, None, None, str(exc)))
+            job_step.at("known_vectors")
             # Only the digests this tick will write, not every vector in the space (Codex on #386/#387/#389).
             wanted = sorted({chunk_digest(space, c.text)[1] for _m, _c, items, bad in plans if bad is None
                              for c in turn_chunks(_gated(items, gate))})
             known = _known(cur, space, wanted)
+            job_step.at("read_commit")
 
     reference = None
+    reference_attempts: list = []
     if any(p[3] is None for p in plans):
-        reference = _reference(conn, space, 20.0 if deadline is None else max(0.1, deadline - _now()))
+        job_step.at("reference")
+        reference = _reference(conn, space, 20.0 if deadline is None else max(0.1, deadline - _now()),
+                               reference_attempts)
 
     indexed = written = embedded = reused = dead = kept = 0
+    embed_attempts: tuple = ()
     stopped: str | None = None
     position = after
     for m, coords, items, unreadable in plans:
         if unreadable is None:
+            job_step.at("plan")
             chunks, digests, todo = _plan(space, items, gate, known)
             vectors: dict[str, bytes] = {}
+            refused: str | None = None                           # a chunk the embedder refuses alone (ChunkRefused)
             if todo:
                 if reference is None:
+                    embed_attempts = tuple(reference_attempts)
+                    outage = "reference"
                     stopped = "provider_unavailable"
                     break
                 if indexed > 0 and embedded + len(todo) > embed_per_tick:
                     stopped = "embed_bound"
                     break
+                job_step.at("embed")
                 try:
                     vectors = _embed(space, todo, reference, deadline)
-                except providers.EmbedUnavailable:
+                except providers.EmbedUnavailable as unavailable:
+                    embed_attempts = tuple(unavailable.attempts)
+                    outage = "embed"
                     stopped = "provider_unavailable"
                     break
                 except _Deadline as exc:
+                    job_step.at("keep_vectors")
                     _keep_vectors(conn, space, exc.vectors, m["seq"])
                     kept += len(exc.vectors)
                     stopped = "deadline"
                     break
+                except ChunkRefused as exc:
+                    refused = str(exc)
             try:
+                if refused is not None:
+                    raise Unreadable(refused)                    # non-transient: counts, dead-letters, the walk moves on
+                job_step.at("write_begin")
                 with rls.projection_writer(conn):
                     with conn.cursor(row_factory=dict_row) as cur:
+                        job_step.at("write_lock")
                         _space_lock(cur, space)
                         cur.execute("SELECT watermark_seq, walk_epoch FROM ctx_index_state WHERE space = %s "
                                     "FOR UPDATE", (space.name,))
                         st = cur.fetchone()
                         if int(st["watermark_seq"] or 0) != position or int(st["walk_epoch"]) != epoch:
                             raise ConcurrentWalk(f"space {space.name!r}: the ctx watermark moved during this tick")
+                        job_step.at("write_manifest")
                         n, _removed = _write_manifest(cur, space, ns, m, coords, m["value"].get("project"), chunks,
                                                       digests, vectors)
+                        job_step.at("write_state")
                         cur.execute("UPDATE ctx_index_state SET watermark_seq = %s, stuck_seq = NULL, "
                                     "stuck_attempts = 0, gate_open = %s, updated_at = now() WHERE space = %s",
                                     (m["seq"], gate, space.name))
+                        job_step.at("write_commit")
             except VectorGone:
                 stopped = "vector_swept"
                 break
@@ -645,6 +1049,7 @@ def catch_up(conn, *, space: spaces.Space | None = None, max_manifests: int = MA
                 embedded += len(vectors)
                 reused += len(set(digests)) - len(vectors)
                 continue
+        job_step.at("record_failure")
         with rls.projection_writer(conn):
             with conn.cursor(row_factory=dict_row) as cur:
                 position = _commit_failure(cur, space, m, position, unreadable, epoch)
@@ -653,14 +1058,20 @@ def catch_up(conn, *, space: spaces.Space | None = None, max_manifests: int = MA
             break
         dead += 1
 
-    replayed, replay_stopped, replay_kept = _replay(conn, space, gate, deadline, epoch)
+    replay_attempts: list = []
+    job_step.at("replay")
+    replayed, replay_stopped, replay_kept = _replay(conn, space, gate, deadline, epoch, replay_attempts)
     kept += replay_kept
     if stopped is None and replay_stopped is not None:
         # Only replay had work, and it stopped: say why, so a provider outage on a replay-only tick is an error
         # (run_catch_up_job) and a replay that cannot fit the tick feeds DEADLINE_STUCK_TICKS (pxx).
         stopped = replay_stopped
+        if replay_stopped == "provider_unavailable":
+            embed_attempts = tuple(replay_attempts)
+            outage = "replay"
+    job_step.at("report")
     report = Report(space.name, True, gate, len(manifests), indexed, written, embedded, reused, dead, replayed, swept,
-                    stopped, len(manifests) >= max_manifests or stopped is not None)
+                    stopped, len(manifests) >= max_manifests or stopped is not None, embed_attempts)
     if stopped == "deadline" and indexed == 0 and replayed == 0 and kept == 0:
         _deadline_stuck[space.name] = _deadline_stuck.get(space.name, 0) + 1
     else:
@@ -669,9 +1080,15 @@ def catch_up(conn, *, space: spaces.Space | None = None, max_manifests: int = MA
         raise CtxJobFailed(f"{space.name}: {_deadline_stuck[space.name]} ticks in a row hit the deadline before one "
                            f"sub-batch of {SUB_BATCH} chunks was embedded; the walk cannot move (seq after "
                            f"{position})")
+    # From here on, a failure is about the outage. Each name is written out, so that no at() call is given a variable.
+    if outage == "reference":
+        job_step.at("reference")
+    elif outage == "embed":
+        job_step.at("embed")
+    elif outage == "replay":
+        job_step.at("replay")
     if overridden:
-        raise CtxJobFailed(f"{space.name}: mesh_embed_catch_up has been overdue for over {YIELD_MAX_S} s, so the index "
-                           f"walked anyway ({indexed} manifest(s)); its progress is committed")
+        raise CtxJobFailed(overdue_failure_message(report))
     return report
 
 
@@ -702,13 +1119,15 @@ def _epoch_fence(cur, space: spaces.Space, epoch: int) -> None:
         raise ConcurrentWalk(f"space {space.name!r}: the walk was reset while a replay was planned")
 
 
-def _replay(conn, space: spaces.Space, gate: bool, deadline: float | None, epoch: int) -> tuple[int, str | None, int]:
+def _replay(conn, space: spaces.Space, gate: bool, deadline: float | None, epoch: int,
+            attempts_out: list | None = None) -> tuple[int, str | None, int]:
     """Walk dead-letter rows marked 'replay' outside the watermark. Returns (rows set 'done', why it stopped early or
     None, vectors kept by a deadline). The reasons are the main walk's: provider_unavailable, deadline, vector_swept.
 
     Each row is CLAIMED in its write transaction (FOR UPDATE, still 'replay'): a second walker that planned the same
     row finds it 'done' and writes nothing (pxx point 3). The reference comes from `_reference`, so replay runs
-    when there is no main work (point 4); embedding is sub-batched under the tick's deadline (point 5)."""
+    when there is no main work (point 4); embedding is sub-batched under the tick's deadline (point 5). When a provider
+    is unavailable, `attempts_out` (if given) receives what each provider did, for the job's failure line."""
     with rls.projection_writer(conn):
         with conn.cursor(row_factory=dict_row) as cur:
             ns = ctx_validation.namespace()
@@ -734,7 +1153,7 @@ def _replay(conn, space: spaces.Space, gate: bool, deadline: float | None, epoch
             if todo:
                 if reference is None:
                     reference = _reference(conn, space, 20.0 if deadline is None
-                                           else max(0.1, deadline - _now()))
+                                           else max(0.1, deadline - _now()), attempts_out)
                     if reference is None:
                         stopped = "provider_unavailable"
                         break
@@ -757,7 +1176,9 @@ def _replay(conn, space: spaces.Space, gate: bool, deadline: float | None, epoch
             kept += len(exc.vectors)
             stopped = "deadline"
             break
-        except providers.EmbedUnavailable:
+        except providers.EmbedUnavailable as unavailable:
+            if attempts_out is not None:
+                attempts_out.extend(unavailable.attempts)
             stopped = "provider_unavailable"
             break
         except VectorGone:
@@ -777,14 +1198,120 @@ class CtxJobFailed(RuntimeError):
     """Raised AFTER the tick's progress is committed, so the runner records an error rather than a starved walk as ok."""
 
 
+#: The most characters of a failure line. The runner stores "CtxJobFailed: <line>" cut at LAST_ERROR_MAX (2,000), so a longer
+#: line would lose its end, which is where the last providers are. tests/test_ctx_index_job.py checks that the two fit.
+FAILURE_LINE_MAX = 1900
+#: How much of each reason is shown, tried in this order. After the last one, reasons are left out.
+_REASON_CUTS = (200, 100, 50, 20)
+#: A longer provider id may be shortened to at most this many characters, then "{#", a hash of the WHOLE id and "}": only
+#: when full ids don't fit, and only if that makes it shorter.
+_SHORT_ID = 60
+_HASH_LENGTHS = (8, 16, 64)
+
+
+def _pieces(value) -> list[str]:
+    """What _shown shows, one piece for each character of the value."""
+    return ["{{" if ch == "{" else ch if ch.isprintable() else f"{{u+{ord(ch):x}}}" for ch in str(value)]
+
+
+def _shown(value) -> str:
+    """Text that any log and a PostgreSQL text column can hold. Anything unprintable (a NUL, a line break, an unpaired
+    surrogate) becomes its code point in braces, such as {u+0}. A "{" already in the text is doubled, so two different
+    values never look the same. The registry doesn't check a provider's id for these, and one must never replace the
+    failure line with an encoding error (Codex on #673). So a single "{" always starts "{u+": see _short_ids."""
+    return "".join(_pieces(value))
+
+
+def _short_ids(ids: list[str]) -> dict[str, str]:
+    """The label to show for each full id. No two ids get the same label, and an id is shortened only if its label is shorter.
+
+    A short label is WHOLE pieces of what _shown would show, then "{#" and a hash. _shown never writes a single "{"
+    before "#", so no real id can look like a short label, whatever its text. (If a doubled "{{" could be cut in half, the
+    "{" left over and the "{#" after it would read as a real "{" and "#".) So only two SHORT labels can be the same, and
+    only with the same start and the same hash digits. Then every hash gets longer. If two are still the same at the full
+    hash, the later ids are shown whole (Codex on #673)."""
+    labels: dict[str, str] = {}
+    for length in _HASH_LENGTHS:
+        for full in ids:
+            start = ""
+            pieces = _pieces(full)
+            for piece in pieces:
+                if len(start) + len(piece) > _SHORT_ID:
+                    break
+                start += piece
+            whole = "".join(pieces)
+            short = f"{start}{{#{hashlib.sha256(full.encode('utf-8', 'surrogatepass')).hexdigest()[:length]}}}"
+            labels[full] = short if len(short) < len(whole) else whole
+        if len(set(labels.values())) == len(labels):
+            return labels
+    used: set[str] = set()
+    for full in labels:
+        if labels[full] in used:
+            labels[full] = _shown(full)                 # different for every id, and never the same as a short label
+        used.add(labels[full])
+    return labels
+
+
+def provider_failure_message(report: Report, limit: int = FAILURE_LINE_MAX) -> str:
+    """The job's failure line when no provider was admitted: it NAMES what each provider did (its id, the verdict and
+    the reason, e.g. 'not_admitted (a canary is at cosine 0.998 to the reference ...)'), as embedjob and graphwalk do,
+    so background_job_leases.last_error says why, not only that.
+
+    The line is at most `limit` characters. Entries are compared by their FULL id and verdict, never by what is shown, so
+    two providers can't become one. To make the line fit, it gives up, in this order: part of each reason (at most 200
+    characters each), all reasons, the note that says they were left out, and full ids (_short_ids). Only then does it
+    leave out entries, and it says how many. Everything shown is safe to store (_shown)."""
+    head = f"{_shown(report.space)[:80]}: {report.manifests_indexed} manifest(s) indexed, then no admitted embed provider. "
+    seen = list(dict.fromkeys((str(a.get("id")), str(a.get("verdict")), _shown(a.get("reason", ""))[:_REASON_CUTS[0]])
+                              for a in report.attempts))
+    if not seen:
+        return (head + "no attempt was recorded (no embed provider declared, or it was not asked)")[:limit]
+    for cut in _REASON_CUTS:
+        note = "" if cut == _REASON_CUTS[0] else f" [reasons cut at {cut} characters]"
+        line = head + "; ".join(f"{_shown(i)}: {_shown(v)} ({r[:cut]})" for i, v, r in seen) + note
+        if len(line) <= limit:
+            return line
+    names = list(dict.fromkeys((i, v) for i, v, _reason in seen))        # full ids: one entry for each (id, verdict)
+    line = head + "; ".join(f"{_shown(i)}: {_shown(v)}" for i, v in names)
+    for candidate in (line + " [reasons left out]", line):
+        if len(candidate) <= limit:
+            return candidate
+    short = _short_ids(list(dict.fromkeys(i for i, _v in names)))
+    labels = [f"{short[i]}: {_shown(v)}" for i, v in names]
+    line = head + "; ".join(labels)
+    if len(line) <= limit:
+        return line
+
+    def tail(shown: int) -> str:
+        more = len(labels) - shown
+        return f"{'; ' if shown else ''}and {more} more not shown" if more else ""
+
+    out, shown = head, 0
+    for label in labels:                            # one pass: each label is added only if it AND the count after it fit
+        part = f"{'; ' if shown else ''}{label}"
+        if len(out) + len(part) + len(tail(shown + 1)) > limit:
+            break
+        out, shown = out + part, shown + 1
+    return (out + tail(shown))[:limit]
+
+
+def overdue_failure_message(report: Report) -> str:
+    """The failure line of a tick that walked although the mail job was overdue (YIELD_MAX_S). When that tick also found
+    no admitted provider, it adds what each provider did: otherwise the overdue line would hide the outage."""
+    line = (f"{_shown(report.space)[:80]}: mesh_embed_catch_up has been overdue for over {YIELD_MAX_S} s, so the index "
+            f"walked anyway ({report.manifests_indexed} manifest(s)); its progress is committed")
+    if report.stopped == "provider_unavailable":
+        line += ". Then " + provider_failure_message(report, FAILURE_LINE_MAX - len(line) - len(". Then "))
+    return line
+
+
 def run_catch_up_job(conn, job) -> TickResult:
     report = catch_up(conn, max_manifests=job.max_batch, deadline_s=job.timeout_secs)
     if report.stopped == "provider_unavailable":
-        raise CtxJobFailed(f"{report.space}: {report.manifests_indexed} manifest(s) indexed, then no admitted embed "
-                           "provider")
+        raise CtxJobFailed(provider_failure_message(report))
     return TickResult(rows=report.manifests_indexed, more_work_pending=report.more)
 
 
-__all__ = ["CHUNK_CHARS", "CHUNK_OVERLAP", "Chunk", "ConcurrentWalk", "ConfigMismatch", "CtxJobFailed", "MAX_ATTEMPTS",
-           "MAX_MANIFESTS", "Report", "Unreadable", "VectorGone", "YIELD_MAX_S", "catch_up", "chunk_digest", "enabled",
-           "manifest_coordinates", "run_catch_up_job", "turn_chunks"]
+__all__ = ["CHUNK_CHARS", "CHUNK_OVERLAP", "Chunk", "ChunkRefused", "ConcurrentWalk", "EMBED_MAX_BYTES", "ConfigMismatch", "CtxJobFailed", "MAX_ATTEMPTS",
+           "MAX_MANIFESTS", "Report", "STEPS", "Unreadable", "VectorGone", "YIELD_MAX_S", "catch_up", "chunk_digest", "enabled",
+           "manifest_coordinates", "overdue_failure_message", "provider_failure_message", "run_catch_up_job", "turn_chunks"]

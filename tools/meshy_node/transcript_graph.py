@@ -51,6 +51,13 @@ MAX_FLEET_INDEX_PROBE_HOURS = 24.0
 DEFAULT_SEAT_PROBE_HOURS = 72.0
 MAX_SEAT_PROBE_HOURS = 168.0
 CONSENSUS_CALL_TIMEOUT_S = 20.0
+#: The fleet transcript probe waits longer than the other consensus calls (11 Dec 2026): the server's own budgets for one
+#: search add up past 20 s (embed up to 15 s, then the vector arm 15 s and the lexical arm 10 s, apps/meshsem/ctxsearch.py),
+#: so a 20 s client limit cut off a search that was still going to answer ("DeadlinePassed", transcript arm unavailable).
+CONSENSUS_SEARCH_TIMEOUT_S = 45.0
+#: transcript-search with no --since, --until or --unfiltered searches this many days back (11 Dec 2026, design 1fe291
+#: approved by oxxxxxx): an all-time search of a busy seat outran the server's budget; --since all opts out.
+DEFAULT_SEARCH_WINDOW_DAYS = 14
 VALID_UPLOAD_MODES = frozenset({"continuous", "one_off"})
 _DEGRADABLE_CLIENT_STATUSES = frozenset({403, 404, 422, 429})
 E_AUTHOR_UNVERIFIED = "E_AUTHOR_UNVERIFIED"
@@ -98,6 +105,107 @@ def _clean_seat(raw: str | None) -> str | None:
     if val is not None and not SEAT_RE.fullmatch(val):
         raise node.Refused(f"--seat {cards.short(val, 64)!r} is not a valid lowercase seat label")
     return val
+
+
+#: What the interactive CLI searches when the caller names no seat, src, since or until (26 Nov 2026). Searches over every
+#: seat and all time ran out of the server's time budget (503) about a third of the time on production from 10 to 26 Nov,
+#: while searches filtered to one seat answered 71 times in 72 (measured on production, 25 Nov). So the CLI then searches the
+#: caller's own seat, and says so; --unfiltered asks for every seat. The automatic searches (brief, context, consensus)
+#: choose their own filters and are not changed.
+DEFAULT_FILTER_REASON = ("no seat, src, since or until was given, so this searched your own seat; "
+                         "pass --unfiltered to search every seat")
+NO_OWN_SEAT_REASON = ("no seat, src, since or until was given and this state file cannot say its own seat, so this "
+                      "searched every seat; pass --seat to narrow it")
+
+
+def default_search_since(since: str | None, until: str | None, *, unfiltered: bool = False,
+                         now: datetime | None = None) -> tuple[str | None, dict | None]:
+    """(the since to send, a note or None) for an interactive transcript search. A --since or --until the caller gave,
+    or --unfiltered, is kept as given (no note); `--since all` sends none, with a note; with none of them the search
+    covers the last DEFAULT_SEARCH_WINDOW_DAYS days, and the note says so and how to opt out."""
+    if since is not None and str(since).strip().lower() == "all":
+        return None, {"since": None, "applied": False, "reason": "--since all: every age was searched"}
+    if unfiltered or any(v is not None and str(v).strip() for v in (since, until)):
+        return since, None
+    current = now if now is not None else datetime.now(timezone.utc)
+    start = cards.now_time(current - timedelta(days=DEFAULT_SEARCH_WINDOW_DAYS))
+    return start, {"since": start, "applied": True,
+                   "reason": f"no --since or --until was given, so this searched the last {DEFAULT_SEARCH_WINDOW_DAYS} "
+                             "days; --since all searches every age"}
+
+
+def default_search_filter(state: dict, *, seat: str | None, src: str | None, since: str | None, until: str | None,
+                          unfiltered: bool = False) -> tuple[str | None, dict | None]:
+    """(the seat to send, a note on the default or None) for an interactive transcript search.
+
+    A filter the caller gave, or --unfiltered, is kept as given (no note). With neither, the seat is the label the server
+    stamps for this peer (cards.stamped_seat: the roster label, never a guess); when the state file cannot say it, the
+    search stays unfiltered as before and the note says why."""
+    if unfiltered or any(v is not None and str(v).strip() for v in (seat, src, since, until)):
+        return seat, None
+    own = cards.stamped_seat(state)
+    if own is None or own.startswith("peer-"):
+        return None, {"seat": None, "applied": False, "reason": NO_OWN_SEAT_REASON}
+    return own, {"seat": own, "applied": True, "reason": DEFAULT_FILTER_REASON}
+
+
+def usage_rates(body: dict, *, since_day: str | None = None) -> dict:
+    """Error rates from a `transcript-usage` answer, summed over seats (no per-seat figure): per route, and per UTC day for
+    the interactive route. `since_day` (YYYY-MM-DD) counts only that day and later, e.g. from a deploy, so the rate can
+    be measured again afterwards. A rate is errors over all calls (ok, denied and error), None when there were none."""
+    if since_day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(since_day)):
+        raise node.Refused("--since-day must be a UTC day, YYYY-MM-DD")
+    rows = body.get("rows") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        raise node.Refused("the transcript-usage answer has no rows")
+    interactive = set(body.get("interactive_routes") or ("transcript_search",))
+    routes: dict[str, dict] = {}
+    days: dict[str, dict] = {}
+    for row in rows:
+        if not isinstance(row, dict) or (since_day is not None and str(row.get("day")) < since_day):
+            continue
+        n = sum(int(row.get(k) or 0) for k in ("ok", "denied", "error"))
+        e = int(row.get("error") or 0)
+        acc = routes.setdefault(str(row.get("route")), {"calls": 0, "errors": 0})
+        acc["calls"] += n
+        acc["errors"] += e
+        if row.get("route") in interactive:
+            d = days.setdefault(str(row.get("day")), {"calls": 0, "errors": 0})
+            d["calls"] += n
+            d["errors"] += e
+    rate = lambda a: None if not a["calls"] else round(a["errors"] / a["calls"], 4)  # noqa: E731
+    return {
+        "window_days": body.get("window_days"),
+        "counting_since": body.get("counting_since"),
+        "since_day": since_day,
+        "routes": {r: {**a, "rate": rate(a)} for r, a in sorted(routes.items())},
+        "interactive_by_day": [{"day": d, **a, "rate": rate(a)} for d, a in sorted(days.items())],
+    }
+
+
+def _utc_today():
+    """Today's UTC date; a seam so tests can pin it."""
+    return datetime.now(timezone.utc).date()
+
+
+def usage_days_to_cover(since_day: str, *, days: int | None = None) -> int:
+    """The window `transcript-usage --rates --since-day D` must ask for so that day D is inside it (codex-kxxx-cli
+    e6396a on 19705a5f: without it the server's default 7 UTC days were fetched and the filter dropped the older days
+    with no sign). An explicit `days` that does not reach back to D is refused, not widened; a day after today is
+    refused. A window past the server's retention is still refused by the server (422)."""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(since_day)):
+        raise node.Refused("--since-day must be a UTC day, YYYY-MM-DD")
+    try:
+        start = datetime.strptime(since_day, "%Y-%m-%d").date()
+    except ValueError:
+        raise node.Refused("--since-day must be a UTC day, YYYY-MM-DD") from None
+    today = _utc_today()
+    if start > today:
+        raise node.Refused(f"--since-day {since_day} is after today ({today.isoformat()} UTC)")
+    need = (today - start).days + 1
+    if days is not None and days < need:
+        raise node.Refused(f"--days {days} does not reach back to --since-day {since_day}: it needs at least {need}")
+    return need if days is None else days
 
 
 def _sanitize_multiline(text: str) -> list[str]:
@@ -247,6 +355,15 @@ def format_transcript_search(result: dict) -> str:
     )
     if gate_open is False and result.get("reason"):
         lines.append(f"  gate_reason: {cards.short(result.get('reason'), 160)}")
+    default = result.get("default_filter")
+    if isinstance(default, dict) and default.get("reason"):
+        lines.append(f"  default_filter: {cards.short(default.get('reason'), 200)}")
+    window = result.get("default_window")
+    if isinstance(window, dict) and window.get("reason"):
+        lines.append(f"  default_window: {cards.short(window.get('reason'), 200)}")
+    cov_line = result.get("coverage_line")              # the server's (PR #733): PARTIAL leads it when a budget ran out
+    if isinstance(cov_line, str) and cov_line.strip():
+        lines.append(f"  coverage: {cards.short(cov_line, 400)}")
     if not hits:
         lines.append("  (no matching transcript chunks)")
         return "\n".join(lines)
@@ -622,8 +739,8 @@ def _transport_error_text(exc: BaseException) -> str:
     return _clean_error_text(f"{name}: {detail}" if detail else name, name)
 
 
-def _consensus_call(fn, *args, **kwargs):
-    with node.finishing_by(time.monotonic() + CONSENSUS_CALL_TIMEOUT_S):
+def _consensus_call(fn, *args, limit_s: float = CONSENSUS_CALL_TIMEOUT_S, **kwargs):
+    with node.finishing_by(time.monotonic() + limit_s):
         return fn(*args, **kwargs)
 
 
@@ -882,7 +999,8 @@ def _probe_transcript_index(
     degraded = {"available": False, "namespace": transcript_ns, "since": eff_since, "hits": []}
     try:
         res = _consensus_call(
-            search_transcripts, state_path, state, q=probe_q, k=probe_k, rerank=bool(query),
+            search_transcripts, state_path, state, limit_s=CONSENSUS_SEARCH_TIMEOUT_S, q=probe_q, k=probe_k,
+            rerank=bool(query),
             ns=transcript_ns, seat=seat_filter, since=eff_since, collapse="session",
             purpose=None if query is not None else "consensus",
         )

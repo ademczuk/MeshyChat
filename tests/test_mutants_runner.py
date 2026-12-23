@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -45,6 +46,7 @@ TEST_CALC = '''import os
 import pytest
 
 import calc
+import socket
 
 # Read when the tests are collected: a mutant of numbers.txt breaks the collection without naming calc.py.
 FIVE = int(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "numbers.txt")).read())
@@ -379,7 +381,7 @@ def test_a_run_past_the_timeout_is_caught_and_stopped(world):
     # Interrupted, not killed: pytest ended its session (and with it tests/conftest.py drops the run's database). Not
     # on Windows: the interrupt there is CTRL_BREAK_EVENT, which Python does not turn into KeyboardInterrupt, and its
     # default handler ends pytest at once, with no summary and no session finish (memory-bxxxxx on #216). There a
-    # timeout ends the run, and the runner's record-based drop covers the run's database.
+    # timeout ends the run, and the runner reports the run's database and never drops it.
     if os.name != "nt":
         assert "| 2 passed in " in how, out
     assert code == 0 and time.monotonic() - start < 120, out
@@ -516,7 +518,7 @@ def test_a_path_that_leads_out_of_the_checkout_is_never_written(tmp_path, monkey
     started = []
     monkeypatch.setattr(run_.repo, "add_checkout", add_then_link)
     monkeypatch.setattr(run_.repo, "remove_checkout", unlink_then_remove)
-    monkeypatch.setattr(runner, "run_pytest", lambda *args: started.append(args) or (0, "1 passed", 0.1, [], []))
+    monkeypatch.setattr(runner, "run_pytest", lambda *args: started.append(args) or (0, "1 passed", 0.1, []))
     assert run_.mode("sub/calc.py") in runner.FILE_MODES                    # control: the first guard lets it pass
     done = run_.in_checkout(["test_ok.py"], "sub/calc.py", CALC.replace("a + b", "a - b"))
     assert done == "sub/calc.py leads out of the checkout (a link?); not written", done
@@ -535,7 +537,7 @@ def test_the_control_is_bound_by_its_own_timeout_and_a_mutant_by_timeout(tmp_pat
 
     def fake(children, checkout, tests, scratch, timeout, grace):
         bounds.append((tests, timeout, grace))
-        return 0, "== 1 passed in 9.00s ==", 9.0, [], []
+        return 0, "== 1 passed in 9.00s ==", 9.0, []
 
     monkeypatch.setattr(runner, "run_pytest", fake)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -816,68 +818,305 @@ def test_a_dollar_in_the_temp_folder_moves_no_report(world, tmp_path):
     assert os.listdir(str(literal)) == []                  # the work folder made inside it is gone too
 
 
-def admin_dsn() -> str:
-    return os.environ["MESHY_TEMPLATE_DSN"].strip().rpartition("/")[0] + "/postgres"
+RECORDING_CONFTEST = '''import os
+record = os.environ.get("MESHY_TEST_DB_RECORD")
+if record:
+    with open(record, "a", encoding="utf-8") as f:
+        f.write("meshy_test_4242_0a1b2c\\n")
+'''
 
 
-def run_databases(conn) -> set[str]:
-    return {row[0] for row in conn.execute(r"SELECT datname FROM pg_database WHERE datname LIKE 'meshy\_test\_%'")}
+CAUGHT = ("kills: add subtracts", "calc.py", "return a + b", "return a - b", TESTS)
+SURVIVES = ("misses: double triples", "calc.py", "return x * 2", "return x * 3", TESTS)
+NO_SERVER = "postgresql://nobody@127.0.0.1:1/postgres"
 
 
-def pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:                                # someone else's, or a zombie: not ours to judge
-        return True
-    return True
+def one_mutant(root: str, mutant: tuple, records: bool) -> tuple[str, str]:
+    """(a fixture repository, a lists folder with this one mutant). With records, its conftest records a database name."""
+    repo = make_repo(root, os.path.join(root, "hook-ran"), sentinel(os.path.join(root, "sentinel")))
+    if records:
+        write(os.path.join(repo, "conftest.py"), RECORDING_CONFTEST)
+        git(repo, "commit", "-q", "-am", "a conftest that records a database")
+    lists = os.path.join(root, "lists")
+    os.makedirs(lists)
+    write(os.path.join(lists, "one.py"), "MUTANTS = [%r]\n" % (mutant,))
+    return repo, lists
 
 
-@pytest.mark.skipif(not (os.environ.get("MESHY_TEMPLATE_DSN") or "").strip(), reason="needs a Postgres server")
-def test_a_killed_run_leaves_no_database_of_its_own(tmp_path):
-    """The repository's own tests/conftest.py makes a database for the run before any test module is imported. A
-    mutant of apps/mesh/normalize.py ignores SIGINT and sleeps when imported, so the run outlives its timeout and its
-    grace and is killed, and conftest never drops that database. The runner drops it, by the name conftest recorded,
-    and says so; the database is gone.
+@pytest.mark.parametrize("records, mutant, wanted", [
+    (False, CAUGHT, 0),                                      # CONTROL: nothing recorded
+    (True, CAUGHT, 3),                                       # only a database may be left: not a failed run
+    (True, SURVIVES, 1),                                     # a real failure is still a failure
+])
+def test_a_database_that_may_be_left_has_its_own_exit_code(tmp_path, records, mutant, wanted):
+    """Codex on c18df4a3: nothing tested the whole way from the record to the runner's report and its exit code. Needs no
+    database: the fixture's conftest only writes a name, and no server answers at this address."""
+    root = str(tmp_path)
+    repo, lists = one_mutant(root, mutant, records)
+    code, out = run(root, repo, lists, env=caller_env(root, MESHY_TEMPLATE_DSN=NO_SERVER))
+    assert verdict_of(out, mutant[0])[0] == ("CAUGHT" if mutant is CAUGHT else "SURVIVED"), out
+    assert code == wanted, out
+    assert bool(re.search(r"^LEFTOVER DATABASES .*meshy_test_4242_0a1b2c", out, re.M)) is records, out
+    assert "LEFTOVER (" not in out, "no checkout or process was left: " + out
 
-    So that a runner that fails here leaves nothing either, this check drops what such a runner would leave: a
-    database made while it ran, whose pytest is no longer alive and that nothing is connected to (the server this
-    suite uses listens on this machine, so the pid in the name is this machine's)."""
+
+def test_a_checkout_left_as_well_as_a_database_is_a_failure(tmp_path, monkeypatch, capsys):
+    """Codex on a375be61: no test had both kinds of leftover. The checkouts are really removed; only the answer says not."""
+    runner = load_runner()
+    repo, lists = one_mutant(str(tmp_path), CAUGHT, True)
+    remove = runner.Repo.remove_checkout
+    monkeypatch.setattr(runner.Repo, "remove_checkout", lambda self, dest: remove(self, dest) or "the stand-in says it is left")
+    monkeypatch.setattr(runner, "become_subreaper", lambda: None)
+    monkeypatch.setenv("MESHY_TEMPLATE_DSN", NO_SERVER)
+    monkeypatch.delenv("MESHY_NO_TEST_DB", raising=False)
+    code = runner.main(["--repo", repo, "--lists-dir", lists])
+    out = capsys.readouterr().out
+    assert verdict_of(out, CAUGHT[0])[0] == "CAUGHT", out
+    assert re.search(r"^LEFTOVER \(a checkout.*the stand-in says it is left", out, re.M), out
+    assert re.search(r"^LEFTOVER DATABASES .*meshy_test_4242_0a1b2c", out, re.M), out
+    assert code == 1, out
+
+
+@pytest.mark.parametrize("stopped, code, wanted", [
+    (False, 0, 0), (False, 3, 3), (False, 1, 1), (False, 2, 2),                # CONTROLS: no signal
+    (True, 0, 128 + signal.SIGINT), (True, 3, 128 + signal.SIGINT), (True, 1, 1), (True, 2, 2),
+])
+def test_a_stop_during_the_last_clean_up_is_never_reported_as_success(monkeypatch, stopped, code, wanted):
+    """Codex on a375be61 and f4aef586: a signal that comes then must not be hidden by exit 0 or 3. It is given to the
+    handler the runner really installed, during its real last clean-up, so a handler that ignored it there would fail."""
+    runner = load_runner()
+    remove, before, cleaned = shutil.rmtree, signal.getsignal(signal.SIGINT), []
+
+    def last_clean_up(path, *args, **kwargs):
+        remove(path, *args, **kwargs)
+        cleaned.append(path)
+        handler = signal.getsignal(signal.SIGINT)
+        assert handler == runner._on_signal, "CONTROL: the runner's own handler is still installed"
+        assert runner.STOP["armed"] is False, "CONTROL: this is the last clean-up, which a signal can't interrupt"
+        if stopped:
+            handler(signal.SIGINT, None)
+
+    monkeypatch.setattr(runner, "_main", lambda _args, _work: code)
+    monkeypatch.setattr(runner, "become_subreaper", lambda: None)
+    monkeypatch.setattr(runner.shutil, "rmtree", last_clean_up)
+    assert runner.main([]) == wanted
+    assert len(cleaned) == 1 and signal.getsignal(signal.SIGINT) == before, "cleaned up once, and the handler put back"
+
+
+def test_a_runs_time_ends_when_pytest_does(tmp_path, monkeypatch):
+    """Codex on f4aef586: checking the databases was counted too, so it could hide a kill that came too early."""
+    runner = load_runner()
+    repo, sha = small_repo(str(tmp_path))
+    run_ = a_run(runner, str(tmp_path), repo, sha, 60, 2, 300)
+    monkeypatch.setattr(runner, "left_run_databases", lambda _record: time.sleep(3))
+    start = time.monotonic()
+    done = run_.in_checkout(["test_ok.py"], None, None)
+    total = time.monotonic() - start
+    assert done[0] == 0, done
+    assert 0 < done[2] <= total - 3, "the 3 s report is not part of the run's time: %r of %r s" % (done[2], total)
+
+
+def administrator() -> bool:
+    if os.name == "nt":
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    return os.geteuid() == 0
+
+
+def stop_own_server(server: subprocess.Popen, data: str) -> None:
+    """Stop the server this test started, through its process object only. Its pid can't pass to another process until it
+    has been waited for. pg_ctl reads a pid from a file instead, and that pid may belong to another server by now."""
+    end = time.monotonic() + 90                              # one limit for everything below
+
+    def left(reserved: float) -> float:
+        return max(0.1, end - reserved - time.monotonic())
+
+    if server.poll() is None:
+        if os.name == "nt":
+            server.terminate()                               # its other processes end by themselves once it has gone
+        else:
+            server.send_signal(signal.SIGINT)                # PostgreSQL's fast shutdown
+        try:
+            server.wait(left(50))                            # this keeps 50 s for the forced stop and the folder
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait(left(30))                            # and this keeps 30 s for the folder
+    # On Windows its folder can't go while one of its other processes still has a file in it open.
+    while os.path.lexists(data) and time.monotonic() < end:
+        shutil.rmtree(data, ignore_errors=True)
+        time.sleep(0.2)
+    assert not os.path.lexists(data), "the test's own server was stopped, but its folder is still there"
+
+
+def without_pg_settings(monkeypatch) -> None:
+    """PGHOSTADDR, PGSERVICE and others can send a connection to another server, whatever the DSN says (Codex on
+    a375be61). The runner's environment is made from this one, so they are gone there too."""
+    for name in [n for n in os.environ if n.upper().startswith("PG")]:
+        monkeypatch.delenv(name)
+
+
+def data_directory(dsn: str) -> str:
     import psycopg
+    with psycopg.connect(dsn, connect_timeout=5) as conn:
+        return conn.execute("SHOW data_directory").fetchone()[0]
+
+
+def wait_until_ours(server, dsn: str, data: str, log: str, ask=data_directory) -> None:
+    """Wait until a server answers, and refuse it unless it is the one in this test's own folder."""
+    import psycopg
+    end = time.monotonic() + 60
+    while True:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            said = f.read()[-2000:]
+        assert server.poll() is None, "the server ended: " + said
+        try:
+            where = ask(dsn)
+            break
+        except psycopg.OperationalError as exc:
+            assert time.monotonic() < end, "no answer in 60 s (%s): %s" % (exc, said)
+            time.sleep(0.2)
+    assert os.path.exists(where) and os.path.samefile(where, data), "another server answered: " + where
+
+
+def test_the_tests_own_server_can_not_be_mistaken_for_another(tmp_path, monkeypatch):
+    """Codex on f4aef586: the two guards above could be removed, and the killed-run test could still pass."""
+    ours, other, log = tmp_path / "ours", tmp_path / "other", tmp_path / "log"
+    ours.mkdir()
+    other.mkdir()
+    log.write_text("", encoding="utf-8")
+    hostile = {"PGHOSTADDR": "192.0.2.1", "PGSERVICE": "someone_elses"}
+    for name, value in hostile.items():
+        monkeypatch.setenv(name, value)
+    runner = load_runner()
+    assert hostile.items() <= env_without_git().items() and hostile.items() <= runner.run_env({}).items(), "CONTROL: they would get through"
+    without_pg_settings(monkeypatch)
+    seen, server = [], type("Server", (), {"poll": staticmethod(lambda: None)})
+
+    def ask(where):
+        def answer(_dsn):
+            seen.append([n for n in os.environ if n.upper().startswith("PG")])
+            return str(where)
+        return answer
+
+    wait_until_ours(server, "a dsn", str(ours), str(log), ask(ours))           # CONTROL: its own folder is accepted
+    with pytest.raises(AssertionError, match="another server answered"):
+        wait_until_ours(server, "a dsn", str(ours), str(log), ask(other))
+    assert seen == [[], []], "no PG* setting is left when the server is asked"
+    for env in (env_without_git(), runner.run_env({})):
+        assert not [n for n in env if n.upper().startswith("PG")], "nor in what the runner and its tests get"
+
+
+@pytest.fixture()
+def own_server(tmp_path, monkeypatch):
+    """A Postgres server made for one test and removed with it, as a DSN. Without what it needs, the test is SKIPPED: it
+    leaves a database behind on purpose, so it must never use a server that anyone else uses. The gate's allow-list
+    (tools/ci/local_gate.py) has each reason word for word."""
+    found = os.environ.get("MESHY_PG_BIN") or os.path.dirname(shutil.which("initdb") or "")
+    initdb, postgres = (shutil.which(name, path=found) if found else None for name in ("initdb", "postgres"))
+    if not initdb or not postgres:
+        pytest.skip("no initdb and postgres were found, and this test only uses a server of its own")
+    if administrator():
+        pytest.skip("PostgreSQL refuses to run as root or an administrator, and this test only uses a server of its own")
+    version = subprocess.run([postgres, "--version"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60).stdout
+    major = re.search(r"\) (\d+)", version)
+    assert major, "postgres --version said %r" % version
+    if int(major.group(1)) < 15:
+        pytest.skip("PostgreSQL 15 or later is needed, and this test only uses a server of its own")
+    # Set on purpose: if they were not removed again, nothing below could reach this test's server.
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
+    monkeypatch.setenv("PGSERVICE", "no_such_service")
+    without_pg_settings(monkeypatch)
+    data, log = str(tmp_path / "server"), str(tmp_path / "server.log")
+    made = subprocess.run([initdb, "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8", "--no-locale", "--no-sync"],
+                          capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=300)
+    assert made.returncode == 0, made.stdout + made.stderr
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    with open(os.path.join(data, "postgresql.conf"), "a", encoding="utf-8") as f:
+        f.write("\nlisten_addresses = '127.0.0.1'\nport = %d\nunix_socket_directories = ''\nfsync = off\n" % port)
+    # A console or session of its own, so that a Ctrl+C or Ctrl+Break for anything else can't reach it.
+    apart = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+             else {"start_new_session": True})
+    with open(log, "wb") as out:
+        server = subprocess.Popen([postgres, "-D", data], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **apart)
+    try:
+        dsn = "postgresql://postgres@127.0.0.1:%d/postgres" % port
+        wait_until_ours(server, dsn, data, log)              # before anything is made on it
+        yield dsn
+    finally:
+        stop_own_server(server, data)
+
+
+@pytest.fixture()
+def ctrl_break_reaches_a_group(tmp_path_factory):
+    """On Windows the runner's interrupt is CTRL_BREAK_EVENT to the run's process group, and it gets there only through a
+    console the runner shares with that group. The runner inherits this process's console (run() passes no flags). With
+    none, as on a headless worker, the send fails, the runner ignores the OSError, and the mutant is killed without ever
+    getting the interrupt (Codex on b9792ad2). So it is probed the way the runner does it, before the server is made: a
+    child in a group of its own is sent CTRL_BREAK_EVENT and must end. The break is sent only once the child says it is
+    up: in a gate's console on 3 Dec a break sent at once was lost 6 times out of 6, and skipped this test where it passes. Elsewhere it is SIGINT, which needs no console."""
+    if os.name != "nt":
+        return
+    ready = tmp_path_factory.mktemp("ctrl-break-probe") / "ready"
+    child = subprocess.Popen([sys.executable, "-c", f"import pathlib, time; pathlib.Path({str(ready)!r}).touch(); time.sleep(60)"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    try:
+        try:
+            up_by = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < up_by:
+                time.sleep(0.05)
+            child.send_signal(signal.CTRL_BREAK_EVENT)
+            child.wait(timeout=15)
+            reached = True
+        except (OSError, subprocess.TimeoutExpired):
+            reached = False
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=30)
+    if not reached:
+        pytest.skip("there is no console to carry the runner's CTRL_BREAK, and this test checks that interrupt")
+
+
+def test_a_killed_runs_database_is_reported_and_never_dropped(tmp_path, ctrl_break_reaches_a_group, own_server):
+    """The repository's own tests/conftest.py makes a database for the run before any test module is imported. A
+    mutant of apps/mesh/normalize.py only notes the runner's interrupt and goes on, so the run outlives its timeout and
+    its grace and is killed, and conftest never drops that database. The runner names it as a LEFTOVER, exits 3 and
+    leaves it. It is on a server made for this test, and goes away with it."""
+    import psycopg
+    loaded, interrupted = str(tmp_path / "loaded"), str(tmp_path / "interrupted")
+    # The runner's interrupt is SIGINT, or CTRL_BREAK on Windows, which Python calls SIGBREAK. The short sleeps let the
+    # handler run there. The files prove that this code was reached and got the interrupt (Codex on a375be61).
+    deaf = ("MAX_DST_LEN = 512\nimport signal as _signal\nimport time as _time\n"
+            "def _deaf(*_args):\n    open(%r, 'w').close()\n"
+            "_signal.signal(getattr(_signal, 'SIGBREAK', _signal.SIGINT), _deaf)\n"
+            "open(%r, 'w').close()\n"
+            "while True:\n    _time.sleep(0.2)\n" % (interrupted, loaded))
     lists = str(tmp_path / "lists")
     os.makedirs(lists)
-    deaf = ("MAX_DST_LEN = 512; __import__('signal').signal(__import__('signal').SIGINT, __import__('signal').SIG_IGN);"
-            " __import__('time').sleep(600)")
     write(os.path.join(lists, "deaf.py"), "MUTANTS = [%r]\n" % (
         ("deaf: normalize ignores the interrupt", "apps/mesh/normalize.py", "MAX_DST_LEN = 512", deaf,
          ["tests/test_mesh_normalize.py"]),))
-    env = env_without_git(MESHY_TEMPLATE_DSN=os.environ["MESHY_TEMPLATE_DSN"])
-    with psycopg.connect(admin_dsn(), autocommit=True) as conn:
-        before = run_databases(conn)
-    left_behind = []
-    try:
-        # The control (the unmutated tests/test_mesh_normalize.py) gets a bound of its own: under the gate's load it
-        # took longer than the 5 s meant for the deaf mutant (kxxx, 10 Oct), and a control past its bound refuses.
-        code, out = run(str(tmp_path), ROOT, lists, "--rev", "HEAD", "--timeout", "10", "--grace", "2",
-                        "--control-timeout", "300", env=env)
-    finally:
-        with psycopg.connect(admin_dsn(), autocommit=True) as conn:
-            for name in sorted(run_databases(conn) - before):
-                in_use = conn.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = %s", (name,)).fetchone()[0]
-                if not pid_alive(int(name.split("_")[2])) and not in_use:
-                    conn.execute('DROP DATABASE IF EXISTS "%s"' % name)
-                    left_behind.append(name)
-    found = re.search(r"; dropped the database the run left: (meshy_test_\d+_[0-9a-f]{6})", out)
+    # The control (the unmutated tests/test_mesh_normalize.py) gets a bound of its own: under the gate's load it
+    # took longer than the 5 s meant for the deaf mutant (kxxx, 10 Oct), and a control past its bound refuses.
+    # --timeout 90: this server has no template, so conftest first applies every migration (about 15 s when idle). A
+    # shorter one could end the run before the mutant is loaded, and then the files above would be missing.
+    code, out = run(str(tmp_path), ROOT, lists, "--rev", "HEAD", "--timeout", "90", "--grace", "2",
+                    "--control-timeout", "300", env=env_without_git(MESHY_TEMPLATE_DSN=own_server))
     how = verdict_of(out, "deaf: normalize ignores the interrupt")[1]
-    assert found and how.startswith("timed out after 10s"), out
-    assert int(re.search(r"\((\d+)s\)", how).group(1)) < 30, out    # killed after --grace 2, not the default 30
-    # --timeout 10, not 5: the mutant must start pytest and let conftest create its database before the timeout;
-    # on HQB that takes about 4 s idle (dxxxxx), and the gate box is loaded (kxxx's refusal of b750c1f9).
-    assert code == 0 and "LEFTOVER" not in out, out
-    assert left_behind == [], "the runner left the database(s) %s of the run it killed" % left_behind
-    with psycopg.connect(admin_dsn(), autocommit=True) as conn:
-        assert conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (found.group(1),)).fetchone() is None
+    assert how.startswith("timed out after 90s"), out
+    assert os.path.exists(loaded), "the run ended before the mutant was loaded: " + out
+    assert os.path.exists(interrupted), "the mutant never got the runner's interrupt: " + out
+    took = int(re.search(r"\((\d+)s\)", how).group(1))
+    assert 92 <= took < 105, "it outlived --grace 2 and was killed then, not after the default 30 s: " + out
+    assert code == 3 and re.search(r"^LEFTOVER DATABASES ", out, re.M) and "LEFTOVER (" not in out, out
+    named = set(re.findall(r"the run's database (meshy_test_\d+_[0-9a-f]{6}): its name or its oid is still there", out))
+    with psycopg.connect(own_server, autocommit=True) as conn:
+        there = {row[0] for row in conn.execute(r"SELECT datname FROM pg_database WHERE datname LIKE 'meshy\_test\_%'")}
+    assert len(there) == 1, "the control's run dropped its own database, and the killed run's is still there: %s" % there
+    assert named == there, out
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")

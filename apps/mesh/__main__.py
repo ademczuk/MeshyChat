@@ -9,7 +9,7 @@
     python -m apps.mesh drift                   # the four spellings, as numbers
     python -m apps.mesh usage [--days 7]        # per-route calls and peers (divergence 018)
     python -m apps.mesh usage --prune           # apply the 90-day retention first
-    python -m apps.mesh transcript-usage [--days 7]  # per-seat transcript searches (TKT-4629)
+    python -m apps.mesh transcript-usage [--days 7]  # per-seat transcript searches (TKT-4236)
     python -m apps.mesh echo-report [--days 1]  # repeats of another seat's message without credit (085)
     python -m apps.mesh drift-report [--days 30] # per-seat daily series and their change points (086)
     python -m apps.mesh mentions-audit stale [--since ISO]      # hash:/path: edges the extractor no longer writes (089)
@@ -84,7 +84,7 @@ def main(argv=None) -> int:
                     help=f"first delete rows older than {usage.RETENTION_DAYS} days "
                          "(the retention policy in sql_meshychat/005)")
 
-    tu = sub.add_parser("transcript-usage", help="per-seat transcript searches, last N days (TKT-4629)")
+    tu = sub.add_parser("transcript-usage", help="per-seat transcript searches, last N days (TKT-4236)")
     tu.add_argument("--days", type=int, default=usage.WINDOW_DAYS)
 
     er = sub.add_parser("echo-report", help="advisory: a seat repeating another's message without credit (085)")

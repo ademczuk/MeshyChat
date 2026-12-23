@@ -23,6 +23,7 @@ from apps.calls import chain_head, frame_audit, frame_retention, heartbeat
 from apps.calls import janitor as call_janitor
 from apps.calls import nonce_ledger
 from apps.calls import retention as call_retention
+from apps.jobs import step as job_step
 from apps.jobs import sweeps
 from apps.mesh import projection as mesh_projection
 from apps.meshsem import ctxjob as mesh_ctx
@@ -52,8 +53,18 @@ class Job:
     #: (the files janitor's object deletes): statement_timeout cannot bound that part, so
     #: in the shared pass a slow store would hold every other job behind it.
     own_lane: bool = False
+    #: The step names that a failure of this job may report: fixed words in the source. The runner stores no other
+    #: (runner.step_suffix), so a job can't put a value, an id or other data there. None by default.
+    steps: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
+        # Exactly a frozenset of exactly strs. A set could change after this check, and a subclass could compare as one
+        # name and print another.
+        if type(self.steps) is not frozenset:
+            raise ValueError(f"{self.name}: steps must be a frozenset")
+        for step in self.steps:
+            if type(step) is not str or not job_step.NAME.fullmatch(step):
+                raise ValueError(f"{self.name}: a step name must be 1 to 40 lowercase letters or underscores")
         if self.max_batch <= 0:
             raise ValueError(
                 f"{self.name}: max_batch must be > 0. A job with no declared cost bound "
@@ -194,6 +205,7 @@ JOBS: tuple[Job, ...] = (
         jitter_frac=0.2,
         max_batch=mesh_ctx.MAX_MANIFESTS,
         run=mesh_ctx.run_catch_up_job,
+        steps=mesh_ctx.STEPS,
         doc="Index committed shared/transcript-context manifests into mesh_ctx_chunks and mesh_ctx_vectors.",
     ),
     Job(

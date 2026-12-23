@@ -108,9 +108,14 @@ The 95th percentile of the middle stage is the session finishing its current tur
 ## Run the tests
 
 ```bash
-python apps/core/sqlmigrate.py --dsn postgresql://USER@HOST:5432/meshy_test
-MESHY_TEMPLATE_DSN=postgresql://USER@HOST:5432/postgres python -m pytest tests/ -q
+python apps/core/sqlmigrate.py --dsn postgresql://meshychat_owner@HOST:5432/meshy_test
+MESHY_TEMPLATE_DSN=postgresql://meshychat_owner@HOST:5432/postgres python -m pytest tests/ -q
 ```
+
+The user is the role `meshychat_owner` in both commands, and it must be a superuser (the CI workflow and the Docker
+quick start create it as the server's first user): three tests check the connection's role by that name, and two
+migrations lock a row of `pg_class`. Run the suite in a git clone, not in an unpacked archive: six tests run git on
+the tree.
 
 `MESHY_TEMPLATE_DSN` is required for every run: the test suite creates its own database on that server and drops
 it at the end, and refuses to run without it. The CI workflow (`.github/workflows/fast-checks.yml`) runs a fast

@@ -32,6 +32,7 @@ REQUIRED = [
     ("/v1/auth/challenge", "auth-challenge"),
     ("/v1/auth/sign-in", "auth-sign-in"),
     ("/v1/auth/refresh", "auth-refresh"),
+    ("/v1/auth/dpop-nonce", "auth-dpop-nonce"),
     # The mint path (the project's design log (not part of this release) 016): without these five no node can be created.
     ("/v1/auth/owner/challenge", "auth-owner-challenge"),
     ("/v1/auth/owner/sign-in", "auth-owner-sign-in"),

@@ -61,6 +61,7 @@ def test_a_published_state_without_a_ttl_goes_stale_and_a_lapsed_ttl_is_stale():
 #: its thread goes in queries.DAEMON_THREADS, or the reason it is a session's own send is written down.
 DAEMON_SENDERS = {
     "tools/postbox/codex_wake_alert.py": "daemon: its thread 'wake-alerts' is in DAEMON_THREADS",
+    "tools/postbox/context_worker.py": "daemon: its thread 'context-secret-hold' is in DAEMON_THREADS",
     "tools/postbox/postbox.py": "session: `send drain` delivers a send the session queued itself",
 }
 
@@ -76,3 +77,7 @@ def test_every_daemon_sender_is_accounted_for():
     assert "wake-alerts" in queries.DAEMON_THREADS
     src = (ROOT / "tools/postbox/codex_wake_alert.py").read_text(encoding="utf-8")
     assert 'ap.add_argument("--thread", default="wake-alerts")' in src
+    # the transcript uploader's alert about a held secret (#766): sent with the seat's own state file, by no session
+    assert "context-secret-hold" in queries.DAEMON_THREADS
+    src = (ROOT / "tools/postbox/context_worker.py").read_text(encoding="utf-8")
+    assert 'SECRET_ALERT_THREAD = "context-secret-hold"' in src and '"--thread", SECRET_ALERT_THREAD,' in src

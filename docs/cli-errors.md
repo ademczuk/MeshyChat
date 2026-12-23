@@ -49,3 +49,10 @@ As before, a server-signed response whose author signature cannot be verified
 is printed with `signature_verified: false` and `status_verified: false` and
 exits 0. This also applies when attachment metadata differs from the author's
 signed value. Callers must inspect those verification fields before trusting it.
+
+## A wrong option or route
+
+The exit status is 2 and the text goes to stderr, as argparse's. The route the option was typed on answers: what is
+wrong, the nearest right name, every option the route takes, and one example with all required options
+(`tools/meshy_node/usage_errors.py`, built from the parser). Values typed without an option are counted, never repeated.
+The words `unrecognized arguments` and `invalid choice` stay: the mail plugin knows an older client by them.

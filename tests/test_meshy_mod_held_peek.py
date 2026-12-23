@@ -55,3 +55,26 @@ def test_the_old_call_from_that_folder_does_run_it(tmp_path):
     folder, mark = download_with_json_py(tmp_path)
     peek(["-B"], folder, tmp_path / "seat.log")
     assert mark.exists(), "the control did not fire, so the test above proves nothing"
+
+
+def test_the_peek_passes_on_the_role_of_a_held_row(tmp_path):
+    """The Stop guard words a held row as "message" or "cc message" by its role, and HELD_PY is where the role
+    leaves the bank (#726: the role was added to this line; nothing started from a real bank to check it). A
+    checkpoint with one hop-held message addressed to the seat and one held cc copy."""
+    log = tmp_path / "seat.log"
+    log.write_text("", encoding="utf-8")
+    rows = [{"token": '["message","msg/1-pxx-aaaaaa",1]', "held_at": "2026-12-09T10:00:00Z", "requires_ack": False,
+             "reason": "hop_limit:ab12cd34.0011aabb",
+             "routing": {"event": "message", "key": "msg/1-pxx-aaaaaa", "version": 1, "role": "to", "from": "pxx"}},
+            {"token": '["message","msg/2-pxx-bbbbbb",1]', "held_at": "2026-12-09T10:01:00Z", "requires_ack": False,
+             "routing": {"event": "message", "key": "msg/2-pxx-bbbbbb", "version": 1, "role": "cc", "from": "pxx"}}]
+    bank = Path(str(log) + ".channel.offset.bank.json")
+    bank.write_text(json.dumps({"schema_version": 2, "identity": "seat-prod", "consumer": "claude-channel", "offset": 0,
+                                "delivered": [], "held": rows}), encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(bank, 0o600)
+    r = peek(["-I", "-B"], tmp_path, log)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["error"] is None
+    assert [(h["key"], h["role"]) for h in out["held"]] == [("msg/1-pxx-aaaaaa", "to"), ("msg/2-pxx-bbbbbb", "cc")]

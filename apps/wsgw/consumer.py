@@ -77,7 +77,7 @@ from dataclasses import dataclass, field
 
 from channels.generic.websocket import AsyncWebsocketConsumer
 
-from apps.core import metrics, peer_limit
+from apps.core import listener_binding, metrics, peer_limit
 from apps.core.env import lookup
 
 from . import auth, db, envelope, revocation, target_frames
@@ -290,6 +290,16 @@ class MeshyWebSocketConsumer(AsyncWebsocketConsumer):
             return
         self.peer_id = verified.peer_id
 
+        # 2b. A peer bound to one listener (apps/core/listener_binding.py) has no WebSocket at
+        # all, on any listener: refused before any DB read, DPoP jti spend, accept,
+        # registration or presence. Fail closed until a bound reader is shown to need one.
+        from django.conf import settings  # read per upgrade, as production_config reads it
+        if listener_binding.is_bound(getattr(settings, "MESHY_LISTENER_BINDINGS", None) or {},
+                                     verified.peer_id):
+            log.warning("WS upgrade rejected: peer %s is bound to one listener", verified.peer_id)
+            await self.close(code=CLOSE_FORBIDDEN)
+            return
+
         # 3. peers.status = 'active'.
         if self.config.check_peer_active:
             try:
@@ -319,7 +329,7 @@ class MeshyWebSocketConsumer(AsyncWebsocketConsumer):
             )
             ok, reason, jti = auth.verify_ws_dpop_proof(entries, verified.cnf, token, path)
             if not ok:
-                log.warning("WS upgrade rejected: DPoP %s", reason)
+                log.warning("WS upgrade rejected: DPoP %s (peer %s)", reason, verified.peer_id)
                 await self.close(code=CLOSE_UNAUTHORIZED)
                 return
             wire = auth.extract_dpop_wire(entries) or ""

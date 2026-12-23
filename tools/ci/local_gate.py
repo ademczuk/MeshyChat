@@ -46,6 +46,13 @@ match) is never run in place of the committed source (suite_env), it runs
     python -m pytest tests/ tools/ -q -p no:cacheprovider --junitxml=OUT/junit.xml > OUT/suite.txt
                                                    (pytest's exit code -> OUT/suite.exit)
 
+With --workers N (N > 1) the RUN gets pytest-xdist's "-n N" and the collect-only list stays
+serial, so the collected-count check compares the parallel run with the list a serial gate
+checks against. The verdict line then says "(workers: N)". N = 1, the default, is the gate as it
+always ran: nothing added. A missing pytest-xdist is a REFUSAL, not a serial fallback. Measured
+on HQB, 2 Dec 2026, main 39b0776c: 14,238 collected and 14,238 in the -n 8 report, LOCAL GATE
+PASS in 16 min 47 s against 1 h 40 min for the serial gate on the same main.
+
 and decides from those FILES, not from anything it remembers: pytest's exit code must be 0;
 pytest's own summary line (the last "N passed ... in Xs" line of suite.txt) must name no
 failure or error, and its passed count must equal the report's; and tools/ci/junit_gate.py
@@ -65,6 +72,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib.util
 import os
 import re
 import subprocess
@@ -177,6 +185,20 @@ ALLOWED_SKIPS = [
      "^POSIX links$"),
     (r"tests\.test_mutants_runner::test_the_runner_is_a_child_subreaper_on_linux",
      "^PR_SET_CHILD_SUBREAPER is Linux's$"),
+    # kxxx/conftest-run-identity (#696): the killed-run test leaves a database behind on purpose, so it runs only on a
+    # server it makes itself. It is skipped without the tools for that, as root or an administrator (PostgreSQL refuses),
+    # and below PostgreSQL 15 (no chosen oid). Its other parts are tested without a server. On HQB it should RUN: the
+    # gate gets MESHY_PG_BIN and isn't elevated. Pinned to that one test and its three whole reasons.
+    (r"tests\.test_mutants_runner::test_a_killed_runs_database_is_reported_and_never_dropped",
+     "^no initdb and postgres were found, and this test only uses a server of its own$"),
+    (r"tests\.test_mutants_runner::test_a_killed_runs_database_is_reported_and_never_dropped",
+     "^PostgreSQL refuses to run as root or an administrator, and this test only uses a server of its own$"),
+    (r"tests\.test_mutants_runner::test_a_killed_runs_database_is_reported_and_never_dropped",
+     "^PostgreSQL 15 or later is needed, and this test only uses a server of its own$"),
+    # Codex on b9792ad2: on Windows the runner's CTRL_BREAK needs a console it shares with the run, and a headless
+    # worker has none. Probed before the server is made. On HQB it should RUN (the gate has a console).
+    (r"tests\.test_mutants_runner::test_a_killed_runs_database_is_reported_and_never_dropped",
+     "^there is no console to carry the runner's CTRL_BREAK, and this test checks that interrupt$"),
     # pxx/card-recent-session-start (#236 part 1, #263): the SessionStart briefing's child runs in its own POSIX
     # session and the hook kills its whole process group, so a descendant that holds stdout dies with it. On Windows,
     # where the gate runs (kxxx's gate 60af8de7), the hook kills the child alone, and `card recent` starts no process
@@ -635,8 +657,33 @@ def fast_gate(repo: Path, commit: str, base: str, out: Path | None, pg_bin: str 
     return 0, f"LOCAL GATE PASS (fast) {sha}: {detail} (files: {out})"
 
 
+def worker_args(workers: int) -> tuple[list[str], str | None]:
+    """The pytest arguments for WORKERS processes, and why they cannot run (None when they can).
+
+    One worker is the gate as it always ran: nothing is added. More go to the RUN only, as
+    pytest-xdist's "-n N"; the caller keeps the collect-only list serial. pytest-xdist must be
+    importable by THIS interpreter, the one that runs pytest; if it is not, the gate refuses
+    instead of quietly running serially under a parallel verdict."""
+    if workers == 1:
+        return [], None
+    if importlib.util.find_spec("xdist") is None:
+        return [], (f"--workers {workers} needs pytest-xdist in {sys.executable}, "
+                    "and it is not installed (requirements-dev.txt)")
+    return ["-n", str(workers)], None
+
+
+def _workers(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more, got {n}")
+    return n
+
+
 def gate(repo: Path, commit: str, out: Path | None, pg_bin: str | None,
-         template_dsn: str | None = None) -> tuple[int, str]:
+         template_dsn: str | None = None, workers: int = 1) -> tuple[int, str]:
     repo = repo.resolve()
     try:
         sha = _git(repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}")
@@ -656,6 +703,9 @@ def gate(repo: Path, commit: str, out: Path | None, pg_bin: str | None,
     problems = tree_problems(repo, sha) + no_db_list(repo, required=False)[2]
     if not problems:
         problems = mutant_list_problems(repo, sha)          # on a clean tree only: the lists are read from it
+    xdist_args, why = worker_args(workers)
+    if why:
+        problems.append(why)
     if problems:
         return 1, f"LOCAL GATE REFUSED {sha}: " + "; ".join(problems)
     out.mkdir(parents=True, exist_ok=True)
@@ -663,17 +713,18 @@ def gate(repo: Path, commit: str, out: Path | None, pg_bin: str | None,
     # Only the paths the gated tree has: pytest refuses a run naming a missing directory (exit 4).
     paths = [p for p in TEST_PATHS if (repo / p).is_dir()]
     py = [sys.executable, "-m", "pytest", *paths, "-q", "-p", "no:cacheprovider"]
-    _run(py + ["--collect-only"], repo, env, out / "collect.txt")
-    code = _run(py + [f"--junitxml={out / 'junit.xml'}"], repo, env, out / "suite.txt")
+    _run(py + ["--collect-only"], repo, env, out / "collect.txt")          # serial, whatever --workers says
+    code = _run(py + [*xdist_args, f"--junitxml={out / 'junit.xml'}"], repo, env, out / "suite.txt")
     (out / "suite.exit").write_text(f"{code}\n", encoding="utf-8")
     problems, summary = decide(out)
     problems += [f"after the run: {p}" for p in tree_problems(repo, sha)]
+    shown = f" (workers: {workers})" if workers > 1 else ""
     if problems:
         head = f"LOCAL GATE REFUSED {sha}: "
         if summary:
             head += f"{summary}; "
-        return 1, head + "; ".join(problems[:20]) + f" (files: {out})"
-    return 0, f"LOCAL GATE PASS {sha}: {summary} (files: {out})"
+        return 1, head + "; ".join(problems[:20]) + f"{shown} (files: {out})"
+    return 0, f"LOCAL GATE PASS {sha}: {summary}{shown} (files: {out})"
 
 
 def main(argv=None) -> int:
@@ -696,6 +747,10 @@ def main(argv=None) -> int:
                          "part B the PR's own and naming test files with Postgres (needs --base)")
     ap.add_argument("--base", default=None,
                     help="with --fast: the main commit the PR is measured against")
+    ap.add_argument("--workers", type=_workers, default=1,
+                    help="pytest-xdist workers for the run (default 1: one process, the gate as it "
+                         "always ran; the collect-only list stays serial; needs pytest-xdist; "
+                         "the full gate only, not --fast)")
     ap.add_argument("--require-conformance-bin", action="store_true",
                     help="REFUSE unless MESHY_BISCUIT_CONFORMANCE_BIN names an existing file: "
                          "the certification host runs the biscuit conformance tool")
@@ -720,6 +775,9 @@ def main(argv=None) -> int:
                 sha = a.commit
             print(f"LOCAL GATE REFUSED {sha}: {why}")
             return 1
+    if a.fast and a.workers != 1:
+        print(f"LOCAL GATE REFUSED (fast) {a.commit}: --workers applies to the full gate only")
+        return 1
     if a.fast:
         if not a.base:
             print(f"LOCAL GATE REFUSED (fast) {a.commit}: --fast needs --base")
@@ -728,7 +786,7 @@ def main(argv=None) -> int:
                                a.pg_bin or os.environ.get("MESHY_PG_BIN"), template_dsn)
     else:
         code, line = gate(a.repo, a.commit, a.out, a.pg_bin or os.environ.get("MESHY_PG_BIN"),
-                          template_dsn)
+                          template_dsn, a.workers)
     out_dir = re.search(r"\(files: (.+)\)$", line)
     if out_dir:
         try:

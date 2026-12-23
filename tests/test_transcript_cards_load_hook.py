@@ -1011,13 +1011,17 @@ def test_a_stdin_nobody_closes_cannot_hold_the_hook(seat, monkeypatch):
             closed.append(1)
             os.close(w)
 
-    closer = threading.Timer(6, close_writer)
+    # The safety net only: a hook with no stdin bound would wait here until this timer closes the writer. It is far
+    # above any load-induced delay, so it decides nothing on a healthy hook (#693: a 4 s wall-clock bound did).
+    closer = threading.Timer(60, close_writer)
     closer.start()
     try:
         out = io.StringIO()
-        t0 = time.monotonic()
         assert lh.main(seat.argv("SessionEnd"), stdin=stdin, stdout=out) == 0
-        assert time.monotonic() - t0 < 4
+        # Returned while its stdin read is still blocked and the writer still open: so the stdin bound let it go,
+        # not end of input. No wall clock: a loaded runner can slow main, it cannot make these two true by itself.
+        assert not closed
+        assert [t for t in threading.enumerate() if t.name == "card-load-stdin" and t.is_alive()]
         assert out.getvalue() == "card load: started\n" and len(seat.loads()) == 1
     finally:
         closer.cancel()

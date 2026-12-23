@@ -10,7 +10,7 @@ this slice nothing reads it: the DB-grant decision is unchanged.
 The table (design 3.4 at 0b6767f, eleven production sites; twelve and thirteen from the
 review round, on main at 228a6ab with divergence 037's summaries; fourteen and fifteen from
 divergence 053, redaction; sixteen and seventeen from divergence 059, edit; eighteen and
-nineteen from POST /v1/mesh/hints):
+nineteen from POST /v1/mesh/hints; twenty from divergence 114, safe search):
 
    1  handlers.handle_grant              NAMESPACE_WIDE
    2  handlers.handle_write              Key(key)
@@ -40,6 +40,8 @@ nineteen from POST /v1/mesh/hints):
       message frame asks, for the row's own key, never namespace-wide (divergence 059)
   18  meshsem.send_hints._may_read  NAMESPACE_WIDE: pre-send hints' read gate on the card and context namespaces
   19  meshsem.views.hints  NAMESPACE_WIDE: POST /v1/mesh/hints's read gate on shared/mesh-chat, site 8's question
+  20  meshsem.safesearch.handle  NAMESPACE_WIDE: POST /v1/mesh/safe-search's mail-scope read gate on shared/mesh-chat,
+      site 8's question (divergence 114)
 
 TWO INSTRUMENTS, because one could miss what the other sees:
   * static: an AST census of every production file that follows every binding of the
@@ -48,7 +50,7 @@ TWO INSTRUMENTS, because one could miss what the other sees:
     binds it: `handlers.check_permission`, `from apps.memoryskills.handlers import
     check_permission as cp`), and flags the name used as a value or as a string. It follows
     027's body gate the same way. It must find exactly the table's sites; its positive
-    controls are that it finds the table's nineteen on the tree it runs on, that it finds
+    controls are that it finds the table's sites on the tree it runs on, that it finds
     each import form in a planted source, and that every binding the RUNNING code has
     (found by identity over every loaded production module) is one it follows;
   * dynamic: each site DRIVEN with a fixture while a spy (patched into every module that
@@ -131,6 +133,7 @@ SITES = {
     17: ("apps/wsgw/mesh_notify.py", "resolve_edit_recipients", "Key(ed.nudge.key)"),
     18: ("apps/meshsem/send_hints.py", "_may_read", "NAMESPACE_WIDE"),
     19: ("apps/meshsem/views.py", "hints", "NAMESPACE_WIDE"),
+    20: ("apps/meshsem/safesearch.py", "handle", "NAMESPACE_WIDE"),
 }
 SITE_OF = {(path, qual): n for n, (path, qual, _expr) in SITES.items()}
 
@@ -454,15 +457,15 @@ def _cp(found: list) -> list:
     return [f for f in found if getattr(f, "target", CP_ID) == CP_ID]
 
 
-def test_the_census_finds_exactly_the_tables_nineteen_sites():
+def test_the_census_finds_exactly_the_tables_sites():
     """The positive control the rest of the file stands on: on the tree it runs on, the
-    census finds nineteen CALL sites, they are the table's (file, enclosing function), and
+    census finds the table's CALL sites (twenty), they are the table's (file, enclosing function), and
     neither the function nor 027's gate is ever used as a value, a string or a star
     import."""
     got = census()
     calls = [f for f in _cp(got) if f.kind == "CALL"]
     other = [f for f in got if f.kind != "CALL"]
-    assert len(calls) == 19, [(f.path, f.qualname, f.line) for f in calls]
+    assert len(calls) == len(SITES) == 20, [(f.path, f.qualname, f.line) for f in calls]
     assert {(f.path, f.qualname) for f in calls} == set(SITE_OF), \
         sorted({(f.path, f.qualname) for f in calls} ^ set(SITE_OF))
     assert not other, [(f.kind, f.path, f.qualname, f.line) for f in other]
@@ -614,7 +617,7 @@ def test_the_census_follows_every_import_form_it_claims_to():
 
 
 def test_every_site_passes_the_tables_resource_statically():
-    """Each of the nineteen passes `resource=` as a keyword, with the table's expression, and
+    """Each of the twenty passes `resource=` as a keyword, with the table's expression, and
     exactly the four positional arguments the decision reads. RED before the change: no
     site passes `resource` at all."""
     calls = [f for f in _cp(census()) if f.kind == "CALL"]
@@ -624,7 +627,7 @@ def test_every_site_passes_the_tables_resource_statically():
         expected = SITES[n][2] if n else "<not in the table>"
         if f.resource != expected or f.positional != 4:
             wrong[n or (f.path, f.qualname)] = (f.resource, f.positional, expected)
-    assert len(calls) == 19 and not wrong, wrong
+    assert len(calls) == len(SITES) and not wrong, wrong
 
 
 def test_every_caller_of_027s_gate_passes_the_rows_key_or_the_pages_keys():
@@ -903,7 +906,7 @@ def spy(monkeypatch):
     for name in ("apps.memoryskills", "apps.memoryskills.handlers", "apps.memoryskills.redact",
                  "apps.memoryskills.edit", "apps.mesh.views", "apps.meshsem.views", "apps.meshsem.send_hints",
                  "apps.meshsem.search", "apps.wsgw.mesh_notify",
-                 "apps.wsgw.revocation", "apps.mesh.wait", "apps.meshsum.views"):
+                 "apps.wsgw.revocation", "apps.mesh.wait", "apps.meshsum.views", "apps.meshsem.safesearch"):
         importlib.import_module(name)
     from apps.memoryskills import permissions as perm
     real = perm.check_permission
@@ -1489,8 +1492,45 @@ def test_sites_18_and_19_the_pre_send_hints_gates_are_namespace_wide(
         views._HINTS_BOUND.forget()
 
 
+def test_site_20_the_safe_search_mail_gate_is_namespace_wide(owner, spy, monkeypatch, tmp_path):
+    """POST /v1/mesh/safe-search with scope mail (divergence 114): after the allow entry, the asker's mesh-chat read
+    permission is site 20, NAMESPACE_WIDE, site 8's question. Controls: a listed seat with no mesh-chat read is refused
+    403 by site 20 alone; a listed reader passes site 20 and is stopped just after it (free memory unreadable, 503),
+    so nothing else is reached. A transcript-scope request asks no check_permission."""
+    from apps.memoryskills import handlers as memory_handlers
+    from apps.meshsem import safesearch
+
+    reader = _peer(owner, "s-reader")
+    stranger = _peer(owner, "s-stranger")
+    _mesh_grant(owner, reader)
+    allow = [{"peer_id": str(p["peer_id"]), "label": p["label"], "runtime": "claude", "scopes": ["mail", "transcript"]}
+             for p in (reader, stranger)]
+    exclude = tmp_path / "exclude.json"
+    exclude.write_text(json.dumps({"keys": [], "threads": []}))
+    monkeypatch.setattr(safesearch, "read_free_memory", lambda: None)
+    before = memory_handlers.roster_labels()
+    memory_handlers.set_roster_labels({**before, **{str(p["peer_id"]): p["label"] for p in (reader, stranger)}})
+    client = Client()
+    try:
+        with override_settings(MESHY_SAFE_SEARCH=True, MESHY_SAFE_SEARCH_ALLOW=json.dumps(allow),
+                               MESHY_SAFE_SEARCH_AUDIT_KEY="ab" * 32, MESHY_SAFE_SEARCH_EXCLUDE_FILE=str(exclude)):
+            for who, scope, status, seen in ((stranger, "mail", 403, [(20, WIDE)]),
+                                             (reader, "mail", 503, [(20, WIDE)]),
+                                             (stranger, "transcript", 503, [])):
+                spy.clear()
+                r = client.post("/v1/mesh/safe-search", data=json.dumps({"q": "anything", "scope": scope}),
+                                content_type="application/json", **_auth(who["peer_id"]))
+                assert r.status_code == status, (who["label"], scope, r.status_code, r.content[:300])
+                # 503: past the gate, stopped at the free-memory read; 403: the gate's own refusal, not the allow list's
+                expected = "E_SAFE_SEARCH_MEMORY_UNKNOWN" if status == 503 else "E_PERMISSION_DENIED"
+                assert r.json()["error"] == expected, r.content[:300]
+                _assert_seen(spy, seen)
+    finally:
+        memory_handlers.set_roster_labels(before)
+
+
 def test_every_site_in_the_table_is_driven_by_a_test_here():
-    """The dynamic half's completeness, statically: each of the nineteen sites is named by a
+    """The dynamic half's completeness, statically: each of the twenty sites is named by a
     drive in this file, so a site added to the table without a drive fails here."""
     source = Path(__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)

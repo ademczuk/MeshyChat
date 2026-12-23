@@ -20,16 +20,18 @@ from tests.test_ctx_vector_store import (  # noqa: F401  (fixtures)
     NEEDLE, NOW, OLD, _add, _aggregate_fallback, _away, owner, world)
 
 PROBE_SQL = "WITH ORDINALITY AS p(seat, start_"
+#: The one statement per sharded request that orders the seats of a month by their newest turn: not a match probe.
+RECENCY_SQL = "WITH ORDINALITY AS r(seat, month_start"
 
 
 class _CountingConn:
     """The owner connection, with every probe statement's shard count recorded."""
 
     def __init__(self, conn):
-        self.conn, self.probes = conn, []
+        self.conn, self.probes, self.recency = conn, [], []
 
     def cursor(self, *a, **kw):
-        real, probes = self.conn.cursor(*a, **kw), self.probes
+        real, probes, recency = self.conn.cursor(*a, **kw), self.probes, self.recency
 
         class _Cur:
             def __enter__(self):
@@ -42,6 +44,8 @@ class _CountingConn:
             def execute(self, sql, params=None):
                 if PROBE_SQL in sql:
                     probes.append(len(params[0]))
+                if RECENCY_SQL in sql:
+                    recency.append(len(params[2]))
                 return real.execute(sql, params)
 
             def __getattr__(self, name):
@@ -93,6 +97,11 @@ def test_an_unfiltered_search_runs_no_probe_and_a_filtered_one_still_probes(shar
     try:
         hits, cov, probes = _search(shards)
         assert cov.path == "sharded" and probes == [], (probes, cov.as_dict())
+        ctxindex.forget()
+        conn = _CountingConn(shards["owner"])
+        ctxindex.search(conn, shards["space"], shards["ns"], NEEDLE, None, k=5)
+        assert len(conn.recency) <= 1 and all(n <= len(cov.shards_searched) + len(cov.shards_skipped)
+                                               for n in conn.recency), conn.recency
         assert hits and hits[0].chunk_id is not None
         planned = len(cov.shards_searched) + len(cov.shards_skipped)
 

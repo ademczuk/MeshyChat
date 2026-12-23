@@ -40,12 +40,13 @@ from django.conf import settings
 from apps.authapi import tokens
 from apps.authapi.didkey import from_did_key
 from apps.authapi.tokens import JwtError
+from apps.core import listener_binding
 from apps.crypto import primitives as P
 # One definition shared with the WebSocket gate: the proof window and the jti row's
 # lifetime past the proof timestamp.
 from apps.wsgw.constants import DPOP_WINDOW_SECS
 
-from . import errors
+from . import dpop_nonce, errors
 
 #: Reads stay bearer-only; these methods require DPoP when enforcement is enabled.
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -139,7 +140,18 @@ def authenticate_peer(conn, request) -> AuthenticatedPeer:
     if not peer_active:
         raise errors.forbidden()
 
-    if dpop_enforced() and request.method in WRITE_METHODS:
+    # A peer bound to one listener is refused on any other, before a DPoP jti is spent
+    # (apps/core/listener_binding.py). With no bindings configured this is one dict test.
+    require_listener(peer_sub, request)
+
+    if peer_is_bound(peer_sub):
+        # A bound peer proves EVERY request, reads included, with a proof whose jti is a
+        # server nonce issued on this listener for this peer (apps/peers/dpop_nonce.py). It
+        # holds even with MESHY_DPOP_ENFORCE off: the binding fails closed on its own.
+        server = listener_binding.server_of(request)
+        require_bound_proof(conn, request, claims, token, peer_sub,
+                            accept_jti=lambda jti: dpop_nonce.valid(jti, server, peer_sub))
+    elif dpop_enforced() and request.method in WRITE_METHODS:
         require_bound_proof(conn, request, claims, token, peer_sub)
 
     scopes = claims.get("scopes") or []
@@ -152,6 +164,28 @@ def authenticate_peer(conn, request) -> AuthenticatedPeer:
         authorized_by_owner_id=authorized_by_owner_id,
         token=token,
     )
+
+
+def listener_bindings() -> dict:
+    """The parsed MESHY_LISTENER_BINDINGS; an absent setting is OFF."""
+    return getattr(settings, "MESHY_LISTENER_BINDINGS", None) or {}
+
+
+def listener_allowed(peer_id, request) -> bool:
+    """Whether `peer_id` may be served on the listener that accepted `request`."""
+    return listener_binding.allowed(listener_bindings(), peer_id,
+                                    listener_binding.server_of(request))
+
+
+def require_listener(peer_id, request) -> None:
+    """403 E_LISTENER_BINDING when `peer_id` is bound to another listener."""
+    if not listener_allowed(peer_id, request):
+        raise errors.ApiError(403, listener_binding.ERROR_CODE, listener_binding.ERROR_MESSAGE)
+
+
+def peer_is_bound(peer_id) -> bool:
+    """Whether `peer_id` is bound to a listener at all."""
+    return listener_binding.is_bound(listener_bindings(), peer_id)
 
 
 def dpop_enforced() -> bool:
@@ -177,8 +211,12 @@ def request_target(request) -> str:
     return request.path
 
 
-def require_bound_proof(conn, request, claims: dict, token: str, peer_id) -> None:
+def require_bound_proof(conn, request, claims: dict, token: str, peer_id,
+                        *, accept_jti=None) -> None:
     """Require a valid, bound, fresh, and newly spent proof.
+
+    `accept_jti`, when given, must return True for the proof's jti before it is spent (a
+    listener-bound peer's server nonce, apps/peers/dpop_nonce.py).
 
     Raises 403 on refusal and 500 on a ledger fault.
     """
@@ -202,6 +240,8 @@ def require_bound_proof(conn, request, claims: dict, token: str, peer_id) -> Non
     if not ok:
         raise errors.forbidden()                       # Invalid or stale proof.
     proof = P.parse_dpop_wire(wire)
+    if accept_jti is not None and not accept_jti(proof["jti"]):
+        raise errors.forbidden()                       # not a live nonce for this listener
     try:
         # One atomic insert with zero rows returned means the jti was already spent.
         # `dpop_jti_seen` carries no RLS (measured in

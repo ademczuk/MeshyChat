@@ -109,6 +109,9 @@ LEDGER: dict[str, tuple[str, str]] = {
         "lru", "MAX_TRACKED_KEYS buckets; idle ones evicted first, then refused"),
     "apps/authapi/ratelimit.py::sig_auth_ip_limiter._buckets": (
         "lru", "MAX_TRACKED_KEYS buckets; idle ones evicted first, then refused"),
+    "apps/authapi/ratelimit.py::dpop_nonce_limiter._buckets": (
+        "lru", "MAX_TRACKED_KEYS buckets, one per listener-bound peer asking for a DPoP nonce; "
+               "idle ones evicted first, then refused"),
     "apps/core/redeem_limit.py::_limiter4._buckets": (
         "lru", "max_tracked (MAX_TRACKED 10,000) IPv4 client addresses (and the one unknown "
                "bucket), in LRU order; a bucket idle its TTL (burst/refill, the time to "
@@ -163,10 +166,20 @@ LEDGER: dict[str, tuple[str, str]] = {
         "config-keyed", "(provider id, base_url) of DECLARED rerank providers"),
     "apps/meshsem/related_reads.py::_cov_cache": (
         "config-keyed", "(declared space, gate, calibration version); held COVERAGE_TTL_S"),
+    "apps/mesh/graph.py::_coverage_failed": (
+        "config-keyed", "the keys of _coverage_held (host, port, database, namespace); the time of the last "
+                        "cold count that failed, popped by the next count that succeeds (19 Nov 2026)"),
+    "apps/mesh/graph.py::_coverage_inflight": (
+        "config-keyed", "the keys of _coverage_held (host, port, database, namespace); an entry lives only "
+                        "while one count runs and is deleted in that count's finally (19 Nov 2026)"),
     "apps/mesh/graph.py::_coverage_held": (
         "config-keyed", "(host, port, database, namespace) of the serving connection: the views ask "
                         "only for MESH_CHAT_NAMESPACE, so one entry per database the process serves; "
                         "held COVERAGE_TTL_S (divergence 107)"),
+    "apps/meshsem/ctxsig.py::_indexes": (
+        "config-keyed", "the transcript sign-code indexes (memory maps, read-only): one per signature FOLDER, and a "
+                        "folder is MESHY_CTX_SIG_DIR plus the slug of a declared embedding space (spaces.SPACES, two "
+                        "today); the space comes from the server's own configuration, never from a request"),
     "apps/meshsem/ctxindex.py::_plans": (
         "config-keyed", "one shard plan per (declared embedding space, the configured context namespace); replaced, "
                         "never added to, when the space's chunk change counter (sql_meshychat/049) moves or PLAN_TTL_S passes"),
@@ -186,6 +199,9 @@ LEDGER: dict[str, tuple[str, str]] = {
                         "(listens, notifications, probes, ...); never a request's value"),
     "apps/meshsem/search.py::_coverage": (
         "config-keyed", "(declared space, gate); held COVERAGE_TTL_S"),
+    "apps/meshsem/related.py::_stale_since": (
+        "config-keyed", "one start time per declared space whose mail index is stale; popped as soon as the index is "
+                        "fresh again"),
     "apps/meshsum/pin.py::_cache": (
         "config-keyed", "(provider id, base_url) of declared chat providers; PIN_MAX_AGE_S"),
     "apps/meshsum/views.py::_cooldowns": (

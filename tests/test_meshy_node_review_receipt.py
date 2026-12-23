@@ -310,8 +310,8 @@ def test_a_review_of_one_head_never_answers_for_another():
     ("kxxx/queue-free-section-20261115", "", "kxxx"),
     ("pxx/x", None, "pxx"),
     ("bxxxxx/prerelease-a1-a2-a5", "", "memory-bxxxxx"),
-    ("codex/kxxx-tkt4236-orient-20261115", "", None),                   # a real branch of today: no seat in its prefix
-    ("codex/kxxx-tkt4236", "author seat: codex-kxxx-cli", "codex-kxxx-cli"),
+    ("codex/kxxx-tkt3526-orient-20261115", "", None),                   # a real branch of today: no seat in its prefix
+    ("codex/kxxx-tkt3526", "author seat: codex-kxxx-cli", "codex-kxxx-cli"),
     ("feature/x", "Some text\n- **author seat:** pxx\nmore", "pxx"),
     ("kxxx/x", "author seat: kxxx", "kxxx"),
     ("kxxx/x", "author seat: codex-kxxx-cli", "codex-kxxx-cli"),        # one seat by two sources: the helper runs in kxxx
@@ -436,12 +436,14 @@ def test_the_real_github_readers_ask_gh_for_gets_only_and_parse_its_answers(monk
 
     def fake_run(argv, **kw):
         calls.append(argv)
-        out = (json.dumps({"head": {"sha": HEAD, "ref": "kxxx/x"}, "body": "b", "state": "open"})
+        out = (json.dumps({"head": {"sha": HEAD, "ref": "kxxx/x"}, "base": {"ref": "main"}, "body": "b",
+                           "state": "open"})
                if "/pulls/" in argv[4] else
                json.dumps(state()) + "\n" + json.dumps(comment("hello")) + "\n")
         return type("P", (), {"returncode": 0, "stdout": out, "stderr": ""})()
     monkeypatch.setattr(rr.subprocess, "run", fake_run)
-    assert rr.gh_pr(REPO, 641) == {"head_sha": HEAD, "head_ref": "kxxx/x", "body": "b", "state": "open"}
+    assert rr.gh_pr(REPO, 641) == {"head_sha": HEAD, "head_ref": "kxxx/x", "base_ref": "main", "body": "b",
+                                   "state": "open"}
     assert len(rr.gh_comments(REPO, 641)) == 2
     assert all(c[:4] == ["gh", "api", "-X", "GET"] for c in calls)
     assert calls[0][4] == "repos/%s/pulls/641" % REPO and calls[1][4] == "repos/%s/issues/641/comments" % REPO

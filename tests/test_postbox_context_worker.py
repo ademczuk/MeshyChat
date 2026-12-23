@@ -2780,3 +2780,287 @@ def test_a_pin_never_enrolled_and_missing_stays_a_config_error(tmp_path):
     outcome = _pass_for(ident, str(tmp_path / "ctx_store" / "kxxx"), statuses, notes, argvs)
     assert outcome["outcome"] == "config_error" and statuses["kxxx"]["context_error"] == "missing_file"
     assert argvs == []
+
+
+# ---- backlog slice (13 Dec 2026): a seat that spends its whole cap gets a bigger, time-sized cap next pass ----------
+
+def test_backlog_slice_cap_sizes_the_next_cap_from_this_pass():
+    f = cw.backlog_slice_cap
+    # HQB's codex-bxxxxx-cli on 12 Dec: 16 units in about 38 s, a 90 s slice fits 37
+    assert f(16, 38.0, 16, 16, True) == 37
+    assert f(16, 38.0, 16, 16, False) is None, "drained: back to the configured cap"
+    assert f(15, 38.0, 16, 16, True) is None, "the cap was not spent: no backlog"
+    assert f(16, 0.0, 16, 16, True) is None and f(16, -1.0, 16, 16, True) is None, "no measured time"
+    assert f(None, 38.0, 16, 16, True) is None, "an older child reports no visited units"
+    assert f(1, 0.5, 1, 1, True) == 4, "grows at most BACKLOG_GROWTH times a pass"
+    assert f(256, 1.0, 256, 1, True) == cw.BACKLOG_MAX_CAP == 48, "never past 48: at most 96 calls of the 120 bucket"
+    assert f(16, 5.0, 16, 16, True) == 48, "a fast server fits 288 in 90 s; the cap holds it at 48"
+    assert f(4, 100.0, 4, 2, True) == 3 and f(4, 400.0, 4, 2, True) == 2, "a slow pass shrinks it, to the configured cap"
+    assert f(16, 38.0, 16, 16, True, child_timeout_s=40.0) == 16, "the slice is at most half the child timeout"
+    assert f(True, 38.0, 16, 16, True) is None and f(16, 38.0, True, 16, True) is None, "bools are not counts"
+
+
+def _progress(units, items=None):
+    return json.dumps({"status": "progressed", "seat": "kxxx", "passes": 1, "batches_committed": 0,
+                       "items_committed": units if items is None else items, "last_manifest_key": None,
+                       "context_held": [], "accounting": {}, "conflicts": [],
+                       "visited": [{"source_index": 0, "batches": units}]})
+
+
+def test_a_backlogged_seat_gets_a_time_sized_slice_and_loses_it_when_the_backlog_ends(tmp_path):
+    ident = _make_ident(tmp_path, "kxxx", "claude")
+    pin = Path(ident["context"]["allowed_roots"][0]) / "sess1.jsonl"
+    pin.write_text('{"type":"user"}\n', encoding="utf-8")
+    ident["context"].update(pins=[str(pin)], namespace="shared/transcript-context", max_batches=16)
+    clock = [100.0]
+    argvs: list = []
+    replies: list = []
+
+    def runner(argv, _cwd, _timeout):
+        argvs.append(argv)
+        rc, out, took = replies.pop(0)
+        clock[0] += took
+        return rc, out, ""
+
+    slices: dict = {}
+    seat_next: dict = {}
+    statuses: dict = {}
+
+    def one_pass():
+        return cw.run_seat_pass(
+            ident, store_dir=str(tmp_path / "ctx_store" / "kxxx"),
+            rate_controller=cw.RateController(
+                probe_fn=lambda _u: True,
+                now_fn=lambda: datetime.datetime(2026, 10, 26, 12, 0, 0, tzinfo=datetime.timezone.utc),
+                mono_fn=lambda: clock[0]),
+            box_enrolled_inodes={}, quarantined_seats=set(), missing_driver_logged=set(),
+            set_status=lambda name, **kw: statuses.setdefault(name, {}).update(kw), note=lambda _m: None,
+            runner=runner, mono_fn=lambda: clock[0], seat_next_mono=seat_next, slice_state=slices)
+
+    def cap(i):
+        return int(argvs[i][argvs[i].index("--max-batches") + 1])
+
+    replies.append((0, _progress(16), 38.0))
+    assert one_pass()["more_work"] is True
+    assert cap(0) == 16 and slices == {"kxxx": 37}, "the cap was spent in 38 s: next pass fills about 90 s"
+    assert seat_next["kxxx"] == 100.0 + 16 / cw.SEAT_DAY_RATE_PER_S, "the seat pace is unchanged"
+    clock[0] = seat_next["kxxx"]
+    replies.append((0, _progress(37), 90.0))
+    one_pass()
+    assert cap(1) == 37 and slices == {"kxxx": 37}, "still backlogged at the same pace: the same slice"
+    clock[0] = seat_next["kxxx"]
+    replies.append((0, _progress(5), 12.0))
+    one_pass()
+    assert cap(2) == 37 and slices == {}, "the backlog ended inside the slice: back to the configured cap"
+    clock[0] = seat_next["kxxx"]
+    replies.append((0, _progress(16), 38.0))
+    one_pass()
+    assert cap(3) == 16 and slices == {"kxxx": 37}
+    clock[0] = seat_next["kxxx"]
+    replies.append((None, "", 180.0))
+    assert one_pass()["outcome"] == "timeout"
+    assert cap(4) == 37 and slices == {}, "a pass that did not finish cleanly drops the slice"
+    replies.append((0, _progress(16), 38.0))
+    one_pass()
+    assert cap(5) == 16, "after the timeout the next pass runs at the configured cap"
+
+
+def test_the_worker_loop_keeps_one_slice_state_across_rounds(tmp_path):
+    src = (PB_DIR / "context_worker.py").read_text(encoding="utf-8")
+    loop = src[src.index("def run_context_worker("):src.index("def guarded_context_worker(")]
+    assert "slice_state: dict[str, int] = {}" in loop and "slice_state=slice_state," in loop
+
+
+# ---- review of #742 at 8ade4ea2 (oxxxxxx d1a5c8: three P2s from the local Codex read) --------------------------------
+
+class _SliceRig:
+    """One seat, one pinned session file, a scripted child and a hand-moved clock, as the test above builds inline."""
+
+    def __init__(self, tmp_path, max_batches=16):
+        self.ident = _make_ident(tmp_path, "kxxx", "claude")
+        self.pin = Path(self.ident["context"]["allowed_roots"][0]) / "sess1.jsonl"
+        self.pin.write_text('{"type":"user"}\n', encoding="utf-8")
+        self.ident["context"].update(pins=[str(self.pin)], namespace="shared/transcript-context", max_batches=max_batches)
+        self.store = str(tmp_path / "ctx_store" / "kxxx")
+        self.clock = [100.0]
+        self.argvs: list = []
+        self.replies: list = []
+        self.slices: dict = {}
+        self.seat_next: dict = {}
+        self.statuses: dict = {}
+        self.during = None                      # called while the child "runs", before its time is added to the clock
+
+    def _runner(self, argv, _cwd, _timeout):
+        self.argvs.append(argv)
+        rc, out, took = self.replies.pop(0)
+        if self.during is not None:
+            self.during()
+        self.clock[0] += took
+        return rc, out, ""
+
+    def one_pass(self, reply=None):
+        if reply is not None:
+            self.replies.append(reply)
+        return cw.run_seat_pass(
+            self.ident, store_dir=self.store,
+            rate_controller=cw.RateController(
+                probe_fn=lambda _u: True,
+                now_fn=lambda: datetime.datetime(2026, 10, 26, 12, 0, 0, tzinfo=datetime.timezone.utc),
+                mono_fn=lambda: self.clock[0]),
+            box_enrolled_inodes={}, quarantined_seats=set(), missing_driver_logged=set(),
+            set_status=lambda name, **kw: self.statuses.setdefault(name, {}).update(kw), note=lambda _m: None,
+            runner=self._runner, mono_fn=lambda: self.clock[0], seat_next_mono=self.seat_next, slice_state=self.slices)
+
+    def cap(self, i=-1):
+        return int(self.argvs[i][self.argvs[i].index("--max-batches") + 1])
+
+    def to_due(self):
+        self.clock[0] = self.seat_next["kxxx"]
+
+
+def test_a_paced_return_keeps_the_pending_slice(tmp_path):
+    rig = _SliceRig(tmp_path)
+    rig.one_pass((0, _progress(16), 38.0))
+    assert rig.slices == {"kxxx": 37}
+    assert rig.one_pass()["outcome"] == "paced" and len(rig.argvs) == 1
+    assert rig.slices == {"kxxx": 37}, "a paced return is no pass: the slice waits for the next real one"
+    rig.to_due()
+    rig.one_pass((0, _progress(37), 90.0))
+    assert rig.cap() == 37
+
+
+def test_a_pass_that_ends_in_config_error_drops_the_pending_slice(tmp_path):
+    """P2-1, first recovery: growth is earned by one clean pass and used by the next pass or lost. On 8ade4ea2 the slice
+    was taken only after the preflight checks, so a config error kept it for whichever pass ran after the repair."""
+    rig = _SliceRig(tmp_path)
+    rig.one_pass((0, _progress(16), 38.0))
+    assert rig.slices == {"kxxx": 37}
+    rig.to_due()
+    rig.ident["context"]["dialect"] = "no-such-dialect"
+    assert rig.one_pass()["outcome"] == "config_error" and len(rig.argvs) == 1
+    assert rig.slices == {}, "the pass that could not start used up the slice"
+    rig.ident["context"]["dialect"] = "claude"
+    rig.one_pass((0, _progress(5), 12.0))
+    assert rig.cap() == 16, "after the repair the seat is back at its configured cap"
+
+
+def test_a_pass_that_finds_nothing_to_send_drops_the_pending_slice(tmp_path):
+    """P2-1, second recovery: the same through the idle return (no source to read)."""
+    rig = _SliceRig(tmp_path)
+    rig.one_pass((0, _progress(16), 38.0))
+    assert rig.slices == {"kxxx": 37}
+    rig.to_due()
+    (tmp_path / "other").mkdir()
+    idle = _SliceRig(tmp_path / "other")        # the same seat name and slice state, a store with nothing enrolled
+    idle.ident["context"].update(pins=[])
+    idle.slices, idle.seat_next, idle.clock = rig.slices, rig.seat_next, rig.clock
+    assert idle.one_pass()["outcome"] == "idle" and idle.argvs == []
+    assert rig.slices == {}, "an idle pass used up the slice"
+    rig.one_pass((0, _progress(5), 12.0))
+    assert rig.cap() == 16
+
+
+def test_visited_units_counts_every_valid_entry():
+    f = cw.visited_units
+    assert f(None, 3) is None and f("x", 3) is None and f([], 3) is None and f([{"batches": 4}], 3) is None
+    assert f([{"source_index": 0, "batches": 4}, {"source_index": 2, "batches": 0}], 3) == 4
+    assert f([{"source_index": 0, "batches": 4}, {"source_index": 3, "batches": 9}], 3) == 4, "an index outside the list"
+    assert f([{"source_index": 0, "batches": 4}, {"source_index": 1, "batches": -1}, {"source_index": 1, "batches": True},
+              {"source_index": True, "batches": 5}, "x"], 3) == 4, "negative counts, bools and non-objects are not counted"
+    many = [{"source_index": 0, "batches": 0}] * 256 + [{"source_index": 1, "batches": 16}]
+    assert f(many, 2) == 16, "the 257th visit counts"
+    assert len(cw.sanitize_visited(many, ["a", "b"])) == 256, "the log line still keeps 256"
+
+
+def test_a_spent_cap_is_seen_when_the_spend_is_at_the_257th_visit(tmp_path):
+    """P2-2: on 8ade4ea2 the spend was summed over the 256 entries kept for the log line, so a pass over more sources than
+    that read as an unspent cap and the seat never got its slice."""
+    rig = _SliceRig(tmp_path)
+    out = json.loads(_progress(16))
+    out["visited"] = [{"source_index": 0, "batches": 0}] * 256 + [{"source_index": 0, "batches": 16}]
+    rig.one_pass((0, json.dumps(out), 38.0))
+    assert rig.cap() == 16 and rig.slices == {"kxxx": 37}
+
+
+def test_a_late_timeout_holds_the_attempted_cap_against_the_seat_rate(tmp_path):
+    """P2-3: a child stopped at its timeout reports nothing. On 8ade4ea2 the seat's next start was left where the pass
+    before had put it, so after 47 writes of a 48-unit slice the next child started 185 s after the first, where the seat
+    rate (0.25 a second) asks for 188 s."""
+    rig = _SliceRig(tmp_path)
+    rig.one_pass((0, _progress(16), 5.0))
+    assert rig.slices == {"kxxx": 48}, "a fast pass: the slice is the 48-unit ceiling"
+    rig.to_due()
+    t0 = rig.clock[0]
+    assert rig.one_pass((None, "", 180.0))["outcome"] == "timeout"
+    assert rig.cap() == 48 and rig.slices == {}, "the timed-out pass ran the slice and the growth is gone"
+    assert rig.seat_next["kxxx"] == t0 + 48 / cw.SEAT_DAY_RATE_PER_S == t0 + 192.0
+    rig.clock[0] = t0 + 185.0
+    got = rig.one_pass()
+    assert got["outcome"] == "paced" and len(rig.argvs) == 2, "no child before the seat rate allows it"
+    assert abs(got["due_in_s"] - 7.0) < 1e-6
+    rig.clock[0] = t0 + 192.0
+    rig.one_pass((0, _progress(5), 12.0))
+    assert rig.cap() == 16, "and then at the configured cap"
+
+
+def test_a_timeout_keeps_a_later_deadline_already_set(tmp_path):
+    rig = _SliceRig(tmp_path)
+    rig.one_pass((0, _progress(16), 5.0))
+    rig.to_due()
+    t0 = rig.clock[0]
+    rig.during = lambda: rig.seat_next.__setitem__("kxxx", t0 + 900.0)
+    assert rig.one_pass((None, "", 180.0))["outcome"] == "timeout"
+    assert rig.seat_next["kxxx"] == t0 + 900.0, "the later deadline stands"
+
+
+def test_a_usage_exit_is_logged_once_with_the_childs_last_stderr_line(tmp_path):
+    """pxx, 10 Dec: an app_root older than the installed worker made context_upload exit 2 on every pass ("the following
+    arguments are required: --source") and the seat stopped uploading for a day with nothing in the log."""
+    ident = _make_ident(tmp_path, "pxx", "claude")
+    pin = Path(ident["context"]["allowed_roots"][0]) / "s.jsonl"
+    pin.write_text('{"type":"user"}\n', encoding="utf-8")
+    ident["context"]["pins"] = [str(pin)]
+    statuses: dict[str, dict] = {}
+    notes: list[str] = []
+    seat_notes: dict = {}
+    err = "usage: context_upload.py [-h] --source SOURCE\ncontext_upload.py: error: the following arguments are required: --source\n"
+
+    def run_one():
+        return cw.run_seat_pass(
+            ident, store_dir=str(tmp_path / "st"), rate_controller=cw.RateController(), box_enrolled_inodes={},
+            quarantined_seats=set(), missing_driver_logged=set(),
+            set_status=lambda n, **kw: statuses.setdefault(n, {}).update(kw), note=notes.append,
+            runner=lambda argv, cwd, timeout, env=None: (2, "", err), seat_notes=seat_notes)
+
+    assert run_one()["outcome"] == "config_error"
+    assert sum("the following arguments are required: --source" in n for n in notes) == 1
+    assert statuses["pxx"]["context_error"] == "rc=2", "not a stale error from an earlier pass"
+    assert run_one()["outcome"] == "config_error"
+    assert sum("the following arguments are required: --source" in n for n in notes) == 1, "not repeated every pass"
+
+
+def test_a_usage_exit_with_its_reason_on_stdout_is_logged_with_that_reason_and_once_per_reason(tmp_path):
+    """Both reads of #730: the uploader's own usage exits (no --source or --sources-file, an unreadable --sources-file,
+    a state that will not load) print their reason as JSON on stdout with an empty stderr. Logged as "no stderr", a change
+    from one of those reasons to another was suppressed."""
+    ident = _make_ident(tmp_path, "pxx", "claude")
+    pin = Path(ident["context"]["allowed_roots"][0]) / "s.jsonl"
+    pin.write_text('{"type":"user"}\n', encoding="utf-8")
+    ident["context"]["pins"] = [str(pin)]
+    notes: list[str] = []
+    seat_notes: dict = {}
+    out = {"text": json.dumps({"status": "usage", "error": "unreadable --sources-file"})}
+
+    def run_one():
+        return cw.run_seat_pass(
+            ident, store_dir=str(tmp_path / "st"), rate_controller=cw.RateController(), box_enrolled_inodes={},
+            quarantined_seats=set(), missing_driver_logged=set(),
+            set_status=lambda n, **kw: None, note=notes.append,
+            runner=lambda argv, cwd, timeout, env=None: (2, out["text"], ""), seat_notes=seat_notes)
+
+    assert run_one()["outcome"] == "config_error"
+    assert [n for n in notes if "rc=2" in n and "unreadable --sources-file" in n], notes
+    out["text"] = json.dumps({"status": "usage", "error": "ValueError"})
+    run_one()
+    assert [n for n in notes if "rc=2" in n and "ValueError" in n], "a new reason is a new line"
+    assert not [n for n in notes if "rc=2" in n and "no stderr" in n], notes

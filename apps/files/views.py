@@ -29,7 +29,8 @@ import uuid
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
-from apps.peers.auth import authenticate_peer
+from apps.core import listener_binding
+from apps.peers.auth import authenticate_peer, peer_is_bound
 from apps.peers.timefmt import format_rfc3339
 
 from . import blob as blobmod
@@ -42,6 +43,14 @@ BODY_HARD_CAP = 256 * 1024 * 1024
 
 
 # ------------------------------------------------------------------- plumbing
+
+def _refuse_bound_presign(auth) -> None:
+    """A peer bound to one listener (apps/core/listener_binding.py) may not mint a presigned
+    URL, on any listener: the URL is a bearer capability that would work from anywhere."""
+    if peer_is_bound(auth.peer_id):
+        raise errors.ApiError(403, listener_binding.ERROR_CODE,
+                              "a peer bound to a listener may not mint presigned file URLs")
+
 
 def _json(payload, status=200) -> JsonResponse:
     """Compact separators keep every byte after the first key stable.
@@ -152,6 +161,7 @@ def create(request, conn):
     if bad:
         return bad
     auth = authenticate_peer(conn, request)
+    _refuse_bound_presign(auth)             # the answer carries a presigned upload URL
     body = _json_body(request)
 
     content_type = body.get("content_type")
@@ -273,6 +283,7 @@ def presign_url(request, conn, file_id):
     if bad:
         return bad
     auth = authenticate_peer(conn, request)
+    _refuse_bound_presign(auth)
     fid = _file_uuid(file_id)
     svc = _svc(conn)
     owner_id = svc.resolve_owner_id(auth.peer_id)

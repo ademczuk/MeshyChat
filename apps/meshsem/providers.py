@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import math
 import threading
 import time
@@ -74,6 +75,10 @@ class ContentRefused(RuntimeError):
 class ProviderError(RuntimeError):
     """The provider was allowed and asked, and did not answer usefully."""
 
+    #: True when an HTTP error's body said the INPUT was too large (llama-server: "input (N tokens) is too large to process").
+    #: The message stays "HTTP <code>" (send_hints compares it); the body itself is never kept.
+    too_large = False
+
 
 class ProviderUnreachable(ProviderError):
     """No answer at all: the connection was refused or reset, or the call timed out. The
@@ -101,15 +106,144 @@ def require_content_ok(provider: registry.Provider) -> None:
                              f"sql/028:35-37): {where.reason}")
 
 
-def _open_json(req: urllib.request.Request, timeout: float) -> dict:
+#: llama-server's input-length diagnostic: "input (3565 tokens) is too large to process. increase the physical batch size". An
+#: OUTPUT-side "too large" ("response is too large to encode") or any other "too large" must not match (nxxxxx round 2, #679).
+_INPUT_TOO_LARGE = re.compile(r"\binput\s+(?:\(\s*\d+\s+tokens?\s*\)\s+)?is too large\b")
+
+
+def _body_socket(exc: urllib.error.HTTPError):
+    """The socket under an HTTPError's response, or None when this error does not have the standard CPython shape (an
+    HTTPResponse in `fp`, a buffered reader in `fp.fp`, a SocketIO in `.raw`). Without it a bounded read cannot be assured."""
+    for path in (("fp", "fp", "raw", "_sock"), ("fp", "raw", "_sock")):
+        obj = exc
+        try:
+            for name in path:
+                obj = getattr(obj, name)
+        except AttributeError:
+            continue
+        if hasattr(obj, "settimeout"):
+            return obj
+    return None
+
+
+def _single_content_length(exc: urllib.error.HTTPError) -> int | None:
+    """The body length of the ONE response shape that may be read, or None. In this order: (1) the length HTTPResponse itself
+    parsed must be an int of 1 to 2048 (an unset or out-of-range one means no; the header is never converted to an int
+    here, so CPython's integer-string limit cannot raise); (2) the response must not be flagged chunked and must carry no
+    Transfer-Encoding header at all, whatever its value or case or how often it is repeated; (3) Content-Length must be
+    exactly one header whose text is ASCII digits without a leading zero and equals str(length). Any exception inside is
+    transient too. A header block the parser reported a defect in (HTTPMessage.defects) is not trusted either: it can stop
+    collecting fields at a malformed line and keep the valid ones before it. Anything else is transient with no read."""
+    try:
+        length = getattr(exc.fp, "length", None)
+        if type(length) is not int or not 1 <= length <= 2048:
+            return None
+        headers = getattr(exc, "headers", None)
+        defects = getattr(headers, "defects", None)
+        if type(defects) is not list or defects:          # a header block the parser reported a defect in is not trusted at all
+            return None
+        get_all = getattr(headers, "get_all", None)
+        if get_all is None or getattr(exc.fp, "chunked", None) != 0 or get_all("Transfer-Encoding") is not None:
+            return None
+        lengths = get_all("Content-Length")
+        if lengths is None or len(lengths) != 1:
+            return None
+        text = lengths[0]
+        if not (text.isascii() and text.isdigit()) or text != str(length):      # no int(): a string compare
+            return None
+        return length
+    except Exception:
+        return None
+
+
+def _says_too_large(exc: urllib.error.HTTPError, until: float) -> bool:
+    """Whether an HTTP 500's body (first 2 KB) says the input was too large; the body is read, searched and dropped.
+
+    The deciding fact (rounds 1-3 of Codex on #679): the read is bounded by an ABSOLUTE deadline, `until` (a time.monotonic()
+    value), or it does not happen. The deadline is rechecked before EVERY receive, and each receive gets the time that is
+    left as its socket timeout, so successive receives cannot add up to more than the call's budget. Where that cannot be
+    assured (no reachable socket, no single-receive read) there is no read. A read that fails, ends short of the declared
+    Content-Length, or finishes after `until` is not evidence: False (transient).
+
+    Only the known single-receive shape is inspected (_single_content_length): no Transfer-Encoding at all, one valid
+    Content-Length of 1 to 2048 bytes that matches what HTTPResponse parsed. Chunked, ambiguous, length-less and oversize
+    responses are transient with no read (round 4: HTTPResponse.read1 on a chunked body walks chunk framing and trailers in
+    several receives under one timeout; round 5: the parsed chunked flag alone does not prove the framing is unambiguous). llama-server writes its error bodies with a
+    Content-Length (cpp-httplib set_content): from my reading of that library, NOT checked against the running server."""
+    if exc.code != 500 or until - time.monotonic() <= 0:
+        return False
+    declared = _single_content_length(exc)               # the admission rule (Codex round 5): None means transient, no read
+    if declared is None:
+        return False
+    sock, read1 = _body_socket(exc), getattr(exc.fp, "read1", None)
+    if sock is None or read1 is None:
+        return False
+    body = b""
+    try:
+        while len(body) < declared:                      # the declared length, not the cap: once the last byte is in, the response
+            left = until - time.monotonic()              # has closed its socket, and one more settimeout would raise (pxx, real server)
+            if left <= 0:                                # the absolute deadline, before every receive
+                return False
+            sock.settimeout(left)
+            chunk = read1(min(512, declared - len(body)))    # at most ONE receive
+            if not chunk:
+                break
+            body += chunk
+    except Exception:                                    # a timeout, a closed socket: not evidence of anything
+        return False
+    if time.monotonic() > until:                         # late evidence is not evidence
+        return False
+    if len(body) < declared:                             # incomplete
+        return False
+    try:                                                 # the supported error envelope only: {"error": {"message": "..."}}
+        doc = json.loads(body.decode("utf-8"))
+    except ValueError:                                   # not JSON, or not UTF-8 (UnicodeDecodeError is a ValueError)
+        return False
+    error = doc.get("error") if isinstance(doc, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return isinstance(message, str) and _INPUT_TOO_LARGE.search(message.lower()) is not None   # the message field, not the whole body
+
+
+#: With an absolute cutoff (the transcript job's isolation) a provider attempt that cannot get at least this long is not started.
+MIN_CUTOFF_CALL_S = 0.25
+
+
+def _open_json(req: urllib.request.Request, timeout: float, *, inspect_refusal: bool = False,
+               until_at: float | None = None) -> dict:
     """Send `req` through the content opener and parse a JSON object, or raise ProviderError
     (ProviderUnreachable for transport). The caller has already passed MUST-8. `_OPENER` is
-    read at call time, so a test that replaces it is the opener every request uses."""
+    read at call time, so a test that replaces it is the opener every request uses.
+
+    An HTTP error body is read ONLY when the caller asks (`inspect_refusal`, the transcript embed job's isolation): search,
+    rerank, chat and the advisory hints return on the status alone, with no body I/O.
+
+    `until_at` is an ABSOLUTE cutoff (a time.monotonic() value, the tick's deadline for the isolation job). When given it
+    replaces the per-call 0.1 s floor: nothing is opened after it, the socket timeout is what is left of it, and the same
+    instant bounds the HTTP 500 body loop (round 6, Codex on #679)."""
+    now = time.monotonic()
+    if until_at is None:
+        until = now + max(0.1, timeout)
+        open_timeout = max(0.1, timeout)
+    else:
+        until = min(now + max(0.1, timeout), until_at)
+        if until - now <= 0:
+            raise ProviderUnreachable("transport: budget spent")
+        open_timeout = until - now
     try:
-        with _OPENER.open(req, timeout=max(0.1, timeout)) as resp:
+        with _OPENER.open(req, timeout=open_timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
-        raise ProviderError(f"HTTP {exc.code}") from None
+        err = ProviderError(f"HTTP {exc.code}")
+        try:
+            err.too_large = inspect_refusal and _says_too_large(exc, until)
+        except Exception:                                # inspection must never replace the classification
+            err.too_large = False
+        finally:
+            try:
+                exc.close()                              # the error response is closed whatever the inspection did
+            except Exception:
+                pass
+        raise err from None
     except urllib.error.URLError as exc:
         raise ProviderUnreachable(f"unreachable: {exc.reason}") from None
     except (TimeoutError, OSError) as exc:
@@ -124,7 +258,7 @@ def _open_json(req: urllib.request.Request, timeout: float) -> dict:
 
 
 def post_content(provider: registry.Provider, path: str, payload: dict,
-                 timeout: float) -> dict:
+                 timeout: float, *, inspect_refusal: bool = False, until_at: float | None = None) -> dict:
     """POST mesh content to `provider`. THE chokepoint: MUST-8 first, then the request.
 
     Raises ContentRefused (policy) or ProviderError (transport or shape). Never returns
@@ -135,7 +269,7 @@ def post_content(provider: registry.Provider, path: str, payload: dict,
     req = urllib.request.Request(f"{provider.base_url.rstrip('/')}{path}", data=body,
                                  headers={"Content-Type": "application/json"},
                                  method="POST")
-    return _open_json(req, timeout)
+    return _open_json(req, timeout, inspect_refusal=inspect_refusal, until_at=until_at)
 
 
 def content_providers(kind: str, space: str | None = None
@@ -219,8 +353,8 @@ def _vectors_of(parsed: dict, n: int) -> np.ndarray:
 
 
 def embed_in_space(space: spaces.Space, texts: list[str], reference: np.ndarray | None,
-                   *, budget_s: float = 20.0, record_if_unreferenced: bool = False
-                   ) -> Embedded:
+                   *, budget_s: float = 20.0, record_if_unreferenced: bool = False,
+                   inspect_refusal: bool = False, cutoff: float | None = None) -> Embedded:
     """Embed `texts` (prompts ALREADY applied) with the first provider ADMITTED to `space`.
 
     The space's canaries ride in the SAME request as the texts, so the vectors returned
@@ -243,9 +377,11 @@ def embed_in_space(space: spaces.Space, texts: list[str], reference: np.ndarray 
     canaries = space.canary_inputs()
     n_c = len(canaries)
     deadline = time.monotonic() + budget_s
+    if cutoff is not None:
+        deadline = min(deadline, cutoff)                  # the earlier of this call's budget and the caller's absolute cutoff
     for p in eligible:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0 or (cutoff is not None and remaining < MIN_CUTOFF_CALL_S):
             attempts.append({"id": p.id, "verdict": "not_tried", "reason": "budget spent"})
             continue
         started = time.monotonic()
@@ -253,14 +389,16 @@ def embed_in_space(space: spaces.Space, texts: list[str], reference: np.ndarray 
             parsed = post_content(p, "/v1/embeddings",
                                   {"model": p.model or space.family,
                                    "input": canaries + list(texts)},
-                                  timeout=min(EMBED_TIMEOUT_S, remaining))
+                                  timeout=min(EMBED_TIMEOUT_S, remaining), inspect_refusal=inspect_refusal,
+                                  **({"until_at": deadline} if cutoff is not None else {}))
             vecs = _vectors_of(parsed, n_c + len(texts))
         except ContentRefused as exc:              # pragma: no cover - filtered above
             attempts.append({"id": p.id, "verdict": "refused_must8", "reason": str(exc)})
             continue
         except ProviderError as exc:
             attempts.append({"id": p.id, "verdict": "failed", "reason": str(exc),
-                             "ms": int((time.monotonic() - started) * 1000)})
+                             "ms": int((time.monotonic() - started) * 1000),
+                             **({"too_large": True} if exc.too_large else {})})
             continue
         canary_vecs, content = vecs[:n_c], vecs[n_c:]
         if reference is None:

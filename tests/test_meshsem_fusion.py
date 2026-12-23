@@ -335,7 +335,7 @@ def test_the_lexical_scores_equal_the_ab_harness_formula():
     got = dict(zip(ids, scores.tolist()))
     assert set(got) == {d for d, s in want.items() if s > 0}, "zero scores are not ranked"
     for d, s in got.items():
-        assert s == pytest.approx(want[d], rel=1e-12), d
+        assert s == pytest.approx(want[d], rel=1e-6), d       # 32-bit weights: lexical.WEIGHT
     assert ids == sorted(got, key=lambda d: -got[d])
     assert "d5" not in ids, "a document sharing no term is not ranked by this arm"
 

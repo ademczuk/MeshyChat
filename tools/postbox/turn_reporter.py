@@ -29,7 +29,9 @@ MAX_BACKOFF_SECONDS = 300.0
 USAGE_BACKOFF_SECONDS = 300.0
 USAGE_MAX_BACKOFF_SECONDS = 3600.0
 MAX_SOURCES = 256
+MAX_RAW_SOURCES = 4096
 MAX_LEDGERS = 512
+SAFE_ERROR_REASONS = frozenset({"source_limit", "source_identity", "source_header", "report_failed", "ledger_limit"})
 UNSURFACED_DIALECTS = ("claude", "codex")
 
 
@@ -40,8 +42,24 @@ def _is_kimi_subagent_path(path: str) -> bool:
     return parts[-3] == "subagents" or (parts[-3] == "agents" and parts[-2] != "main")
 
 
+def _is_claude_subagent_path(path: str) -> bool:
+    """Match Claude direct (<sid>/subagents/*.jsonl) and workflow (<sid>/subagents/workflows/<wf>/*.jsonl) children."""
+    parts = [part.lower() for part in path.replace("\\", "/").split("/") if part]
+    if len(parts) < 2 or not parts[-1].endswith(".jsonl"):
+        return False
+    if parts[-2] == "subagents":
+        return True
+    return len(parts) >= 4 and parts[-4] == "subagents" and parts[-3] == "workflows"
+
+
+def _is_known_subagent_path(path: str) -> bool:
+    return _is_kimi_subagent_path(path) or _is_claude_subagent_path(path)
+
+
 def _header_excludes_subagent(path: str, first: dict, handle) -> bool:
     """Return True when verified initial records or Kimi layout mark a child session."""
+    if first.get("isSidechain") is True:
+        return True
     payload = first.get("payload") if first.get("type") == "session_meta" else None
     source = payload.get("source") if isinstance(payload, dict) else None
     if isinstance(source, dict) and "subagent" in source:
@@ -144,6 +162,7 @@ class Reporter:
     def __init__(self, tracker=None):
         self.tracker = tracker
         self.files = {}
+        self.excluded_children = {}
         self.sent = None
         self.sent_at = None
         self.sent_usage = None  # the last usage snapshot the server applied
@@ -153,24 +172,46 @@ class Reporter:
         self.failures = 0
 
     def observe(self, sources) -> dict | None:
-        if len(sources) > MAX_SOURCES:
+        if len(sources) > MAX_RAW_SOURCES:
             raise ValueError("source_limit")
-        self.files = {path: value for path, value in self.files.items() if path in sources}
-        for path in sources:
+        # Pre-filter known Kimi/Claude subagent paths, then classify remaining candidates with bounded
+        # header + inode checks BEFORE consuming a MAX_SOURCES main slot so header-identified child
+        # transcripts (Codex session_meta subagents, Antigravity SYSTEM_MESSAGE, Claude isSidechain,
+        # moved Kimi children) cannot push an active main out of the 256-main budget (1f4416 P1).
+        # Named P2 residual: beyond MAX_SOURCES genuine mains, descending mtime order can drop an
+        # older-mtime main whose latest record carries a newer event timestamp.
+        eligible_sources = list(dict.fromkeys(path for path in sources if not _is_known_subagent_path(path)))
+        ranked = []
+        for path in eligible_sources:
             before = os.lstat(path)
             if not stat.S_ISREG(before.st_mode) or context_worker._is_reparse_or_link(before):
                 raise ValueError("source_identity")
+            ranked.append((before.st_mtime_ns, before.st_size, path, before))
+        if len(ranked) > MAX_SOURCES:
+            ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        eligible_set = set(eligible_sources)
+        prev_files = {path: value for path, value in self.files.items() if path in eligible_set}
+        prev_excluded = {path: sig for path, sig in self.excluded_children.items() if path in eligible_set}
+        kept_files = {}
+        kept_excluded = {}
+        for _, _, path, before in ranked:
+            if len(kept_files) >= MAX_SOURCES:
+                break
             signature = (before.st_dev, before.st_ino, before.st_size)
-            old = self.files.get(path)
+            if prev_excluded.get(path) == signature:
+                kept_excluded[path] = signature
+                continue
+            old = prev_files.get(path)
             if old is not None and old[0] == signature:
+                kept_files[path] = old
                 continue
             with open(path, "rb") as handle:
                 opened = os.fstat(handle.fileno())
                 if (opened.st_dev, opened.st_ino) != signature[:2]:
                     raise ValueError("source_identity")
                 # Child transcripts across Codex (session_meta), Antigravity (line 0 non-USER_INPUT),
-                # and Kimi (/subagents/, /agents/<non-main>/, or line 1 agentId != main) cannot override
-                # a parent session even after their startup records scroll past the tail.
+                # Claude (isSidechain), and Kimi (/subagents/, /agents/<non-main>/, or line 1 agentId != main)
+                # cannot override a parent session or consume a MAX_SOURCES main slot.
                 header = handle.readline(turnstate.TAIL_BYTES)
                 if not header.endswith(b"\n"):
                     raise ValueError("source_header")
@@ -178,7 +219,7 @@ class Reporter:
                 if not isinstance(first, dict):
                     raise ValueError("source_header")
                 if _header_excludes_subagent(path, first, handle):
-                    self.files[path] = (signature, None, None)
+                    kept_excluded[path] = signature
                     continue
                 handle.seek(max(0, before.st_size - turnstate.TAIL_BYTES))
                 tail = handle.read(turnstate.TAIL_BYTES)
@@ -189,7 +230,9 @@ class Reporter:
                 state = "open"  # marker-free supported output can hide a new turn start
             if newest is None and previous:
                 state, newest = previous[1:]
-            self.files[path] = (signature, state, newest)
+            kept_files[path] = (signature, state, newest)
+        self.files = kept_files
+        self.excluded_children = kept_excluded
         candidates = [(value[2], value[1]) for value in self.files.values()
                       if value[1] in ("open", "closed") and value[2] is not None]
         if not candidates:
@@ -255,8 +298,9 @@ class Reporter:
         except Exception as exc:
             self.failures += 1
             self.next_try = now + min(MAX_BACKOFF_SECONDS, CHECK_SECONDS * 2 ** min(self.failures - 1, 4))
+            reason = str(exc) if str(exc) in SAFE_ERROR_REASONS else None
             status(turn_report_result="failed", turn_report_error=type(exc).__name__,
-                   turn_report_retry_in_s=self.next_try - now)
+                   turn_report_reason=reason, turn_report_retry_in_s=self.next_try - now)
             return
         self.sent, self.sent_at = payload, now
         if usage is not None:
@@ -264,7 +308,7 @@ class Reporter:
             self.usage_failures = 0
         self.failures, self.next_try = 0, now + CHECK_SECONDS
         status(turn_report_at=at, turn_report_result="ok", turn_report_state=payload["state"],
-               turn_item_at=payload["item_at"], turn_report_error=None, turn_report_retry_in_s=0,
+               turn_item_at=payload["item_at"], turn_report_error=None, turn_report_reason=None, turn_report_retry_in_s=0,
                usage_as_of=None if usage is None else usage["as_of"])
 
 

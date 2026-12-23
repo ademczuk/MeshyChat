@@ -127,6 +127,55 @@ def test_prs_by_lane_prefix_and_by_thread_id_with_their_role():
     assert ["pr", "view", "481"] not in [c[:3] for c in gh.calls]  # a listed PR is not asked again
 
 
+_HEAD = "a" * 40
+
+
+def _codex(sha=_HEAD, status="completed", open_=False, login="chatgpt-codex-connector", at="2026-11-02T06:00:00Z"):
+    """The connector's summary comment as `gh pr list --json comments` gives it: a login without "[bot]"."""
+    state = {"code_review": {"commit_sha": sha, "status": status, "has_unresolved_findings": open_}}
+    return {"author": {"login": login}, "createdAt": at, "body": "<!-- codex-review-state:v1 %s -->" % json.dumps(state)}
+
+
+_RECEIPT = {"author": {"login": "sampleco"}, "createdAt": "2026-11-02T06:30:00Z",
+            "body": "AI-REVIEW: fallback; reviewer: codex-pxx-cli; head: %s; P1: 0; P2: 0; P3: 0; report sha256: %s; "
+                    "token: 0123456789abcdef" % (_HEAD, "c" * 64)}
+
+
+@pytest.mark.parametrize("comments, says", [
+    ([_codex()], "clean"), ([_codex(open_=True)], "findings open"),
+    ([], "MISSING"), ([_codex(login="somebody")], "MISSING"),
+    ([_codex(status="failed")], "MISSING, the review of this head is failed"),
+    ([_codex(status="in_progress")], "MISSING, the review of this head is in_progress"),
+    ([_codex(sha="b" * 40, status="failed")], "MISSING"),
+    ([_codex(at="2026-11-02T09:00:00Z"), _codex(open_=True, at="2026-11-02T06:00:00Z")], "unclear, see the PR"),
+    ([{**_RECEIPT, "author": {"login": "somebody"}}], "MISSING"),
+    ([{"author": {"login": "sampleco"}, "body": "hello"}] * 100, "not found in the first 100 comments, see the PR"),
+    ([{"author": {"login": "sampleco"}, "body": "hello"}] * 99 + [_codex()],
+     "clean in the first 100 comments, see the PR"),
+    ([{"author": {"login": "sampleco"}, "body": "hello"}] * 98 + [_codex()], "clean"),
+    ([_codex(sha="b" * 40)], "MISSING for this head, the last was of bbbbbbbb"),
+    ([_codex(), _codex(open_=True)], "unclear, see the PR"),
+    ([_RECEIPT], "a fallback receipt, check it with review-receipt"),
+    ([{**_RECEIPT, "body": _RECEIPT["body"].replace("a" * 40, "b" * 40)}], "MISSING"),
+    ([_RECEIPT, _codex(open_=True)], "findings open"),
+    ([{"author": None, "body": None}, "x", {"author": {"login": "sampleco"}, "body": None}], "MISSING"),
+    (None, "not read"),
+], ids=["clean", "open", "nothing", "another-login", "failed", "running", "older-head-failed", "older-comment-edited-last",
+        "receipt-of-another-login", "a-full-page", "a-full-page-with-the-review", "just-under-a-page", "older-head", "two-at-once", "receipt", "older-receipt",
+        "receipt-beside-findings", "odd-rows", "not-asked"])
+def test_the_brief_names_a_missing_review_of_an_own_open_pr(comments, says):
+    gh = _gh(prs=[{"number": 481, "headRefName": "kxxx/resume-brief", "headRefOid": _HEAD, "comments": comments}])
+    line = next(ln for ln in _build(gh=gh).splitlines() if ln.startswith("  PR #481"))
+    assert line == "  PR #481 OPEN head aaaaaaaa (yours, branch kxxx/resume-brief); AI review on GitHub: " + says
+    assert [c for c in gh.calls if c[:2] == ["pr", "list"]][0][-1] == "number,headRefName,headRefOid,comments"
+
+
+def test_a_pr_known_from_a_thread_only_carries_no_review_note():
+    """Its branch does not carry the seat's prefix, so its comments are not looked at: nothing is said, not "MISSING"."""
+    out = _build(gh=_gh(states={479: "OPEN"}))
+    assert next(ln for ln in out.splitlines() if ln.startswith("  PR #479")).endswith("msg/3-uxxx-c)")
+
+
 def test_waiting_rows_in_the_servers_real_shape_print_no_thread():
     """The server's awaiting rows carry no thread_id (apps/mesh/graph.AwaitingAck): the brief must not print
     "thread -" on each of them, nor look up a PR from a thread it was never given (Codex on #480)."""

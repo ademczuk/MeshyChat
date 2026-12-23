@@ -281,13 +281,14 @@ def _gh(args: list[str], timeout: float = 60.0) -> str:
 
 
 def gh_pr(repo: str, pr: int) -> dict:
-    """The PR as GitHub has it now: {"head_sha", "head_ref", "body", "state"}."""
+    """The PR as GitHub has it now: {"head_sha", "head_ref", "base_ref", "body", "state"}."""
     data = json.loads(_gh(["repos/%s/pulls/%d" % (repo, pr)]))
     head = data.get("head") if isinstance(data, dict) else None
     if not isinstance(head, dict):
         raise LookupError("GitHub's answer for the PR has no head")
+    base = data.get("base")
     return {"head_sha": head.get("sha"), "head_ref": head.get("ref"), "body": data.get("body"),
-            "state": data.get("state")}
+            "base_ref": base.get("ref") if isinstance(base, dict) else None, "state": data.get("state")}
 
 
 def gh_comments(repo: str, pr: int) -> list[dict]:

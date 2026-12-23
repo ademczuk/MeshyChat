@@ -11,8 +11,10 @@ Run:  pytest tests/test_ctx_index_job.py -q -p no:cacheprovider
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -239,6 +241,7 @@ def test_an_embedder_outage_never_advances_the_watermark_and_the_backlog_drains(
     for _ in range(3):
         report = _tick(app, world)
         assert report.stopped == "provider_unavailable" and report.manifests_indexed == 0
+        assert report.attempts, "the provider outage carries what each provider did (the job names it in last_error)"
     assert (_state(world)[0] or 0) == 0 and _chunks(world) == [], "an unembedded manifest was walked past"
     world["env"].hosts["same"].mode = "same"
     report = _tick(app, world)
@@ -293,6 +296,115 @@ def test_a_deleted_manifest_leaves_no_orphaned_vector_after_the_next_tick(app, w
     assert world["owner"].execute("SELECT ctx_vectors_orphaned(%s)", (world["env"].space.name,)).fetchone()[0] == 1
     report = _tick(app, world)
     assert report.orphans_swept == 1 and _vectors(world) == 1, "the shared vector must survive, the orphan must go"
+
+
+def test_a_sweep_past_its_limit_does_not_stop_the_walk(app, world, monkeypatch):
+    """Production, Sat 14 Nov 2026 (time withheld) onwards: the orphan sweep ran into the job's statement timeout on every
+    tick, the tick rolled back whole (swept_at with it), and the walk never ran again (6,114 manifests behind on Thu 19
+    Nov). The sweep is now optional housekeeping in its own savepoint inside one window. Here Postgres really cancels it
+    AFTER it took the space lock (Codex on #667), and:
+      * from a second connection, while the tick's transaction is still open, this space's lock is no longer held;
+      * the statement limit the tick had before the sweep is back;
+      * the manifest is still indexed;
+      * the cool-down mark is set, and the next tick's sweep stops at its due check (swept_at is not touched again)."""
+    m = _batch(world, 1, [("user_text", "indexed despite a slow sweep")])
+    real_try = ctxjob._try_space_lock
+    calls = {"try": 0}
+    seen = {}
+
+    def lock_then_stall(cur, space):
+        got = real_try(cur, space)
+        calls["try"] += 1
+        if calls["try"] == 1:
+            cur.execute("SELECT pg_sleep(2)")
+        return got
+
+    def before_sweep(cur):
+        seen["limit_before"] = cur.execute("SELECT current_setting('statement_timeout') AS v").fetchone()["v"]
+        return real_check(cur)
+
+    def after_sweep(cur):
+        seen["limit_after"] = cur.execute("SELECT current_setting('statement_timeout') AS v").fetchone()["v"]
+        # This space's sweep lock only: two-int advisory key classid 1835233134, objid = hashtext(space) unsigned.
+        seen["locks"] = world["owner"].execute(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 1835233134 "
+            "AND objid = mod(hashtext(%s)::bigint + 4294967296, 4294967296)::oid AND granted",
+            (world["env"].space.name,)).fetchone()[0]
+        return False
+
+    real_check = ctxjob._check_config
+    monkeypatch.setattr(ctxjob, "SWEEP_TIMEOUT_MS", 1500)      # window 1.5 s: the sweep gets 0.5 s, the mark 1 s
+    monkeypatch.setattr(ctxjob, "COOLDOWN_LIMIT_MS", 1000)
+    monkeypatch.setattr(ctxjob, "SWEEP_EVERY_S", 3600)
+    monkeypatch.setattr(ctxjob, "_try_space_lock", lock_then_stall)
+    monkeypatch.setattr(ctxjob, "_check_config", before_sweep)
+    monkeypatch.setattr(ctxjob, "_mail_behind", after_sweep)
+    report = _tick(app, world)
+    assert seen["locks"] == 0, "the cancelled sweep's space lock must be released with its savepoint"
+    assert seen["limit_after"] == seen["limit_before"], "the sweep's limit must not outlive it"
+    assert report.manifests_indexed == 1 and len(_chunks(world, m)) == 1, "the slow sweep stopped the walk"
+    assert report.orphans_swept == 0
+    space = world["env"].space.name
+    first = world["owner"].execute("SELECT swept_at FROM ctx_index_state WHERE space = %s", (space,)).fetchone()[0]
+    assert first is not None, "a cancelled sweep must wait SWEEP_EVERY_S, not run again on the next tick"
+    _tick(app, world)
+    again = world["owner"].execute("SELECT swept_at FROM ctx_index_state WHERE space = %s", (space,)).fetchone()[0]
+    assert again == first, "the next tick's sweep went past its due check (a full sweep sets swept_at again)"
+    assert calls["try"] == 1, "in its cool-down the sweep must not even try the space lock"
+
+
+def test_a_writer_holding_the_space_lock_makes_the_sweep_give_way_at_once(app, world, monkeypatch):
+    """codex-bxxxxx-cli on #667: the optional sweep must yield to a writer, not wait for it. A second session holds the
+    space's advisory lock in an open transaction; the guarded sweep, in the job's own transaction context
+    (rls.projection_writer, so the due row is visible), TRIES the lock, gets False, returns 0 well inside a second
+    and marks nothing. The try is observed, so an earlier skip (locale, window, not due) cannot pass this test
+    (codex-kxxx-cli 0aba0c)."""
+    import time as _time
+    from psycopg.rows import dict_row
+    from apps.core import rls
+    lc = world["owner"].execute("SELECT current_setting('lc_messages')").fetchone()[0]
+    if not ctxjob._locale_ok(lc):
+        pytest.skip(f"this database's lc_messages {lc!r} makes the sweep skip before its lock (by design)")
+    space = world["env"].space
+    world["owner"].execute("INSERT INTO ctx_index_state (space) VALUES (%s) ON CONFLICT (space) DO UPDATE "
+                           "SET swept_at = NULL", (space.name,))
+    real_try = ctxjob._try_space_lock
+    tries = []
+    monkeypatch.setattr(ctxjob, "_try_space_lock", lambda cur, sp: tries.append(real_try(cur, sp)) or tries[-1])
+    with psycopg.connect(DSN) as holder:
+        holder.execute("SELECT pg_advisory_xact_lock(1835233134, hashtext(%s))", (space.name,))
+        with rls.projection_writer(app), app.cursor(row_factory=dict_row) as cur:
+            t0 = _time.monotonic()
+            swept = ctxjob._sweep_guarded(app, cur, space, deadline=ctxjob._now() + 30.0)
+            took = _time.monotonic() - t0
+        holder.rollback()
+    assert tries == [False], f"the sweep must reach its lock and find it held (tries: {tries})"
+    assert swept == 0 and took < 1.0, f"the sweep waited {took:.2f} s for a writer's lock"
+    assert world["owner"].execute("SELECT swept_at FROM ctx_index_state WHERE space = %s",
+                                  (space.name,)).fetchone()[0] is None, "a skipped sweep must not be marked"
+
+
+def test_a_callers_session_limits_survive_the_sweep_into_the_walk(app, world, monkeypatch):
+    """codex-kxxx-cli 2b353d: the housekeeping puts back exactly the limits it found, a caller's session-level SETs
+    included, so the walk after it runs under the caller's limits. Read inside the open tick (the _mail_behind hook)."""
+    _batch(world, 1, [("user_text", "walked under the caller's limits")])
+    app.execute("SET statement_timeout = '25s'")
+    app.execute("SET lock_timeout = '750ms'")
+    seen = {}
+
+    def after_sweep(cur):
+        seen["limits"] = cur.execute("SELECT current_setting('statement_timeout') AS s, "
+                                     "current_setting('lock_timeout') AS l").fetchone()
+        return False
+
+    monkeypatch.setattr(ctxjob, "_mail_behind", after_sweep)
+    try:
+        report = _tick(app, world)
+    finally:
+        app.execute("RESET statement_timeout")
+        app.execute("RESET lock_timeout")
+    assert (seen["limits"]["s"], seen["limits"]["l"]) == ("25s", "750ms")
+    assert report.manifests_indexed == 1
 
 
 def test_with_the_gate_closed_nothing_is_embedded_and_opening_it_rewalks(app, world):
@@ -436,6 +548,25 @@ def test_a_mail_job_overdue_past_the_limit_is_walked_anyway_and_reported_as_an_e
     with pytest.raises(ctxjob.CtxJobFailed, match="overdue"):
         _tick(app, world)
     assert _state(world)[0] == _seq(world, m), "the walk ran before the error was raised"
+
+
+def test_an_overdue_tick_that_also_finds_no_provider_still_says_what_each_provider_did(app, world, monkeypatch):
+    """Codex on #673: the overdue error was raised before the report was returned, so it hid the provider outage."""
+    m = _batch(world, 1, [("user_text", "starved, and the GPU is away")])
+    monkeypatch.setattr(ctxjob, "_mail_behind", lambda cur: True)
+    assert _tick(app, world).stopped == "yield_to_mail"
+    monkeypatch.setattr(ctxjob, "YIELD_MAX_S", 0)
+    world["env"].hosts["same"].mode = "down"
+    with pytest.raises(ctxjob.CtxJobFailed) as got:
+        _tick(app, world)
+    line = str(got.value)
+    assert "overdue" in line and "then no admitted embed provider" in line and "no attempt was recorded" not in line, line
+    assert (_state(world)[0] or 0) == 0, "nothing was indexed"
+    world["env"].hosts["same"].mode = "same"                 # CONTROL: with the provider back, only the overdue part is said
+    with pytest.raises(ctxjob.CtxJobFailed) as got:
+        _tick(app, world)
+    assert "overdue" in str(got.value) and "no admitted" not in str(got.value)
+    assert _state(world)[0] == _seq(world, m)
 
 
 def test_a_newest_gen_with_no_chunks_is_still_recorded_as_the_sources_gen(app, world):
@@ -642,12 +773,17 @@ def test_an_unfinished_manifests_kept_vectors_survive_a_sweep_past_the_grace(app
                            (space,))
     world["owner"].execute("UPDATE ctx_index_state SET kept_at = kept_at - interval '2 hours' WHERE space = %s", (space,))
     space_obj = world["env"].space
+    # Each direct sweep starts due: its due check compares swept_at, written by the sweep before it in another
+    # session's transaction, with this transaction's now(), which can be the earlier of the two (gate fg673d: the
+    # control returned 0 inside the full run, 1 alone). The marker is what this test is about, not the cool-down.
+    world["owner"].execute("UPDATE ctx_index_state SET swept_at = NULL WHERE space = %s", (space,))
     with rls.projection_writer(app):
         with app.cursor(row_factory=dict_row) as cur:
             assert ctxjob._sweep_orphans(cur, space_obj) == 0
     assert _vectors(world) == 1, "the sweep took an unfinished manifest's kept vector"
     with world["owner"].transaction():
-        world["owner"].execute("UPDATE ctx_index_state SET kept_seqs = NULL, kept_at = NULL WHERE space = %s", (space,))
+        world["owner"].execute("UPDATE ctx_index_state SET kept_seqs = NULL, kept_at = NULL, swept_at = NULL "
+                               "WHERE space = %s", (space,))
         with world["owner"].cursor(row_factory=dict_row) as cur:
             assert ctxjob._sweep_orphans(cur, space_obj) == 1, "control: without the marker the grace alone sweeps it"
         raise psycopg.Rollback()
@@ -867,6 +1003,7 @@ def test_a_replay_only_tick_reports_a_provider_outage(app, world):
     world["env"].hosts["same"].mode = "down"
     report = _tick(app, world)
     assert report.replayed == 0 and report.stopped == "provider_unavailable"
+    assert report.attempts, "a replay-only outage carries what each provider did, as the main walk does"
     world["env"].hosts["same"].mode = "same"                 # control: back up, the replay completes
     assert _tick(app, world).replayed == 1
 
@@ -886,3 +1023,247 @@ def test_a_replay_that_cannot_fit_the_tick_fails_loudly_after_the_stuck_limit(ap
         assert _tick(app, world).stopped == "deadline"
     with pytest.raises(ctxjob.CtxJobFailed):
         _tick(app, world)
+
+
+def test_the_provider_failure_line_names_each_provider_and_its_reason():
+    """The job's last_error must say WHY (id, verdict, reason), as embedjob and graphwalk do; not only that no provider
+    was admitted. No database."""
+    refusal = {"id": "embed-hqb-5090", "verdict": "not_admitted",
+               "reason": "a canary is at cosine 0.998000 to the reference, below 0.999: a DIFFERENT space",
+               "min_cosine": 0.998}
+    report = ctxjob.Report("space-x", True, True, 3, 1, 0, 0, 0, 0, 0, 0, "provider_unavailable", True,
+                           (refusal, refusal))
+    line = ctxjob.provider_failure_message(report)
+    assert line.startswith("space-x: 1 manifest(s) indexed, then no admitted embed provider. ")
+    assert "embed-hqb-5090: not_admitted (a canary is at cosine 0.998000" in line
+    assert line.count("embed-hqb-5090") == 1, "the same attempt is not repeated"
+    empty = ctxjob.provider_failure_message(ctxjob.Report("space-x", True, True, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                          "provider_unavailable", True))
+    assert "no attempt was recorded" in empty
+    long_one = {"id": "p", "verdict": "failed", "reason": "x" * 900}
+    long_reason = ctxjob.provider_failure_message(ctxjob.Report(
+        "s", True, True, 0, 0, 0, 0, 0, 0, 0, 0, "provider_unavailable", True, (long_one,)))
+    assert len(long_reason) < 400, "a long provider reason is cut"
+
+
+def _outage(n, *, reason="r" * 200, stopped="provider_unavailable", name="p"):
+    attempts = tuple({"id": f"{name}{i:03d}", "verdict": "failed", "reason": f"{i:03d}" + reason} for i in range(n))
+    return ctxjob.Report("space-x", True, True, 3, 1, 0, 0, 0, 0, 0, 0, stopped, True, attempts)
+
+
+def test_the_stored_failure_line_never_loses_a_provider_silently():
+    """Codex on #673: the runner cuts the WHOLE error, so a line of long reasons lost its last providers. This builds the
+    text the runner stores and checks nothing is cut. No database."""
+    from apps.jobs import runner
+
+    def stored(message):
+        full = f"CtxJobFailed: {message}"
+        assert full == full[:runner.LAST_ERROR_MAX], (len(full), "the runner would cut it")
+        return full
+
+    for build in (ctxjob.provider_failure_message, ctxjob.overdue_failure_message):
+        for n in (1, 2, 7, 8, 9, 10, 11, 20, 40, 60):
+            line = stored(build(_outage(n)))
+            assert all(f"p{i:03d}: failed" in line for i in range(n)), (build.__name__, n, line)
+            assert "more not shown" not in line
+        # Too many for even the ids: the line says exactly how many it left out, and the two numbers add up.
+        for n in (200, 1000):
+            line = stored(build(_outage(n)))
+            shown = sum(f"p{i:03d}: failed" in line for i in range(n))
+            assert 0 < shown < n and f"and {n - shown} more not shown" in line, (build.__name__, n, shown, line)
+    # Short reasons are shown whole, with no note about cutting.
+    short = ctxjob.provider_failure_message(_outage(10, reason="x"))
+    assert "p009: failed (009x)" in short and "reasons" not in short
+    # The overdue line adds nothing about providers when the tick didn't stop for one.
+    assert "provider" not in ctxjob.overdue_failure_message(_outage(0, stopped=None))
+
+
+def _named(ids, *, reason="HTTP 503", space="space-x"):
+    attempts = tuple({"id": i, "verdict": "failed", "reason": reason} for i in ids)
+    return ctxjob.Report(space, True, True, 0, 0, 0, 0, 0, 0, 0, 0, "provider_unavailable", True, attempts)
+
+
+_BOTH = (ctxjob.provider_failure_message, ctxjob.overdue_failure_message)
+
+
+def test_providers_whose_long_ids_share_a_beginning_stay_separate():
+    """Codex on 7fad444b: ids were cut at 80 characters BEFORE duplicates were removed, so two providers became one."""
+    for build in _BOTH:
+        a, b = "x" * 80 + "A", "x" * 80 + "B"
+        line = build(_named([a, b, a]))
+        assert line.count(f"{a}: failed") == 1 and line.count(f"{b}: failed") == 1, "full ids are shown when they fit"
+        # Too long to show in full: shorter labels, still one for each provider and all different.
+        line = build(_named(["q" * 5000 + str(i) for i in range(5)]))
+        labels = re.findall(r"q{60}\{#[0-9a-f]{8}\}: failed", line)
+        assert len(labels) == len(set(labels)) == 5 and "not shown" not in line, line
+        # Too many even for short labels: shown and not shown add up to the real number of providers.
+        for n in (50, 400):
+            line = build(_named(["q" * 5000 + str(i) for i in range(n)]))
+            shown = set(re.findall(r"q{60}\{#[0-9a-f]{8}\}: failed", line))
+            assert 0 < len(shown) < n and line.endswith(f"and {n - len(shown)} more not shown"), (n, line)
+            assert len(line) <= ctxjob.FAILURE_LINE_MAX
+        # One provider with two different verdicts keeps both of them, whatever the reasons.
+        two = _named(["p"])
+        two = dataclasses.replace(two, attempts=two.attempts + ({"id": "p", "verdict": "not_admitted", "reason": "r"},))
+        assert "p: failed" in build(two) and "p: not_admitted" in build(two)
+
+
+def test_no_provider_is_left_out_while_all_of_them_fit():
+    """Codex on 7fad444b: at 129 providers, the optional note about reasons pushed out ids that fit without it. This works
+    out the limit separately, for every count on both sides of it."""
+    crossed = set()
+    for space in ("space-x", "s" * 40, "s" * 80, "s" * 500):
+        head = f"{space[:80]}: 0 manifest(s) indexed, then no admitted embed provider. "
+        for n in range(90, 180):
+            ids = [f"p{i:03d}" for i in range(n)]
+            whole = head + "; ".join(f"{i}: failed" for i in ids)
+            line = ctxjob.provider_failure_message(_named(ids, reason="r" * 200, space=space))
+            shown = sum(f"{i}: failed" in line for i in ids)
+            fits = len(whole) <= ctxjob.FAILURE_LINE_MAX
+            crossed.add(fits)
+            assert len(line) <= ctxjob.FAILURE_LINE_MAX
+            if fits:
+                assert shown == n and "more not shown" not in line, (space[:5], n, len(whole), line[-60:])
+            else:
+                assert line.endswith(f"and {n - shown} more not shown"), (n, line[-60:])
+                # and it shows as many as it can: one more label, with the count after it, would not fit
+                one_more = head + "; ".join(f"{i}: failed" for i in ids[:shown + 1])
+                rest = n - shown - 1
+                assert len(one_more) + (len(f"; and {rest} more not shown") if rest else 0) > ctxjob.FAILURE_LINE_MAX
+    assert crossed == {True, False}, "CONTROL: both sides of the limit were tested"
+    # A very long space name can't push the line past the limit either.
+    for build in _BOTH:
+        assert len(build(_named(["p"], space="s" * 9000))) <= ctxjob.FAILURE_LINE_MAX
+
+
+def test_shortening_never_makes_an_id_longer_or_leaves_out_one_that_fits():
+    """Codex on b77891db: every id over 60 characters became longer than 60, so slightly longer ids got no shorter, and
+    two providers were left out although all 24 fitted. A short label is now at most 60 + 3 + 8 = 71 characters."""
+    for size in range(1, 140):
+        full = "m" * size
+        label = ctxjob._short_ids([full])[full]
+        assert len(label) == min(size, 71) and (label == full) == (size <= 71), (size, label)
+    mixed = ["L" * 2500] + [f"{i:02d}" + "m" * 59 for i in range(23)]          # one long id, and 23 of 61 characters
+    for build in _BOTH:
+        for count in range(2, len(mixed) + 1):
+            line = build(_named(mixed[:count], reason="r" * 200))
+            shown = line.count(": failed")
+            assert len(line) <= ctxjob.FAILURE_LINE_MAX
+            assert shown == count or line.endswith(f"and {count - shown} more not shown"), (build.__name__, count, line[-60:])
+    whole = ctxjob.provider_failure_message(_named(mixed, reason="r" * 200))
+    assert whole.count(": failed") == 24 and "not shown" not in whole, "Codex's example: all 24 fit, so all 24 are shown"
+    assert all(i in whole for i in mixed[1:]), "the 61-character ids are shown in full"
+
+
+@pytest.mark.parametrize("bad", ["\x00", "\n", "\r", "\x1b", chr(0xD800), chr(0xDFFF), chr(0x2028), chr(0x7F)])
+def test_an_unusual_character_in_an_id_can_never_replace_the_failure_line(bad):
+    """Codex on b77891db: a lone surrogate made the hash raise, and a NUL can't be stored in PostgreSQL text. In a short id,
+    in a long id that must be shortened, at any position, and in the verdict and the reason."""
+    from apps.jobs import runner
+
+    mark = f"{{u+{ord(bad):x}}}"
+    for build in _BOTH:
+        for provider in ("p" + bad, "q" * 70 + bad + "z", "q" * 5000 + bad, bad + "q" * 5000, "q" * 40 + bad + "q" * 5000):
+            report = _named([provider, provider + "other"], reason="why " + bad)
+            report = dataclasses.replace(report, attempts=report.attempts + ({"id": "v", "verdict": "no" + bad, "reason": ""},))
+            stored = f"CtxJobFailed: {build(report)}"
+            stored.encode("utf-8")                                    # what PostgreSQL is sent: no lone surrogate
+            assert "\x00" not in stored and stored.isprintable() and len(stored) <= runner.LAST_ERROR_MAX
+            assert "no admitted embed provider" in stored, "the real failure is still what it says"
+            assert f"v: no{mark}" in stored and stored.count(": failed") == 2, stored
+    # What is shown can't be confused with a real id that spells the same thing.
+    line = ctxjob.provider_failure_message(_named(["a" + bad, "a" + mark]))
+    assert f"a{mark}: failed" in line and "a{" + mark + ": failed" in line, line
+
+
+def test_two_short_labels_are_never_the_same(monkeypatch):
+    """Two long ids can share their first 60 characters AND the first 8 hex digits of their hash. Then every hash in the
+    line gets longer. A real pair is too rare to find, so the hash is replaced with one whose first 8 digits never differ."""
+    class _Hash:
+        def __init__(self, data):
+            self.data = data
+
+        def hexdigest(self):
+            return "0" * 8 + hashlib.sha256(self.data).hexdigest()[8:]
+
+    class _Hashlib:
+        sha256 = _Hash
+
+    ids = ["q" * 3000 + str(i) for i in range(3)]
+    plain = ctxjob._short_ids(ids)
+    assert all(len(label) == 71 for label in plain.values()), "CONTROL: the 8-digit labels are normally enough"
+    monkeypatch.setattr(ctxjob, "hashlib", _Hashlib)
+    labels = ctxjob._short_ids(ids)
+    assert len(set(labels.values())) == 3 and all(len(label) == 60 + 3 + 16 for label in labels.values()), labels
+    line = ctxjob.provider_failure_message(_named(ids))
+    assert line.count(": failed") == 3 and all(label in line for label in labels.values())
+
+
+#: Everything _shown can write, and everything a short label can be. No text matches both.
+_WHOLE = re.compile(r"(?:[^{]|\{\{|\{u\+[0-9a-f]+\})*", re.S)
+_SHORT = re.compile(r"(?:[^{]|\{\{|\{u\+[0-9a-f]+\})*\{#(?:[0-9a-f]{8}|[0-9a-f]{16}|[0-9a-f]{64})\}", re.S)
+
+
+def test_no_real_id_can_look_like_another_ids_short_label():
+    """Codex on 1df44cd1: a real id could spell out another id's label at every hash length, so the last step still left two
+    the same. Here real ids spell out every label of a long id, as it was written before and as it is written now."""
+    long_id = "q" * 3000
+    digest = hashlib.sha256(long_id.encode()).hexdigest()
+    spelled = [start + form.format(digest[:n]) for start in ("q" * 60, "q" * 59, "")
+               for n in ctxjob._HASH_LENGTHS for form in ("~{}", "{{#{}}}", "{{{{#{}}}")]
+    for ids in ([long_id, *spelled], [*spelled, long_id]):                     # whichever comes first
+        labels = ctxjob._short_ids(ids)
+        assert len(set(labels.values())) == len(ids)
+        assert labels[long_id] == "q" * 60 + "{#" + digest[:8] + "}", "no real id made the hash longer"
+        for full, label in labels.items():
+            assert bool(_SHORT.fullmatch(label)) != bool(_WHOLE.fullmatch(label)), label
+            assert _WHOLE.fullmatch(ctxjob._shown(full)) and not _SHORT.fullmatch(ctxjob._shown(full))
+    for build in _BOTH:                                                        # and in both failure lines
+        for real in spelled:
+            line = build(_named([long_id, real]))
+            labels = ctxjob._short_ids([long_id, real])                        # a long real id is shortened too
+            assert labels[long_id] != labels[real] and line.count(": failed") == 2, line
+            assert all(line.count(f"{label}: failed") == 1 for label in labels.values()), (labels, line)
+
+
+def test_a_short_label_is_never_cut_inside_a_doubled_brace_or_a_code_point():
+    """A cut there would leave half of it at the end. With the marker after it, a left-over "{" would look like a real one."""
+    for size in range(40, 62):
+        for special in ("{", chr(0), chr(0xD800), chr(0x10FFFF), "{" * 5):
+            full = "q" * size + special + "z" * 3000
+            label = ctxjob._short_ids([full])[full]
+            start = label[:label.rindex("{#")]
+            assert _SHORT.fullmatch(label) and not _WHOLE.fullmatch(label) and len(start) <= ctxjob._SHORT_ID, label
+            # the start is whole pieces from the front of the full text: the longest run of them that fits
+            pieces = ctxjob._pieces(full)
+            kept = next(n for n in range(ctxjob._SHORT_ID + 1, -1, -1) if len("".join(pieces[:n])) <= ctxjob._SHORT_ID)
+            assert start == "".join(pieces[:kept])
+            # CONTROL: the real id this label would be mistaken for has another label
+            twin = start.replace("{{", "{") + label[len(start):]
+            both = ctxjob._short_ids([full, twin])
+            assert both[full] == label and both[twin] != label
+
+
+def test_even_two_equal_full_hashes_get_different_labels(monkeypatch):
+    """The last step. A real SHA-256 collision can't be made, so the hash is replaced with one that is always the same."""
+    class _Hash:
+        def __init__(self, _data):
+            pass
+
+        def hexdigest(self):
+            return "a" * 64
+
+    class _Hashlib:
+        sha256 = _Hash
+
+    monkeypatch.setattr(ctxjob, "hashlib", _Hashlib)
+    ids = ["q" * 300 + str(i) for i in range(3)]
+    labels = ctxjob._short_ids(ids)
+    assert len(set(labels.values())) == 3
+    assert labels[ids[0]] == "q" * 60 + "{#" + "a" * 64 + "}" and [labels[i] for i in ids[1:]] == ids[1:], "the first is short, the rest whole"
+    assert ctxjob._short_ids(ids) == labels, "the same ids always get the same labels"
+    many = ["q" * 3000 + str(i) for i in range(5)]
+    for build in _BOTH:                                                        # whole ids that don't fit are still counted
+        line = build(_named(many))
+        shown = line.count(": failed")
+        assert len(line) <= ctxjob.FAILURE_LINE_MAX and line.endswith(f"and {len(many) - shown} more not shown") and shown == 1

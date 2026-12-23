@@ -7,8 +7,12 @@ Thank you for looking at MeshyChat. This is an early source release of a working
 1. Use CPython 3.13 and PostgreSQL 16 (see the Quick start in [README.md](README.md)).
 2. Install what the repository declares:
    `pip install -r requirements.txt -r requirements-dev.txt -c requirements.lock.txt`
-3. Run the tests that cover your change. The suite needs a PostgreSQL server it may create a database on:
-   `MESHY_TEMPLATE_DSN=postgresql://USER@HOST:5432/postgres python -m pytest tests/ -q`
+3. Run the tests that cover your change. The suite needs a PostgreSQL server it may create a database on, and it
+   connects as the role `meshychat_owner`, which must be a superuser (the CI workflow and the Docker quick start
+   create it as the server's first user):
+   `MESHY_TEMPLATE_DSN=postgresql://meshychat_owner@HOST:5432/postgres python -m pytest tests/ -q`
+   With another user three tests of the connection's role fail. Run the suite in a git clone: six tests run git on
+   the tree and fail in an unpacked archive.
    The full suite takes a long time; the CI workflow (`.github/workflows/fast-checks.yml`) runs a small subset on
    every push and pull request. Say in the pull request which test files you ran and which you did not.
 

@@ -64,10 +64,26 @@ class TokenBucketLimiter:
 sig_auth_peer_limiter = TokenBucketLimiter(SIG_AUTH_BURST, SIG_AUTH_REFILL_PER_SEC)
 sig_auth_ip_limiter = TokenBucketLimiter(SIG_AUTH_IP_BURST, SIG_AUTH_IP_REFILL_PER_SEC)
 
+#: GET /v1/auth/dpop-nonce. A listener-bound peer needs a fresh nonce for EVERY request,
+#: polls included (apps/peers/dpop_nonce.py), so the sign-in bucket above (10, then one per
+#: 5 s) would starve its polling. The route only answers a bound peer on its own listener,
+#: so this bucket is per peer and sized for polling: 120, then 4 per second. The reader's own
+#: worst case (oxxxxxx, 18 Nov) is serial reads polling every 0.5 s for up to about 120 s, i.e.
+#: 2 per second sustained plus a burst of 3 per read, so this is twice its peak.
+DPOP_NONCE_BURST = 120
+DPOP_NONCE_REFILL_PER_SEC = 4.0
+dpop_nonce_limiter = TokenBucketLimiter(DPOP_NONCE_BURST, DPOP_NONCE_REFILL_PER_SEC)
+
+
+def dpop_nonce_rate_check(peer_id: str, *, now: float | None = None) -> bool:
+    """Return False when a nonce request must be refused with 429. `now` is for tests."""
+    return dpop_nonce_limiter.allow(f"dpop-nonce:peer:{peer_id}", now=now)
+
 
 def reset_all() -> None:
     sig_auth_peer_limiter.reset()
     sig_auth_ip_limiter.reset()
+    dpop_nonce_limiter.reset()
 
 
 def _parse_ip(value: str | None):
