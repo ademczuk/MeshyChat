@@ -71,13 +71,13 @@ def test_s4_channel_startup_retries_corrupt_checkpoint_once_and_recovers(tmp_pat
             assert channel.LAST_ERRORS[ident["name"]]["phase"] == "startup"
         elif len(sleeps) == 2:
             os.remove(bank_file)
-        elif sec == 1:
+        elif sec == 1 or len(sleeps) > 12:      # a pass that keeps failing ends the test; it never retries for ever
             raise _StopTail()
 
     monkeypatch.setattr(channel, "send", lambda obj: pushed.append((obj["params"]["content"], obj["params"]["meta"])))
     monkeypatch.setattr(channel.postbox_os, "try_lock", lambda fd: (lock_fds.append(fd), real_try_lock(fd))[1])
     monkeypatch.setattr(channel, "_deliver_once",
-                        lambda i, b, opts=None: (_ for _ in ()).throw(OSError(28, "disk full")) if armed.pop("fail", False) else real_deliver(i, b, opts))
+                        lambda i, b, opts=None, *rest: (_ for _ in ()).throw(OSError(28, "disk full")) if armed.pop("fail", False) else real_deliver(i, b, opts, *rest))
     monkeypatch.setattr(channel.time, "sleep", on_sleep)
     try:
         with pytest.raises(_StopTail):
@@ -102,7 +102,12 @@ def test_s4_channel_startup_retries_corrupt_checkpoint_once_and_recovers(tmp_pat
             raise OSError(28, "disk full on initial commit")
         return orig_commit(self, end, events)
 
+    f_sleeps = []
+
     def f_sleep(sec):
+        f_sleeps.append(sec)
+        if len(f_sleeps) > 12:                  # a pass that keeps failing ends the test; it never retries for ever
+            raise _StopTail()
         if sec == channel.RETRY_S:
             with open(fresh_id["log"], "a", encoding="utf-8") as lf:
                 lf.write(json.dumps({"event": "message", "role": "to", "key": "msg/arrived-during-retry", "version": 1,

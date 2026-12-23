@@ -320,21 +320,27 @@ def test_a_seq_cursor_is_answered_in_kind_without_the_parameter(client, owner):
 # names the row AT its position too, and a cursor whose row is not at that place in the
 # current numbering is placed again from that row, by `(created_at, id)`.
 
-def _once_more_if_deadlocked(conn, step):
-    """Run `step`; if Postgres chose it as a deadlock victim, roll back and run it once more.
+def _rerun_if_deadlocked(conn, step, tries: int = 3, pause_s: float = 1.0):
+    """Run `step`; if Postgres chose it as a deadlock victim, roll back, wait `pause_s` and run it again, at most
+    `tries` times in all.
 
     This test deletes shared_memory rows, which wakes autovacuum on that table, and a down script's
     ACCESS EXCLUSIVE lock can then deadlock with it (mg385j on 25 Oct; issue #367, #374's gate on 23 Oct).
     Each step is one transaction: 046's down wraps itself in BEGIN/COMMIT, the other downs run in the
     connection's implicit one, and the migrator commits each file with its ledger row and rolls back the one
-    that failed. So the victim's work is gone and the rerun starts from the same point. A second deadlock, or
-    any other error, still fails the test.
+    that failed. So the victim's work is gone and the rerun starts from the same point. One rerun was not
+    enough: on gate fg677s (25 Nov) the rerun deadlocked too, at once, with the same other session still in
+    its transaction. The pause after the rollback probably lets that session finish first (seen once). A deadlock on the last try,
+    or any other error, still fails the test.
     """
-    try:
-        return step()
-    except psycopg.errors.DeadlockDetected:
-        conn.rollback()
-        return step()
+    for attempt in range(1, tries + 1):
+        try:
+            return step()
+        except psycopg.errors.DeadlockDetected:
+            if attempt == tries:
+                raise
+            conn.rollback()
+            time.sleep(pause_s)
 
 
 def _round_trip_023(owner) -> None:
@@ -359,14 +365,17 @@ def _round_trip_023(owner) -> None:
     059, edit) widens `mesh_commit_order`'s kinds and its trigger stamps into it, 027 (divergence
     053, redaction) alters it and its trigger stamps into it too, and 023's down DROPS that
     table. 046 renames 042's tenant predicate, so its down runs first before 042 restores
-    the historical function body. The downs run 046, 045, 044, 042, 040, 039, 037, 036, 035, 034, 031, 029, 027, 023, then the migrator restores those versions
+    the historical function body. 063 dropped idx_shared_memory_value_trgm, and both 046 and its down rename a column
+    of that index, so down/063 runs first of all and gives the index back (down/046 would stop on a missing relation
+    without it), and 063 is applied again at the end. The downs run 063, 058, 046, 045, 044, 042, 040, 039, 037, 036, 035, 034, 031, 029, 027, 023, then the migrator restores those versions
     (the versions in between were never rolled back; 038 adds a column to mesh_presence, 041 a function over skill_calls
     and 043 grants on files, and none of them stands on any of these). Leaving 031 in the ledger while
     dropping its table would silently lose its trigger for the rest of the suite, and leaving
     034 there would silently lose its tombstone keys."""
     from apps.core import sqlmigrate
     root = Path(__file__).resolve().parent.parent
-    downs = [root / "sql_meshychat" / "down" / "058_mesh_route_usage_transcript_search_down.sql",
+    downs = [root / "sql_meshychat" / "down" / "063_drop_unbounded_value_trgm_index_down.sql",
+             root / "sql_meshychat" / "down" / "058_mesh_route_usage_transcript_search_down.sql",
              root / "sql_meshychat" / "down" / "046_p2_meshychat_names_down.sql",
              root / "sql_meshychat" / "down" / "045_mesh_route_usage_card_purpose_down.sql",
              root / "sql_meshychat" / "down" / "044_mesh_route_usage_cards_down.sql",
@@ -384,7 +393,7 @@ def _round_trip_023(owner) -> None:
     with psycopg.connect(DSN) as conn:
         for down in downs:
             body = down.read_text(encoding="utf-8")
-            _once_more_if_deadlocked(conn, lambda body=body: (conn.execute(body), conn.commit()))
+            _rerun_if_deadlocked(conn, lambda body=body: (conn.execute(body), conn.commit()))
         # The rollback runner removes a migration's ledger entry after its down body.
         # This test runs 046's body directly so its object names are available to 042's
         # historical body, then mirrors that runner step before the forward reapply.
@@ -392,8 +401,8 @@ def _round_trip_023(owner) -> None:
         conn.commit()
         before = set(sqlmigrate.applied(conn, "meshychat_migrations"))
         conn.commit()
-        _once_more_if_deadlocked(conn, lambda: sqlmigrate.migrate(
-            conn, sql_dir=root / "sql_meshychat", ledger="meshychat_migrations", upto=58, verbose=False))
+        _rerun_if_deadlocked(conn, lambda: sqlmigrate.migrate(
+            conn, sql_dir=root / "sql_meshychat", ledger="meshychat_migrations", upto=63, verbose=False))
         # From the ledger, not migrate()'s return: after a rerun, the return lists only what the rerun applied.
         ran = {"versions": sorted(set(sqlmigrate.applied(conn, "meshychat_migrations")) - before)}
         conn.commit()
@@ -418,7 +427,7 @@ def _round_trip_023(owner) -> None:
             "'meshy_mesh_redaction_stamp', 'meshy_mesh_edit_stamp')").fetchall())
         assert stampers == dict.fromkeys(stampers, ["search_path=pg_catalog, public, pg_temp"]) and len(
             stampers) == 3, f"the rollback round trip did not restore 042's stampers: {stampers}"
-    assert ran["versions"] == [23, 27, 29, 31, 34, 35, 36, 37, 39, 40, 42, 44, 45, 46, 58], ran
+    assert ran["versions"] == [23, 27, 29, 31, 34, 35, 36, 37, 39, 40, 42, 44, 45, 46, 58, 63], ran
 
 
 def test_a_saved_seq_cursor_is_read_in_the_numbering_it_came_from(client, owner):
@@ -585,16 +594,23 @@ def _steps(*outcomes):
 def test_one_deadlock_is_rolled_back_and_run_once_more():
     conn = _FakeConn()
     step, calls = _steps(psycopg.errors.DeadlockDetected("deadlock detected"), "second")
-    assert _once_more_if_deadlocked(conn, step) == "second"
+    assert _rerun_if_deadlocked(conn, step, pause_s=0) == "second"
     assert (len(calls), conn.rollbacks) == (2, 1)
 
 
-def test_a_second_deadlock_still_fails():
+def test_a_second_deadlock_is_rolled_back_and_run_a_third_time():
     conn = _FakeConn()
-    step, calls = _steps(psycopg.errors.DeadlockDetected("first"), psycopg.errors.DeadlockDetected("second"), "never")
-    with pytest.raises(psycopg.errors.DeadlockDetected, match="second"):
-        _once_more_if_deadlocked(conn, step)
-    assert len(calls) == 2
+    step, calls = _steps(psycopg.errors.DeadlockDetected("first"), psycopg.errors.DeadlockDetected("second"), "third")
+    assert _rerun_if_deadlocked(conn, step, pause_s=0) == "third"
+    assert (len(calls), conn.rollbacks) == (3, 2)
+
+
+def test_a_third_deadlock_still_fails():
+    conn = _FakeConn()
+    step, calls = _steps(*(psycopg.errors.DeadlockDetected(n) for n in ("first", "second", "third")), "never")
+    with pytest.raises(psycopg.errors.DeadlockDetected, match="third"):
+        _rerun_if_deadlocked(conn, step, pause_s=0)
+    assert (len(calls), conn.rollbacks) == (3, 2)
 
 
 def test_any_other_error_fails_with_no_rerun():
@@ -602,5 +618,5 @@ def test_any_other_error_fails_with_no_rerun():
         conn = _FakeConn()
         step, calls = _steps(error, "never")
         with pytest.raises(type(error)):
-            _once_more_if_deadlocked(conn, step)
+            _rerun_if_deadlocked(conn, step, pause_s=0)
         assert (len(calls), conn.rollbacks) == (1, 0), error

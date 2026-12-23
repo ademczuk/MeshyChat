@@ -781,8 +781,16 @@ def test_help_wanted_still_lists_an_ask_answered_only_by_a_redacted_reply(owner)
     asker_l, other_l = dict(asker, label=asker["name"]), dict(other, label=other["name"])
     redacted_ask, _ = _row_at(owner, asker_l, {"to": ["all"], "requires_ack": True,
                                                 "thread_id": f"help-red-{uuid.uuid4().hex[:6]}"}, day)
-    _row_at(owner, other_l, {"redacted": True, "reason_code": "test", "redacted_at": day.isoformat(),
-                             "to": [asker["name"]], "in_reply_to": redacted_ask}, day + _dt.timedelta(minutes=2))
+    tomb_key, tomb_id = _row_at(owner, other_l, {"redacted": True, "reason_code": "test", "redacted_at": day.isoformat(),
+                                                 "to": [asker["name"]], "in_reply_to": redacted_ask},
+                                day + _dt.timedelta(minutes=2))
+    # The redaction RECORD memory.redact writes with the tombstone (sql_meshychat/027); the filter tests it.
+    with rls.server_internal(owner):
+        with owner.cursor() as cur:
+            cur.execute("INSERT INTO shared_memory_redaction (memory_id, namespace, key, version, redacted_by_peer_id,"
+                        " redacted_by_owner_id, acted_as, reason_code, request_signed_bytes) VALUES"
+                        " (%s,%s,%s,1,%s,%s,'author','client_name','\\x00')",
+                        (tomb_id, NS, tomb_key, other["peer_id"], other["owner_id"]))
     plain_ask, _ = _row_at(owner, asker_l, {"to": ["all"], "requires_ack": True,
                                              "thread_id": f"help-red-2-{uuid.uuid4().hex[:6]}"},
                            day + _dt.timedelta(minutes=1))

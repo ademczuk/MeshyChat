@@ -96,11 +96,22 @@ anchor, thread and reply chain are still an answer.
 
 ## Configuration, documented, not hardcoded
 
-**HQD runs NO model servers.** By operator ruling (2026-09-23) this box is dedicated to the
-mesh, so there is no `127.0.0.1` fallback to declare here: the providers are HQB's, on the
-LAN. An earlier version of this file listed this box's own embedder (`:8103`) and reranker
-(`:8100`) as fallbacks; do not restore them. A deployment on a box that does serve models
-may add its own entries, by IP literal (MUST-8 below).
+**HQD serves its own embedder since 14 Dec 2026**, on `127.0.0.1:7875`, and declares its own
+reranker on `127.0.0.1:7876` (operator, 14 Dec 2026: HQB is leaving MeshyChat work, so the
+ruling of 2026-09-23 that this box runs no model servers no longer covers these two). How they
+are started, capped and stopped is in `deploy/hqd/models/README.md`. Two facts from that day
+that the list below depends on:
+
+- The embedder is admitted on every call by the space's canaries (0.999659 against the stored
+  reference on this box's GTX 1070), so vectors from HQD and from HQB are one space.
+- The reranker ranks like HQB's but is OFF on HQD by a flag file until it fits the box's RAM. A
+  declared provider whose port is closed costs one refused connection (about 2 s) per
+  `RERANK_COOLDOWN_S`, then the next entry answers. A declared provider on a host that is
+  powered off costs the whole timeout instead: take a host out of the list before it goes dark.
+
+Only these two loopback ports are HQD's. An earlier version of this file listed `:8103` and
+`:8100`; do not restore them (`tests/test_no_loopback_model_examples.py` refuses any other
+loopback model port). Entries are IP literals (MUST-8 below).
 
 `MESHY_MODEL_PROVIDERS` is the modelhost registry (`apps/modelhost/registry.py`). The
 ORDER of the list is the preference order. The ids are the ones the end-to-end run of
@@ -111,6 +122,10 @@ declares.
 
 ```json
 [
+  {"id": "embed-hqd-1070",  "kind": "embed",  "base_url": "http://127.0.0.1:7875",
+   "model": "embeddinggemma-300m", "space": "embeddinggemma-300m/768/retrieval-v1"},
+  {"id": "rerank-hqd-1070", "kind": "rerank", "base_url": "http://127.0.0.1:7876",
+   "model": "bge-reranker-v2-m3"},
   {"id": "embed-hqb-5090",  "kind": "embed",  "base_url": "http://192.168.50.10:7875",
    "model": "embeddinggemma-300m", "space": "embeddinggemma-300m/768/retrieval-v1"},
   {"id": "rerank-hqb-5090", "kind": "rerank", "base_url": "http://192.168.50.10:7876",
@@ -120,8 +135,11 @@ declares.
 ]
 ```
 
-With one embedder there is no failover: while HQB's embedder is down the job commits its
-progress and fails the tick (E1), and search answers from the lexical arm alone with
+Production declares the first four (no chat provider: HQB's chat model has not run since
+October, and thread summaries answer `E_CHAT_UNAVAILABLE` without one). The order is the
+failover order: HQD's embedder first, HQB's while it is still listed. With no embedder
+answering, the job commits its progress and fails the tick (E1), and search answers from
+the lexical arm alone with
 `method: "lexical"` (`"lexical+rerank"` when the reranker scored it) and `degraded` saying
 why (or `E_EMBED_UNAVAILABLE` when the lexical arm has nothing either). With the reranker
 down, a search, reranked by default, still answers in fused order with `reranked: false`,
@@ -338,3 +356,17 @@ unless it clears them. On HQB it did not (divergence 032 has the numbers).
     pytest tests/test_meshsem_related.py tests/test_meshsem_related_routes.py \
            tests/test_meshsem_related_calibration.py -q
     MESHY_LIVE_MODELS=1 pytest tests/test_meshsem_related_live.py -q -s   # HQB, synthetic
+
+
+## Safe search (divergence 114)
+
+    POST /v1/mesh/safe-search   {"q": "...", "scope": "mail" | "transcript", "k": 1..10}
+
+Pointers only (keys, thread, sender, date, rank; for transcripts the source, gen, batch and ordinals), over the asker's
+own mail or own transcript entries. Lexical only, one at a time on the whole server, never touches the in-process mail index (it scores the asker's rows from their stored terms),
+refused under the free-memory floor. Off unless `MESHY_SAFE_SEARCH` is set, and only for seats in
+`MESHY_SAFE_SEARCH_ALLOW` (Claude seats; a Codex seat is refused even when listed). It also needs
+`MESHY_SAFE_SEARCH_AUDIT_KEY` (hex, 32 bytes or more) and `MESHY_SAFE_SEARCH_EXCLUDE_FILE`
+(`{"keys": [...], "threads": [...]}`). `apps/meshsem/safesearch.py` has the rules.
+
+    pytest tests/test_safe_search.py -q

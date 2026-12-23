@@ -1,0 +1,66 @@
+-- no-transaction
+-- MeshyChat divergence (draft): the trigram index covers the first 8,000 characters of a value, not all of it.
+--
+-- WHY. idx_shared_memory_value_trgm (sql/106, renamed by sql_meshychat/046) indexes ALL the text of a
+-- value. A write of a 65 KB transcript-context value adds the trigrams of 65,000 characters to the
+-- index's pending list in ONE insert. With the list limit lowered to 512 kB on 24 Nov 2026 that one write
+-- fills most of the list and the insert flushes it inline: the 8 to 24 s writes (and the 30 s
+-- statement_timeout cancels) that remain after the limit was lowered were all such values (measured
+-- 10:34 to (time withheld): 22 values of 50 KB or more, 7 over 4 s; 1,229 smaller values, 1 over 4 s).
+-- The only code that can use the index is the dashboard memory-explorer search (apps/dashboard/queries.py,
+-- MEMORY_SEARCH_SQL); the production access log showed no request to /v1/dashboard/... in 8 days.
+--
+-- WHAT THIS IS. A second GIN trigram index on left(meshychat_jsonb_values_text(value), 8000), with the
+-- pending list capped at 512 kB. A write now adds the trigrams of at most 8,000 characters (about 11% of
+-- the list). 90% of rows are shorter than that, so they are indexed whole; for the longer ones a trigram
+-- search finds text only in the first 8,000 characters.
+--
+-- THE OLD INDEX STAYS IN THIS FILE: it does not drop idx_shared_memory_value_trgm (CREATE INDEX CONCURRENTLY runs outside a transaction and the
+-- runner sends a file as ONE statement, see 028 and sql/106). A SEPARATE PULL REQUEST (stacked on this one, merged only after this is live, its index valid and the prefix code deployed) adds 063, which drops it, so a failed or interrupted 062
+-- never costs the old index. Merging the two in order is NOT enough: 063 must also be in a LATER deploy than this file, after the check below is true. Between the two every write pays BOTH indexes; dropping the old one is what removes the large flushes.
+--
+-- ONE STATEMENT, and NOT idempotent ON PURPOSE: there is no IF NOT EXISTS. A build that stops half way can leave an
+-- INVALID index of this name. With IF NOT EXISTS, a retry would skip that index, record this migration as applied, and
+-- leave the search with no usable index (Codex on #682). Without it, any index of this name, valid or not, stops the
+-- migration with an error and nothing is recorded.
+--
+-- IF THIS MIGRATION STOPS ON AN EXISTING INDEX: STOP, and leave that index where it is. That is the normal answer. The old
+-- full-value index still serves the OLD search expression, so don't deploy the code that needs the new one. A failed run,
+-- a missing ledger row, a matching definition, or the same indexrelid read twice does NOT prove that 062 made this index:
+-- an identical index may have been there before, and 062 stops on that one too. Nothing the runner or the deploy script
+-- writes today proves it. Decide what it is in a separate, reviewed plan. Don't rename it, don't drop it, and never write
+-- a ledger row by hand.
+--
+-- IT MAY BE DROPPED ONLY under such a plan, and only with evidence that was saved BEFORE the attempt. In one window, held
+-- from before the first check until after the last one, nothing else may change this name or run a migration (supervisor,
+-- deploys, other migrators and people included). All of these must be saved and agree:
+--   1. which database: current_database() and its oid in pg_database, pg_control_system().system_identifier, and
+--      pg_postmaster_start_time(). They must be the same in every session below, the migrator's included;
+--   2. which ledger: to_regclass('public.meshychat_migrations')::oid is not null and is the table the migrator uses
+--      (compare with to_regclass('meshychat_migrations')::oid in the migrator's own session), and
+--      SELECT count(*) FROM public.meshychat_migrations WHERE version = 62 is 0, before the attempt and just before the drop;
+--   3. before the attempt: to_regclass('public.idx_shared_memory_value_trgm_p8k') is null, so no index had this name;
+--   4. a record, made by that window's own tooling, that THIS file's statement started on that database, and when. A list
+--      of pending migrations, a deploy's exit code or a "started" marker is not that record;
+--   5. after the attempt, and again just before the drop, with the same indexrelid both times:
+--        SELECT i.indexrelid, i.indrelid::regclass, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid), c.reloptions,
+--               pg_get_userbyid(c.relowner) AS index_owner, pg_get_userbyid(t.relowner) AS table_owner
+--          FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid
+--         WHERE i.indexrelid = to_regclass('public.idx_shared_memory_value_trgm_p8k');
+--      The table is public.shared_memory, and the two owners are the same. The definition is exactly the statement below
+--      (GIN, left(meshychat_jsonb_values_text(value), 8000), gin_trgm_ops), and the only reloption is
+--      gin_pending_list_limit=512. Valid or not valid makes no difference to this decision.
+-- If anything is missing, differs or can't be confirmed, or there is a row for 62: STOP and drop nothing. With a row for 62,
+-- the runner skips 62, or refuses it if the checksum differs, so a drop would leave no index for the search.
+-- The drop is one statement, outside a transaction, on that same database, with the schema in its name (without it, the
+-- search path could pick another index):
+--   DROP INDEX CONCURRENTLY public.idx_shared_memory_value_trgm_p8k
+-- Then run the normal migrator, never this file by hand: only the migrator writes the ledger row. Still in the same window,
+-- check that the index from point 5 is valid and ready, that public.meshychat_migrations has one row for 62 (success true,
+-- and this file's SHA-384), and that the search's plan uses the index. A build that was already good is built again: that is
+-- the cost. The old full-value index stays throughout.
+-- The number 8000 is also apps/dashboard/queries.py MEMORY_SEARCH_PREFIX_CHARS: the query only uses the index
+-- when its expression is the same, character for character (tests/test_trgm_prefix_index.py holds both).
+CREATE INDEX CONCURRENTLY idx_shared_memory_value_trgm_p8k
+    ON shared_memory USING GIN (left(meshychat_jsonb_values_text(value), 8000) gin_trgm_ops)
+    WITH (gin_pending_list_limit = 512);

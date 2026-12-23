@@ -1,7 +1,7 @@
 """Read-only held-mail peek for meshy-mod's command Stop hook (held_stop.cjs).
 
 argv: <client checkout> <postbox config path> <identity name> [<consumer>[,<consumer>...]]
-Prints one JSON line: {"held": [{"key", "from", "held_at"}], "read": [keys], "error": str|null}.
+Prints one JSON line: {"held": [{"key", "from", "held_at", "role" when known}], "read": [keys], "error": str|null}.
 
 Keys, sender labels and held times only, never preview text. It never takes a lock or writes a file:
 delivery_bank.peek_bank is lock-free, and the identity's whole config entry goes to it, so the
@@ -56,6 +56,8 @@ def main(argv):
             key = h.get('key')
             if isinstance(key, str) and key not in held:
                 held[key] = {'key': key, 'from': h.get('from'), 'held_at': h.get('held_at')}
+                if isinstance(h.get('role'), str):
+                    held[key]['role'] = h['role']        # held_stop's wording: "cc message" only for cc copies
     return {'held': list(held.values()), 'read': _read_keys(delivery_bank, ident),
             'error': '; '.join(errors) if errors else None}
 

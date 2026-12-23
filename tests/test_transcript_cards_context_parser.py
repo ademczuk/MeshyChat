@@ -35,7 +35,8 @@ KEY_MARKER = "-----BEGIN PRIVATE KEY-----"
 
 
 # The fields v8 added (F3, 27 Oct 2026): a real v6 or v7 checkpoint has none of them.
-V8_KEYS = ("f3", "tool_pending", "tool_seen", "newest_time", "f3_dialect")
+V8_KEYS = ("f3", "tool_pending", "tool_seen", "newest_time", "f3_dialect",
+           "trim", "sent", "floor")     # the last three came with v9 (lean upload); none is in an older checkpoint
 
 
 def h(text):
@@ -941,9 +942,10 @@ def test_unscreened_subagent_final_report_keeps_its_secret_but_is_still_budgeted
 def test_the_checkpoint_carries_the_screens_and_refuses_a_namespace_that_disagrees():
     unscreened = parse_ns([meta("s"), assistant("a", "one")], "shared/transcript-context")
     state = json.loads(json.dumps(unscreened.state()))
-    # 8, pinned: the field set changed, so the version had to (v5 is refused; v6 codex/claude migrates through v7
-    # to v8; v6 antigravity could never exist and is refused; v7 of any dialect migrates to v8 with F3 off)
-    assert state["v"] == cp.STATE_VERSION == 8 and state["screens"] is False
+    # 9, pinned: the field set changed, so the version had to (v5 is refused; v6 codex/claude migrates through v7
+    # and v8 to v9; v6 antigravity could never exist and is refused; v7 of any dialect migrates with F3 off, v8 with
+    # the lean rules off)
+    assert state["v"] == cp.STATE_VERSION == 9 and state["screens"] is False
     old5 = {k: v for k, v in state.items() if k not in ("screens", "ag_hwm") + V8_KEYS}
     old5["v"] = 5
     try:
@@ -959,7 +961,7 @@ def test_the_checkpoint_carries_the_screens_and_refuses_a_namespace_that_disagre
     except ValueError as exc:
         raise AssertionError("v6 codex/claude checkpoint must migrate cleanly: %s" % exc) from exc
     assert old6.get("v") == 6 and "ag_hwm" not in old6, "caller v6 dict must not be mutated in place"
-    assert migrated6.state()["v"] == 8 and migrated6.state()["ag_hwm"] is None
+    assert migrated6.state()["v"] == 9 and migrated6.state()["ag_hwm"] is None
     old6_ag = dict(old6, dialect="antigravity")
     try:
         cp.ContextParser.from_state(old6_ag, denylist=[CLIENT])
@@ -2164,7 +2166,7 @@ def test_a_v7_kimi_checkpoint_from_main_resumes_as_v8_with_identical_items():
         v7["v"] = 7
         resumed = cp.ContextParser.from_state(v7, denylist=[CLIENT])
         assert v7["v"] == 7 and "f3" not in v7, "the caller's v7 dict is not mutated"
-        assert resumed.f3 is False and resumed.state()["v"] == 8
+        assert resumed.f3 is False and resumed.state()["v"] == 9
         for r in recs[cut:]:
             resumed.feed(r)
         resumed.finish()

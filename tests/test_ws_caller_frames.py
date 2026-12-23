@@ -254,10 +254,15 @@ def _slow_skill(owner, target: dict, name: str = "s6.slow", runtime_ms: int = 10
 
 
 async def _past_deadline(owner, call_id: str) -> None:
-    deadline = owner.execute("SELECT deadline_at FROM skill_calls WHERE call_id = %s",
-                             (call_id,)).fetchone()[0]
-    wait = (deadline - _dt.datetime.now(_dt.timezone.utc)).total_seconds()
-    await asyncio.sleep(max(0.0, wait) + 0.3)
+    """Return once the DATABASE clock says the call's deadline has passed. The janitor sweeps with the
+    database's now(), so waiting on this host's clock plus 0.3 s fails whenever the host runs ahead of
+    the database by more than 0.3 s (gates mg581s, mg588, mg613, fg679i)."""
+    for _ in range(400):
+        if owner.execute("SELECT deadline_at < clock_timestamp() FROM skill_calls WHERE call_id = %s",
+                         (call_id,)).fetchone()[0]:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("the call's deadline did not pass on the database clock within 20 s")
 
 
 # ============================================================================== T2

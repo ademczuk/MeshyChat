@@ -19,6 +19,8 @@
 pytest>=8.0            # proven on 8.0 through 9.1.1
 pytest-asyncio>=0.23   # proven on 1.4.0; the websocket consumer tests are async
 pytest-django>=4.9     # proven on 4.14.0; tests/test_meshguard.py uses its `client` fixture
+pytest-xdist>=3.8      # proven on 3.8.0 (with execnet 2.1.2); only tools/ci/local_gate.py --workers N
+                       # uses it. Without -n it changes nothing in a run (2 Dec 2026).
 websockets>=13.0       # proven on 17.1; `listen` in tools/meshy_node, the reference node
                        # client (imported only by that subcommand)
 psutil>=5.9            # proven on 7.2.2; the POSIX postbox reads its daemon's liveness from the

@@ -672,18 +672,25 @@ def adopt(path: Path, base_url: str, *, from_state: Path, memory_peer_id: str) -
 # --------------------------------------------------------------------------- signin
 
 def _peer_signin(base_url: str, peer_id: str, seed: bytes, *,
-                 max_bytes: int | None = None) -> tuple[str, str | None]:
+                 max_bytes: int | None = None, timing: dict | None = None) -> tuple[str, str | None]:
     """POST /v1/auth/challenge then /v1/auth/sign-in for the JWT and its expiry.
-    Writes nothing. `max_bytes`: `_read_body`, for each answer."""
+    Writes nothing. `max_bytes`: `_read_body`, for each answer. `timing`, when given, receives this machine's wall and
+    monotonic clocks just before and just after the sign-in POST alone (wall0/mono0, wall1/mono1): the server minted the
+    token inside that bracket, which is what monitor.jwt_clock_skew_interval needs (review of #748, P1)."""
     bound = {} if max_bytes is None else {"max_bytes": max_bytes}
     said = {} if max_bytes is None else {"message_chars": BOUNDED_SAID_CHARS}
     status, body = http_json("POST", base_url, "/v1/auth/challenge", body={"peer_id": peer_id}, **bound)
     if status != 200 or not isinstance(body, dict) or not body.get("nonce"):
         raise ServerSaid(status, body, **said)
     signature = wire.b64u(wire.sign(seed, wire.signin_message(peer_id, body["nonce"])))
+    if timing is not None:
+        timing.clear()
+        timing.update(wall0=time.time(), mono0=time.monotonic())
     status, body = http_json("POST", base_url, "/v1/auth/sign-in",
                              body={"peer_id": peer_id, "nonce": body["nonce"],
                                    "signature_b64": signature}, **bound)
+    if timing is not None:
+        timing.update(wall1=time.time(), mono1=time.monotonic())
     if status != 200 or not isinstance(body, dict) or not body.get("jwt"):
         raise ServerSaid(status, body, **said)
     jwt, expires = body["jwt"], body.get("jwt_expires_at")
@@ -696,10 +703,11 @@ def _peer_signin(base_url: str, peer_id: str, seed: bytes, *,
     return jwt, expires
 
 
-def signin(path: Path, state: dict) -> dict:
-    """A fresh JWT for this state's peer, written back to the state file."""
+def signin(path: Path, state: dict, *, timing: dict | None = None) -> dict:
+    """A fresh JWT for this state's peer, written back to the state file. `timing`: as `_peer_signin`'s, taken
+    around the sign-in POST only, so writing the state file afterwards is outside it."""
     require_peer(path, state)
-    jwt, expires = _peer_signin(state["base_url"], state["peer_id"], _seed(state))
+    jwt, expires = _peer_signin(state["base_url"], state["peer_id"], _seed(state), timing=timing)
     state.update({"jwt": jwt, "jwt_expires_at": expires})
     _write_private(Path(path), state)
     return {"peer_id": state["peer_id"], "jwt_expires_at": state["jwt_expires_at"]}
@@ -3715,7 +3723,7 @@ def card_usage(path: Path, state: dict, days: int | None = None) -> dict:
 
 
 def transcript_usage(path: Path, state: dict, days: int | None = None) -> dict:
-    """GET /v1/mesh/transcript-usage (apps/meshsem/views.transcript_usage; TKT-4629): how often each seat searched
+    """GET /v1/mesh/transcript-usage (apps/meshsem/views.transcript_usage; TKT-4236): how often each seat searched
     shared/transcript-context, per UTC day and aggregated per seat over the window, by route and outcome."""
     require_peer(path, state)
     query = [] if days is None else [("days", str(int(days)))]

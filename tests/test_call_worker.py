@@ -333,7 +333,10 @@ def test_the_health_signal_is_the_oldest_in_flight_call_past_its_deadline(owner,
     target = world["target"]
     skill = owner.execute("SELECT id FROM skills WHERE peer_id = %s",
                           (target["peer_id"],)).fetchone()[0]
-    now = _dt.datetime.now(_dt.timezone.utc)
+    # The age is read with the DATABASE clock (now() in janitor.oldest_overdue_secs), so the deadline is stamped from the
+    # database clock too: a deadline taken from this host clock reads short by any host/VM clock offset (4.62 to 4.98 s
+    # in 6 of 6 container runs of gate fg679i, main and head alike).
+    now = owner.execute("SELECT clock_timestamp()").fetchone()[0]
     recent = seed_call(owner, world["caller"], target, skill, status="queued",
                        deadline=now - _dt.timedelta(seconds=5), call_id=f"s5w-{uuid.uuid4()}")
     code, report = health()

@@ -47,7 +47,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from apps.core import schema_sets, sqlmigrate  # noqa: E402
+from apps.core import migrationscript, schema_sets, sqlmigrate  # noqa: E402
 
 DSN = os.environ.get("MESHY_TEST_DSN",
                      "postgresql://meshychat_owner:change-me@127.0.0.1:5434/meshy_django")
@@ -207,6 +207,70 @@ def test_check_says_whether_the_deploy_would_be_refused(in_service, tmp_path, mo
     assert not _exists(in_service, "rollback_probe_999"), "--check applies nothing"
 
 
+@pytest.mark.parametrize("change", ["removed", "crlf"])
+@pytest.mark.parametrize("single", [False, True], ids=["every set", "one set"])
+def test_check_judges_what_it_prepared_and_a_change_after_that_is_refused(in_service, tmp_path, monkeypatch, capsys,
+                                                                         change, single):
+    """Codex on #701: --check read the files again for its display, so with the only pending file removed after the
+    check it printed REFUSED and still returned 0, and a file rewritten with CRLF made it raise before the gate spoke."""
+    sql_dir = _divergence_copy(tmp_path, {"999_rollback_probe.sql": PROBE_999})
+    (sql_dir / "down").mkdir(exist_ok=True)
+    (sql_dir / "down" / "999_rollback_probe_down.sql").write_bytes(PROBE_999_DOWN)
+    args = ["--sql-dir", str(sql_dir), "--ledger", "meshychat_migrations"] if single else []
+    if not single:
+        _use(monkeypatch, sql_dir)
+    assert _main("--dsn", in_service, "--check", *args) == 1, "control: 999 is pending, so 1"
+    assert "ALLOWED" in capsys.readouterr().out, "control: with its down script the gate allows it"
+    real, probe = sqlmigrate.prepare, sql_dir / "999_rollback_probe.sql"
+
+    def then_changed(conn, **kw):
+        ready = real(conn, **kw)
+        if Path(kw.get("sql_dir", "")) == sql_dir:
+            probe.unlink() if change == "removed" else probe.write_bytes(PROBE_999.replace(b"\n", b"\r\n"))
+        return ready
+    monkeypatch.setattr(sqlmigrate, "prepare", then_changed)
+    assert _main("--dsn", in_service, "--check", *args) == 1
+    out = capsys.readouterr()
+    assert "REFUSED" in out.out and "main raised" not in out.out, out
+    assert not _exists(in_service, "rollback_probe_999"), "--check applies nothing"
+
+
+@pytest.mark.parametrize("change", ["removed", "crlf"])
+@pytest.mark.parametrize("single", [False, True], ids=["every set", "one set"])
+def test_check_refuses_when_an_applied_file_changes_after_it_was_checked(in_service, tmp_path, monkeypatch, capsys,
+                                                                       change, single):
+    """Codex on #701: the gate compared only the pending files, so an already-applied file rewritten or removed after
+    the check still read "ALLOWED: nothing is pending", and --check returned 0."""
+    sql_dir = _divergence_copy(tmp_path, {})
+    args = ["--sql-dir", str(sql_dir), "--ledger", "meshychat_migrations"] if single else []
+    if not single:
+        _use(monkeypatch, sql_dir)
+    assert _main("--dsn", in_service, "--check", *args) == 0, "control: nothing is pending"
+    assert "ALLOWED" in capsys.readouterr().out
+    applied_file = sorted(sql_dir.glob("*.sql"))[-1]
+    real = sqlmigrate.prepare
+
+    def then_changed(conn, **kw):
+        ready = real(conn, **kw)
+        if Path(kw.get("sql_dir", "")) == sql_dir:
+            if change == "removed":
+                applied_file.unlink()
+            else:
+                applied_file.write_bytes(applied_file.read_bytes().replace(b"\n", b"\r\n"))
+        return ready
+    monkeypatch.setattr(sqlmigrate, "prepare", then_changed)
+    assert _main("--dsn", in_service, "--check", *args) == 1
+    out = capsys.readouterr()
+    assert "REFUSED" in out.out and "main raised" not in out.out, out
+
+
+def test_a_single_set_check_on_a_ledger_that_isnt_there_creates_nothing(in_service, tmp_path):
+    """Codex on #701: the single-set display read the ledger with creation on, so --check made the table."""
+    (tmp_path / "empty").mkdir()
+    _main("--dsn", in_service, "--check", "--sql-dir", str(tmp_path / "empty"), "--ledger", "probe_absent_ledger")
+    assert not _exists(in_service, "probe_absent_ledger")
+
+
 # ------------------------------------------------------------------------ the backup path
 
 def _pg_bin() -> str | None:
@@ -349,6 +413,735 @@ def test_rollback_refuses_the_whole_range_when_one_version_has_no_down_script(
     with psycopg.connect(in_service) as c:
         assert c.execute("SELECT count(*) FROM information_schema.columns WHERE table_name = "
                          "'shared_memory' AND column_name = 'signed_bytes'").fetchone()[0] == 1
+
+
+# ------------------------------------------------------ down scripts outside a transaction
+#
+# Found on 29 Nov 2026 while reviewing two index migrations: rollback.py chose autocommit when the words INDEX
+# CONCURRENTLY were anywhere in a down script, comments included. It then switched while its ledger read's transaction
+# was still open, which psycopg refuses. So no such rollback could run, and no test ran one. These use the real command.
+
+TABLE_998 = b"CREATE TABLE rollback_probe_998 (x int);\n"
+TABLE_998_DOWN = b"DROP TABLE rollback_probe_998;\n"
+INDEX = "rollback_probe_idx"
+MAKE = b"CREATE INDEX CONCURRENTLY rollback_probe_idx ON rollback_probe_998 (x);\n"
+DROP = b"DROP INDEX CONCURRENTLY IF EXISTS rollback_probe_idx;\n"
+NO_TXN = b"-- no-transaction\n"
+
+
+def _probes(tmp_path: Path, up_998: bytes, up_999: bytes, down_999: bytes, down_998: bytes = TABLE_998_DOWN) -> Path:
+    return _divergence_copy(tmp_path, {
+        "998_rollback_probe.sql": up_998, "down/998_rollback_probe_down.sql": down_998,
+        "999_rollback_probe.sql": up_999, "down/999_rollback_probe_down.sql": down_999})
+
+
+def _valid(dsn: str) -> bool | None:
+    """Whether the probe index is there and valid; None when it isn't there."""
+    with psycopg.connect(dsn) as c:
+        row = c.execute("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)", (INDEX,)).fetchone()
+        return row[0] if row else None
+
+
+def _run_sql(dsn: str, sql: str) -> None:
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(sql)
+
+
+@pytest.mark.parametrize("up_998, up_999, down_999, before", [
+    (TABLE_998, NO_TXN + MAKE, NO_TXN + b"-- Undoes 999.\n" + DROP, None),                                  # its undo drops an index
+    (TABLE_998 + MAKE.replace(b" CONCURRENTLY", b""), NO_TXN + DROP, NO_TXN + MAKE, True),      # its undo builds one
+], ids=["drop", "create"])
+def test_a_down_script_outside_a_transaction_really_runs_and_the_migration_applies_again(
+        in_service, tmp_path, monkeypatch, up_998, up_999, down_999, before):
+    _use(monkeypatch, _probes(tmp_path, up_998, up_999, down_999))
+    assert _main("--dsn", in_service) == 0
+    after = _valid(in_service)
+    assert after != before, "control: 999 changed the index"
+    for _ in range(2):                                   # there and back, twice
+        assert _main("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:998") == 0
+        assert _valid(in_service) == before and max(_ledger(in_service)) == 998
+        assert _main("--dsn", in_service) == 0
+        assert _valid(in_service) == after and max(_ledger(in_service)) == 999
+    # Both kinds in one run: 999 outside a transaction, then 998 inside one.
+    floor = _newest_without_down_script()
+    assert _main("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:{floor}") == 0
+    assert not _exists(in_service, "rollback_probe_998") and max(_ledger(in_service)) == floor
+
+
+def test_a_comment_never_decides_how_a_down_script_runs(in_service, tmp_path, monkeypatch):
+    """The words in a comment used to be enough to choose autocommit. This script is still one transaction with its
+    ledger row: when its second statement fails, its first one is undone too."""
+    comment = b"-- No INDEX CONCURRENTLY here.\n"
+    d = _probes(tmp_path, TABLE_998, PROBE_999, comment + PROBE_999_DOWN + b"SELECT 1 / 0;\n")
+    _use(monkeypatch, d)
+    assert _main("--dsn", in_service) == 0
+    before = _ledger(in_service)
+    assert _main("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:998") != 0
+    assert _exists(in_service, "rollback_probe_999") and _ledger(in_service) == before
+    (d / "down" / "999_rollback_probe_down.sql").write_bytes(comment + PROBE_999_DOWN)
+    assert _main("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:998") == 0, "CONTROL: without the failure it runs"
+    assert not _exists(in_service, "rollback_probe_999") and max(_ledger(in_service)) == 998
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_one_script_that_can_not_be_run_refuses_the_whole_range_before_anything_is_undone(
+        in_service, tmp_path, monkeypatch, capsys, check):
+    """999 would be undone first and could be. 998's script can't be run, and only a check of the whole range sees that in time."""
+    d = _probes(tmp_path, TABLE_998, PROBE_999, PROBE_999_DOWN)
+    _use(monkeypatch, d)
+    assert _main("--dsn", in_service) == 0
+    # Only now, because the gate would have refused 998 with this down script.
+    (d / "down" / "998_rollback_probe_down.sql").write_bytes(b"DROP INDEX CONCURRENTLY IF EXISTS x;\n" + TABLE_998_DOWN)
+    before = _ledger(in_service)
+    capsys.readouterr()
+    floor = _newest_without_down_script()
+    args = ("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:{floor}")
+    assert _main(*args, *(["--check"] if check else [])) == 1, "with --check too, so the plan shows it beforehand"
+    said = capsys.readouterr().err
+    assert "REFUSED" in said and "998_rollback_probe_down.sql" in said and "999_rollback_probe_down.sql" not in said
+    assert _ledger(in_service) == before and _exists(in_service, "rollback_probe_999")
+
+
+def test_a_run_that_stopped_before_its_ledger_row_can_be_run_again_after_a_drop_but_not_after_a_create(
+        in_service, tmp_path, monkeypatch):
+    """Outside a transaction, the index can change and the ledger row can stay. Here the index is changed by hand first."""
+    d = _probes(tmp_path, TABLE_998, NO_TXN + MAKE, NO_TXN + DROP)
+    _use(monkeypatch, d)
+    assert _main("--dsn", in_service) == 0
+    _run_sql(in_service, f"DROP INDEX {INDEX}")
+    assert _main("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:998") == 0, "IF EXISTS: it finishes the job"
+    assert max(_ledger(in_service)) == 998
+
+    assert _main("--dsn", in_service) == 0 and _valid(in_service) is True
+    (d / "down" / "999_rollback_probe_down.sql").write_bytes(NO_TXN + MAKE)
+    assert _main("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:998") != 0, "the index is there: someone must look"
+    assert max(_ledger(in_service)) == 999 and _valid(in_service) is True, "nothing was recorded or changed"
+
+
+def test_an_ordinary_script_after_one_outside_a_transaction_is_still_one_transaction_with_its_ledger_row(
+        in_service, tmp_path, monkeypatch):
+    """If autocommit stayed on after 999, 998's table would be gone while its ledger row stayed. Its ledger row can't be
+    deleted here, in a separate call from its SQL, so only a transaction around both can bring the table back."""
+    _use(monkeypatch, _probes(tmp_path, TABLE_998, NO_TXN + MAKE, NO_TXN + DROP))
+    assert _main("--dsn", in_service) == 0
+    _run_sql(in_service, "CREATE FUNCTION rollback_probe_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                         "$$ BEGIN RAISE EXCEPTION 'probe: 998 stays'; END $$")
+    _run_sql(in_service, "CREATE TRIGGER rollback_probe_refuse BEFORE DELETE ON meshychat_migrations FOR EACH ROW "
+                         "WHEN (OLD.version = 998) EXECUTE FUNCTION rollback_probe_refuse()")
+    floor = _newest_without_down_script()
+    args = ("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:{floor}")
+    assert _main(*args) != 0
+    assert _valid(in_service) is None and max(_ledger(in_service)) == 998, "control: 999 ran, outside a transaction"
+    assert _exists(in_service, "rollback_probe_998"), "998's table came back with its ledger row"
+    _run_sql(in_service, "DROP TRIGGER rollback_probe_refuse ON meshychat_migrations")
+    assert _main(*args) == 0, "CONTROL: without the trigger it runs"
+    assert not _exists(in_service, "rollback_probe_998") and max(_ledger(in_service)) == floor
+
+
+@pytest.mark.parametrize("gap", [b" ", b" /* why */ ", b" -- why\n "])
+def test_a_create_can_not_take_an_invalid_index_for_the_restored_one(in_service, tmp_path, monkeypatch, capsys, gap):
+    """With IF NOT EXISTS, PostgreSQL would skip the build and the version would be recorded as undone. A comment
+    before IF must not hide it."""
+    d = _probes(tmp_path, TABLE_998, PROBE_999, NO_TXN + MAKE)
+    _use(monkeypatch, d)
+    assert _main("--dsn", in_service) == 0
+    _run_sql(in_service, "INSERT INTO rollback_probe_998 VALUES (1), (1)")
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        _run_sql(in_service, MAKE.decode().replace("CREATE INDEX", "CREATE UNIQUE INDEX"))
+    assert _valid(in_service) is False, "control: a failed build left an invalid index"
+    args = ("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:998")
+    assert _main(*args) != 0, "without IF NOT EXISTS, PostgreSQL itself refuses"
+    assert max(_ledger(in_service)) == 999 and _valid(in_service) is False
+
+    hidden = MAKE.replace(b"CONCURRENTLY ", b"CONCURRENTLY" + gap + b"IF NOT EXISTS ")
+    (d / "down" / "999_rollback_probe_down.sql").write_bytes(NO_TXN + hidden)
+    capsys.readouterr()
+    assert _main(*args) == 1
+    assert "REFUSED" in capsys.readouterr().err
+    assert max(_ledger(in_service)) == 999 and _valid(in_service) is False
+    _run_sql(in_service, hidden.decode())
+    assert _valid(in_service) is False, "CONTROL: PostgreSQL accepts that statement, and does nothing"
+
+
+def test_a_down_script_that_goes_away_is_named_in_the_refusal(in_service, tmp_path, monkeypatch, capsys):
+    from apps.core import rollback
+    _use(monkeypatch, _probes(tmp_path, TABLE_998, PROBE_999, PROBE_999_DOWN))
+    assert _main("--dsn", in_service) == 0
+    before, real = _ledger(in_service), rollback.down_script
+
+    def found_then_gone(path):
+        down = real(path)
+        if down is not None and down.name.startswith("999_"):
+            down.unlink()
+        return down
+
+    monkeypatch.setattr(rollback, "down_script", found_then_gone)
+    capsys.readouterr()
+    assert _main("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:998") == 1
+    said = capsys.readouterr().err
+    assert "REFUSED" in said and "999_rollback_probe_down.sql" in said
+    assert _ledger(in_service) == before and _exists(in_service, "rollback_probe_999")
+
+
+SETTING_OFF = b'SET U&"standard_conforming_str\\0069ngs" = off;\n'
+
+
+@pytest.mark.parametrize("off", ["by the newer script", "for the database"])
+@pytest.mark.parametrize("older, read", [
+    (b"CREATE TABLE rollback_probe_text AS SELECT '\\n'::text AS t;\n", "SELECT t FROM rollback_probe_text"),
+    (NO_TXN + b"CREATE INDEX CONCURRENTLY rollback_probe_idx ON rollback_probe_998 (x) WHERE x = '\\n';\n",
+     "SELECT pg_get_expr(indpred, indrelid) FROM pg_index WHERE indexrelid = 'rollback_probe_idx'::regclass"),
+], ids=["in a transaction", "outside one"])
+def test_every_down_script_is_read_with_standard_strings(in_service, tmp_path, monkeypatch, older, read, off):
+    """The check reads a backslash and an n as just that. With the setting off, PostgreSQL would read a line end."""
+    with psycopg.connect(in_service, autocommit=True) as c:
+        c.execute(SETTING_OFF)
+        assert c.info.parameter_status("standard_conforming_strings") == "off", "control: that turns it off"
+        assert c.execute("SELECT '\\n'").fetchone()[0] == "\n", "control: and it changes how strings are read"
+    newest = max(_ledger(in_service))
+    down_999 = PROBE_999_DOWN + (SETTING_OFF if off == "by the newer script" else b"")
+    _use(monkeypatch, _probes(tmp_path, b"CREATE TABLE rollback_probe_998 (x text);\n", PROBE_999, down_999, older))
+    assert _main("--dsn", in_service) == 0
+    database = ("DO $$ BEGIN EXECUTE format('ALTER DATABASE %I {} standard_conforming_strings{}', "
+                "current_database()); END $$")
+    if off == "for the database":
+        _run_sql(in_service, database.format("SET", " = off"))
+    assert _main("--dsn", in_service, "--rollback-to", f"{DIVERGENCE}:{newest}") == 0
+    assert max(_ledger(in_service)) == newest
+    if off == "for the database":
+        _run_sql(in_service, database.format("RESET", ""))
+    with psycopg.connect(in_service) as c:
+        got = c.execute(read).fetchone()[0]
+    assert "\\n" in got and "\n" not in got, got
+
+
+@pytest.mark.parametrize("works", [True, False])
+@pytest.mark.parametrize("autocommit", [True, False])
+def test_the_callers_own_string_setting_is_put_back(in_service, tmp_path, monkeypatch, autocommit, works):
+    from apps.core import rollback
+    _use(monkeypatch, _probes(tmp_path, TABLE_998, PROBE_999, NO_TXN + MAKE))
+    assert _main("--dsn", in_service) == 0
+    if not works:
+        _run_sql(in_service, MAKE.decode())              # the index is there already, so the script fails
+    target = next(s for s in schema_sets.SETS if s.name == DIVERGENCE)
+    with psycopg.connect(in_service, autocommit=autocommit) as conn:
+        conn.execute("SET standard_conforming_strings = off")
+        conn.commit()
+        if works:
+            assert rollback.rollback(conn, target, 998) == [999]
+        else:
+            with pytest.raises(psycopg.errors.DuplicateTable):
+                rollback.rollback(conn, target, 998)
+        assert conn.autocommit is autocommit
+        assert conn.info.parameter_status("standard_conforming_strings") == "off"
+        assert conn.execute("SELECT '\\n'").fetchone()[0] == "\n"
+
+
+def test_a_callers_set_local_does_not_become_its_session_setting(in_service, tmp_path, monkeypatch):
+    from apps.core import rollback
+    _use(monkeypatch, _probes(tmp_path, TABLE_998, PROBE_999, NO_TXN + MAKE))
+    assert _main("--dsn", in_service) == 0
+    target = next(s for s in schema_sets.SETS if s.name == DIVERGENCE)
+    with psycopg.connect(in_service) as conn:
+        conn.execute("SET LOCAL standard_conforming_strings = off")
+        assert conn.info.parameter_status("standard_conforming_strings") == "off", "control: it's off in this transaction"
+        assert rollback.rollback(conn, target, 998) == [999]
+        assert conn.info.parameter_status("standard_conforming_strings") == "on"
+        assert conn.execute("SELECT '\\n'").fetchone()[0] == "\\n"
+
+
+@pytest.mark.parametrize("works, raised", [(True, psycopg.errors.QueryCanceled), (False, psycopg.errors.DuplicateTable)])
+def test_a_setting_that_can_not_be_put_back_changes_nothing_else(in_service, tmp_path, monkeypatch, works, raised):
+    """The caller's autocommit mode still comes back, and a script's own error is the one that goes on up."""
+    from apps.core import rollback
+    refused = []
+
+    class Conn(psycopg.Connection):
+        def execute(self, query, *args, **kwargs):
+            if refused == [] and self.armed and query == "SET standard_conforming_strings = off":
+                refused.append(query)
+                raise psycopg.errors.QueryCanceled("probe: cancelled")
+            return super().execute(query, *args, **kwargs)
+
+    _use(monkeypatch, _probes(tmp_path, TABLE_998, PROBE_999, NO_TXN + MAKE))
+    assert _main("--dsn", in_service) == 0
+    if not works:
+        _run_sql(in_service, MAKE.decode())              # the index is there already, so the script fails
+    target = next(s for s in schema_sets.SETS if s.name == DIVERGENCE)
+    with Conn.connect(in_service) as conn:
+        conn.armed = False
+        conn.execute("SET standard_conforming_strings = off")
+        conn.commit()
+        conn.armed = True
+        with pytest.raises(raised):
+            rollback.rollback(conn, target, 998)
+        assert len(refused) == 1, "control: putting it back was tried, and it failed"
+        assert conn.autocommit is False
+    assert max(_ledger(in_service)) == (998 if works else 999)
+
+
+def test_an_ordinary_script_is_one_transaction_on_an_autocommit_connection_too(in_service, tmp_path, monkeypatch):
+    """Otherwise SET LOCAL would do nothing there, and the script and its ledger row would be committed one by one."""
+    from apps.core import rollback
+    d = _probes(tmp_path, TABLE_998, PROBE_999, PROBE_999_DOWN)
+    _use(monkeypatch, d)
+    assert _main("--dsn", in_service) == 0
+    target = next(s for s in schema_sets.SETS if s.name == DIVERGENCE)
+    _run_sql(in_service, "CREATE FUNCTION rollback_probe_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                         "$$ BEGIN RAISE EXCEPTION 'probe: 999 stays'; END $$")
+    _run_sql(in_service, "CREATE TRIGGER rollback_probe_refuse BEFORE DELETE ON meshychat_migrations FOR EACH ROW "
+                         "WHEN (OLD.version = 999) EXECUTE FUNCTION rollback_probe_refuse()")
+    with psycopg.connect(in_service, autocommit=True) as conn:
+        with pytest.raises(psycopg.errors.RaiseException, match="999 stays"):
+            rollback.rollback(conn, target, 998)
+        assert conn.autocommit is True, "the caller's mode is put back"
+        assert _exists(in_service, "rollback_probe_999") and max(_ledger(in_service)) == 999
+        conn.execute("DROP TRIGGER rollback_probe_refuse ON meshychat_migrations")
+        assert rollback.rollback(conn, target, 998) == [999], "CONTROL: without the trigger it runs"
+        assert conn.autocommit is True
+    assert not _exists(in_service, "rollback_probe_999") and max(_ledger(in_service)) == 998
+
+
+def test_the_gate_refuses_a_down_script_that_rollback_would_refuse(in_service, tmp_path, monkeypatch, capsys):
+    """An ordinary down script with the first line copied from another one. It's there, but it's no way back."""
+    from apps.core import rollback
+    d = _divergence_copy(tmp_path, {"999_rollback_probe.sql": PROBE_999,
+                                    "down/999_rollback_probe_down.sql": NO_TXN + PROBE_999_DOWN})
+    _use(monkeypatch, d)
+    for args in ([], ["--check"]):
+        capsys.readouterr()
+        assert _main("--dsn", in_service, *args) != 0
+        out = capsys.readouterr()
+        said = out.out + out.err
+        assert "REFUSED" in said and "999_rollback_probe_down.sql" in said and ONE in said
+        assert not _exists(in_service, "rollback_probe_999") and 999 not in _ledger(in_service)
+
+    # A backup that passes its checks is still a way back, and one that fails them isn't. The checks are tested above.
+    for problem, allowed in (("too old", False), (None, True)):
+        monkeypatch.setattr(rollback, "_backup_problem", lambda *_args, problem=problem: problem)
+        with psycopg.connect(in_service) as conn:
+            verdict = rollback.gate(conn, rollback_backup=tmp_path / "x.manifest.json")
+        assert verdict.allowed is allowed and verdict.without_down == {DIVERGENCE: [999]}, verdict.line()
+        assert "999_rollback_probe_down.sql" in verdict.line()
+
+    (d / "down" / "999_rollback_probe_down.sql").write_bytes(PROBE_999_DOWN)
+    with psycopg.connect(in_service) as conn:
+        # The HQD deploy scripts look for these words (deploy/hqd/prod/test_deploycheck.ps1).
+        assert rollback.gate(conn).line() == "roll-forward gate: ALLOWED: every pending migration has a down script"
+    assert _main("--dsn", in_service) == 0, "CONTROL: without that line it applies"
+    assert 999 in _ledger(in_service)
+
+
+#: (SQL, how many statements it is). PostgreSQL returns one result for each.
+SPLITS = [
+    ("SELECT 1; SELECT 2", 2), ("SELECT 1;;\n;SELECT 2;", 2),
+    ("SELECT 1 -- a\u2028; SELECT 2\n; SELECT 3", 2),                # U+2028 doesn't end a comment
+    ("SELECT 1 -- ;\r; SELECT 2", 2),                                # a carriage return does
+    ("SELECT 1 /* ; /* ; */ ; */; SELECT 2", 2), ("SELECT 4 /*/ ; */; SELECT 2", 2), ("SELECT 4 /**/; SELECT 2", 2),
+    ("SELECT 1+--;\n1; SELECT 2", 2), ("SELECT 2*/*;*/3; SELECT 2", 2),
+    ("SELECT ';'; SELECT ''';'", 2), ("SELECT 'a\\'; SELECT 2", 2), ("SELECT E'\\';'; SELECT 2", 2),
+    ("SELECT e'\\\\'; SELECT E'a'';'", 2),
+    ("SELECT E'a'\n'\\';'; SELECT 2", 2),                            # the second part is an E'' string too
+    ("SELECT E'a' -- b\n -- c\n '\\';'; SELECT 2", 2), ("SELECT 'a'\n';\\'; SELECT 2", 2),
+    ("SELECT N';', B'01', X'1F', U&';\\0041'; SELECT 2", 2), ("SELECT date'2026-11-29'; SELECT 2", 2),
+    ('SELECT 1 AS "a;""b; "; SELECT 2', 2), ('SELECT 1 AS "--"; SELECT 2 AS "/*"', 2), ('SELECT 1 AS U&"a;"; SELECT 2', 2),
+    ("SELECT $$;'$$; SELECT 2", 2), ("SELECT $a$;$$;$b$;$a$; SELECT 2", 2), ("SELECT $a$ $b$a$; SELECT 2", 2),
+    ("SELECT 1 AS a$b$; SELECT 2 AS c$b$", 2),                       # no dollar quote starts inside a word
+    ("SELECT 1 AS \u00e9$a$; SELECT 2 AS b$a$", 2), ("SELECT $\u00e9$;$\u00e9$; SELECT 2", 2),
+    ("SELECT 1 AS x\u2028y; SELECT 2", 2),                           # U+2028 is a letter to PostgreSQL
+]
+
+
+@pytest.mark.parametrize("sql, count", SPLITS)
+def test_statements_are_split_where_a_real_server_splits_them(in_service, sql, count):
+    from apps.core import sqltokens
+    with psycopg.connect(in_service, autocommit=True) as c:
+        cur = c.execute(sql)
+        results = 1
+        while cur.nextset():
+            results += 1
+    assert results == count, "control: what PostgreSQL did"
+    assert len(sqltokens.statements(sqltokens.tokens(sql))) == count
+
+
+CONCURRENT = "CONCURRENTLY can't run in a transaction"
+MARKER = "must be exactly the first line"
+ONE = "exactly one statement"
+OPTIONS = "a REINDEX has options that can't be checked"
+HIDDEN = [b"DROP INDEX /* reason */ CONCURRENTLY IF EXISTS x;\n", b"DROP INDEX -- reason\nCONCURRENTLY IF EXISTS x;\n",
+          b"DROP INDEX/* a /* b */ c */CONCURRENTLY IF EXISTS x;\n", b"REINDEX (CONCURRENTLY) TABLE meshychat_migrations;\n",
+          b"REINDEX (VERBOSE, CONCURRENTLY TRUE) TABLE meshychat_migrations;\n"]
+HIDDEN_OPTIONS = [b'REINDEX ("concurrently" TRUE) TABLE meshychat_migrations;\n',
+                  b'REINDEX (VERBOSE FALSE, /* ) */ "concurrently") TABLE meshychat_migrations;\n',
+                  b'REINDEX (U&"\\0063oncurrently") TABLE meshychat_migrations;\n']
+
+
+@pytest.mark.parametrize("sql, why", [*[(sql, CONCURRENT) for sql in HIDDEN], *[(sql, OPTIONS) for sql in HIDDEN_OPTIONS]])
+def test_what_a_real_server_refuses_in_a_transaction_is_refused_beforehand(in_service, tmp_path, sql, why):
+    from apps.core import rollback
+    with psycopg.connect(in_service) as c, pytest.raises(psycopg.errors.ActiveSqlTransaction):
+        c.execute("SELECT 1")
+        c.execute(sql.decode())
+    path = tmp_path / "999_x_down.sql"
+    path.write_bytes(sql)
+    with pytest.raises(ValueError, match=why):
+        rollback.down_plan(path)
+
+
+# The wrong first lines are tried on an ordinary script too, so only the check of that line can refuse it.
+@pytest.mark.parametrize("body, why", [
+    *[(sql, CONCURRENT) for sql in [DROP, b"-- a comment\n" + DROP, MAKE, PROBE_999_DOWN + DROP,
+                                    b"REFRESH MATERIALIZED VIEW CONCURRENTLY m; DROP INDEX CONCURRENTLY view;\n"]],
+    *[(first + sql, MARKER) for sql in (PROBE_999_DOWN, DROP) for first in [
+        b"-- a comment\n" + NO_TXN, b" " + NO_TXN, b"\n" + NO_TXN, b"--no-transaction\n", b"-- NO-TRANSACTION\n",
+        b"-- no-transaction \n", b"-- no-transaction: because\n", NO_TXN + NO_TXN, b"SELECT 1; -- no-transaction\n"]],
+    *[(b"\xef\xbb\xbf" + sql, "byte order mark") for sql in (NO_TXN + PROBE_999_DOWN, NO_TXN + DROP, PROBE_999_DOWN)],
+    *[(sql, "carriage return") for sql in (NO_TXN.replace(b"\n", b"\r") + DROP, NO_TXN + DROP + b"\r", PROBE_999_DOWN + b"\r")],
+    *[(NO_TXN + sql, ONE) for sql in [
+        b"", b"-- nothing else\n", b";;\n", b"DROP TABLE t;\n", DROP + DROP, DROP + b"SELECT 1;\n",
+        DROP + b"DELETE FROM meshychat_migrations WHERE version = 999;\n", DROP.replace(b"IF EXISTS ", b""),
+        DROP.replace(b"rollback_probe_idx", b""), MAKE.replace(b"CONCURRENTLY", b"CONCURRENTLY IF NOT EXISTS"),
+        MAKE.replace(b"CONCURRENTLY", b"CONCURRENTLY/**/IF NOT EXISTS"),
+        MAKE.replace(b"CONCURRENTLY", b"CONCURRENTLY -- x\nIF NOT EXISTS"), MAKE.replace(b"rollback_probe_idx ", b""),
+        b"CREATE INDEX x ON t (x);\n", b"REINDEX INDEX CONCURRENTLY x;\n",
+        b"SELECT 1 /* DROP INDEX CONCURRENTLY IF EXISTS x */;\n", b"SELECT 'DROP INDEX CONCURRENTLY IF EXISTS x';\n",
+        # Codex's case: to PostgreSQL, only SELECT 1 is left.
+        "-- a\u2028DROP INDEX CONCURRENTLY IF EXISTS x;\n/*\n-- */ SELECT 1;\n".encode()]],
+    *[(sql, "is not closed") for sql in (b"SELECT 'a;\n", b"SELECT E'\\';\n", b'SELECT "a;\n', b"/* /* */\n", b"SELECT $a$ $$;\n")],
+    *[(sql, OPTIONS) for sql in (b"REINDEX (VERBOSE 1) TABLE t;\n", b'REINDEX (TABLESPACE "x") TABLE t;\n', b"REINDEX (VERBOSE;\n")],
+    *[(sql, "vertical tab") for sql in (NO_TXN + DROP.replace(b"INDEX ", b"INDEX\v"), PROBE_999_DOWN + b"\v")],
+    (b"SELECT 1;\0", "NUL"), (b"\xff\xfe", "decode"),
+])
+def test_a_down_script_that_is_not_exactly_right_is_refused(tmp_path, body, why):
+    from apps.core import rollback
+    path = tmp_path / "999_x_down.sql"
+    path.write_bytes(body)
+    with pytest.raises(ValueError, match=why):
+        rollback.down_plan(path)
+
+
+@pytest.mark.parametrize("body, outside", [
+    (PROBE_999_DOWN, False), (b"-- INDEX CONCURRENTLY\n" + PROBE_999_DOWN, False), (b"", False),
+    (b"SELECT 'DROP INDEX CONCURRENTLY x';\n", False), (b'SELECT 1 AS "concurrently";\n', False),
+    (b"DO $$ BEGIN RAISE NOTICE 'INDEX CONCURRENTLY; -- no-transaction'; END $$;\n", False),
+    (b"REFRESH MATERIALIZED /* x */ VIEW CONCURRENTLY m;\n", False),
+    (b"REINDEX (VERBOSE, VERBOSE FALSE) TABLE t;\nREINDEX TABLE \"concurrently\";\n", False),
+    (b"SET standard_conforming_strings = off;\n", False),    # it can't reach another script: each one sets it first
+    (NO_TXN + DROP, True), ((NO_TXN + DROP).replace(b"\n", b"\r\n"), True), (NO_TXN + DROP.rstrip(b";\n"), True),
+    (NO_TXN + b"-- why; and when\n\n" + DROP.lower(), True), (NO_TXN + MAKE, True),
+    (NO_TXN + MAKE.replace(b"CREATE INDEX", b"CREATE UNIQUE\n INDEX"), True),
+    (NO_TXN + b'DROP INDEX CONCURRENTLY IF EXISTS "idx;archive";\n', True),
+    (NO_TXN + b"DROP /* why; */ INDEX -- when;\n CONCURRENTLY IF EXISTS x;;\n", True),
+    (NO_TXN + b'CREATE INDEX CONCURRENTLY "if" ON t (x);\n', True),
+    (NO_TXN + b"CREATE INDEX CONCURRENTLY x ON t (x) WHERE y <> 'IF NOT EXISTS; ';\n", True),
+])
+def test_only_the_first_line_chooses_how_a_down_script_runs(tmp_path, body, outside):
+    from apps.core import rollback
+    path = tmp_path / "999_x_down.sql"
+    path.write_bytes(body)
+    text, chosen = rollback.down_plan(path)
+    assert chosen is outside and text == body.decode().replace("\r\n", "\n")
+
+
+def test_every_down_script_we_have_can_be_run():
+    from apps.core import rollback
+    scripts = _down_scripts()
+    assert len(scripts) >= 45, "control: they were found"
+    for _set_name, _version, down in scripts:
+        rollback.down_plan(down)
+
+
+# ------------------------------------------------------ migrations outside a transaction
+#
+# The same rule as for down scripts (apps/core/migrationscript.py). Before it, the words CREATE INDEX CONCURRENTLY
+# anywhere in a migration made it run outside a transaction, and a DROP INDEX CONCURRENTLY never did.
+
+def _refuse_row(dsn: str, ledger: str, version: int) -> None:
+    _run_sql(dsn, "CREATE OR REPLACE FUNCTION forward_probe_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                  "$$ BEGIN RAISE EXCEPTION 'probe: no ledger row'; END $$")
+    _run_sql(dsn, f"CREATE TRIGGER forward_probe_refuse BEFORE INSERT ON {ledger} FOR EACH ROW "
+                  f"WHEN (NEW.version = {version}) EXECUTE FUNCTION forward_probe_refuse()")
+
+
+def _allow_row(dsn: str, ledger: str) -> None:
+    _run_sql(dsn, f"DROP TRIGGER forward_probe_refuse ON {ledger}")
+
+
+def test_a_comment_never_decides_how_a_migration_runs(in_service, tmp_path, monkeypatch):
+    """When its ledger row can't be written, its table must go too. With the comment, it used to stay."""
+    _use(monkeypatch, _probes(tmp_path, TABLE_998, b"-- No CREATE INDEX CONCURRENTLY here.\n" + PROBE_999, PROBE_999_DOWN))
+    _refuse_row(in_service, "meshychat_migrations", 999)
+    assert _main("--dsn", in_service) != 0
+    assert max(_ledger(in_service)) == 998, "control: 998 was applied, so 999 was reached"
+    assert not _exists(in_service, "rollback_probe_999")
+    _allow_row(in_service, "meshychat_migrations")
+    assert _main("--dsn", in_service) == 0, "CONTROL: with its row allowed, it applies"
+    assert _exists(in_service, "rollback_probe_999") and max(_ledger(in_service)) == 999
+
+
+def test_a_drop_that_stopped_before_its_ledger_row_can_be_run_again(in_service, tmp_path, monkeypatch):
+    plain = MAKE.replace(b" CONCURRENTLY", b"")
+    _use(monkeypatch, _probes(tmp_path, TABLE_998 + plain, NO_TXN + DROP, NO_TXN + MAKE))
+    _refuse_row(in_service, "meshychat_migrations", 999)
+    assert _main("--dsn", in_service) != 0
+    assert _valid(in_service) is None and max(_ledger(in_service)) == 998, "the index is gone, the row isn't there"
+    _allow_row(in_service, "meshychat_migrations")
+    assert _main("--dsn", in_service) == 0, "IF EXISTS: it finishes the job"
+    assert max(_ledger(in_service)) == 999
+
+
+def test_a_create_that_stopped_before_its_ledger_row_stops_at_its_index(in_service, tmp_path, monkeypatch):
+    _use(monkeypatch, _probes(tmp_path, TABLE_998, NO_TXN + MAKE, NO_TXN + DROP))
+    _refuse_row(in_service, "meshychat_migrations", 999)
+    assert _main("--dsn", in_service) != 0
+    assert _valid(in_service) is True and max(_ledger(in_service)) == 998, "the index is there, its row isn't"
+    _allow_row(in_service, "meshychat_migrations")
+    assert _main("--dsn", in_service) != 0, "someone must look at that index first"
+    assert _valid(in_service) is True and max(_ledger(in_service)) == 998, "nothing was recorded or changed"
+    _run_sql(in_service, f"DROP INDEX {INDEX}")
+    assert _main("--dsn", in_service) == 0, "CONTROL: without it, the migration applies"
+    assert _valid(in_service) is True and max(_ledger(in_service)) == 999
+
+
+def test_one_bad_migration_in_the_second_set_leaves_the_first_set_unapplied(in_service, tmp_path, monkeypatch, capsys):
+    base = schema_sets.resolve_set_name("base")
+    assert [s.name for s in schema_sets.SETS] == ["base", DIVERGENCE], "control: the bad file is in the second set"
+    copied = tmp_path / "sql"
+    shutil.copytree(base.sql_dir, copied)
+    (copied / "down").mkdir(exist_ok=True)
+    (copied / "999_base_probe.sql").write_bytes(PROBE_999)
+    (copied / "down" / "999_base_probe_down.sql").write_bytes(PROBE_999_DOWN)
+    _use_base(monkeypatch, copied)
+    d = _probes(tmp_path, TABLE_998, MAKE, NO_TXN + DROP)               # its first line is missing
+    _use(monkeypatch, d)
+    before = _ledger(in_service)
+
+    def nothing_was_applied():
+        assert not _exists(in_service, "rollback_probe_999") and not _exists(in_service, "rollback_probe_998")
+        assert _ledger(in_service) == before
+
+    for args in ([], ["--check"]):
+        capsys.readouterr()
+        assert _main("--dsn", in_service, *args) == 1
+        out = capsys.readouterr()
+        assert "REFUSED, nothing applied" in out.err and "999_rollback_probe.sql" in out.err
+        assert "ALLOWED" not in out.out + out.err, "a deploy script must not find the gate's go-ahead"
+        nothing_was_applied()
+    with psycopg.connect(in_service) as conn, pytest.raises(migrationscript.MigrationRefused):
+        schema_sets.apply_all(conn, verbose=False, gate_checked=True)
+    nothing_was_applied()
+
+    (d / "999_rollback_probe.sql").write_bytes(NO_TXN + MAKE)
+    assert _main("--dsn", in_service) == 0, "CONTROL: with its first line, all of them apply"
+    assert _exists(in_service, "rollback_probe_999") and _valid(in_service) is True
+    assert max(_ledger(in_service)) == 999
+
+
+@pytest.mark.parametrize("works", [True, False])
+@pytest.mark.parametrize("autocommit", [True, False])
+def test_migrate_puts_the_callers_own_settings_back(in_service, tmp_path, autocommit, works):
+    up = MAKE if works else MAKE.replace(b"rollback_probe_998", b"no_such_table")
+    d = _probes(tmp_path, TABLE_998, NO_TXN + up, NO_TXN + DROP)
+    with psycopg.connect(in_service, autocommit=autocommit) as conn:
+        conn.execute("SET standard_conforming_strings = off")
+        conn.commit()
+        if works:
+            summary = sqlmigrate.migrate(conn, sql_dir=d, ledger="meshychat_migrations", verbose=False)
+            assert summary["versions"] == [998, 999]
+        else:
+            with pytest.raises(psycopg.errors.UndefinedTable):
+                sqlmigrate.migrate(conn, sql_dir=d, ledger="meshychat_migrations", verbose=False)
+        assert conn.autocommit is autocommit
+        assert conn.info.parameter_status("standard_conforming_strings") == "off"
+        assert conn.execute("SELECT '\\n'").fetchone()[0] == "\n"
+    assert max(_ledger(in_service)) == (999 if works else 998)
+
+
+def test_every_migration_is_read_with_standard_strings(in_service, tmp_path, monkeypatch):
+    _use(monkeypatch, _probes(tmp_path, TABLE_998 + SETTING_OFF,
+                              b"CREATE TABLE rollback_probe_text AS SELECT '\\n'::text AS t;\n", b"DROP TABLE rollback_probe_text;\n"))
+    assert _main("--dsn", in_service) == 0
+    with psycopg.connect(in_service) as c:
+        assert c.execute("SELECT t FROM rollback_probe_text").fetchone()[0] == "\\n", "a backslash and an n"
+
+
+@pytest.mark.parametrize("entry", ["main", "apply_all"])
+def test_a_file_replaced_after_every_set_was_checked_does_not_run(in_service, tmp_path, monkeypatch, entry):
+    """The second set's file is replaced once the first set is applied. What was checked still runs, and is recorded."""
+    base = schema_sets.resolve_set_name("base")
+    copied = tmp_path / "sql"
+    shutil.copytree(base.sql_dir, copied)
+    (copied / "down").mkdir(exist_ok=True)
+    (copied / "999_base_probe.sql").write_bytes(b"CREATE TABLE rollback_probe_base (x int);\n")
+    (copied / "down" / "999_base_probe_down.sql").write_bytes(b"DROP TABLE rollback_probe_base;\n")
+    _use_base(monkeypatch, copied)
+    d = _divergence_copy(tmp_path, {"999_rollback_probe.sql": PROBE_999, "down/999_rollback_probe_down.sql": PROBE_999_DOWN})
+    _use(monkeypatch, d)
+    real, replaced = psycopg.connect, []
+
+    class Cursor(psycopg.Cursor):
+        """Replaces the second set's file when the first set's new migration runs, so this also works on older code."""
+        def execute(self, query, *args, **kwargs):
+            result = super().execute(query, *args, **kwargs)
+            if not replaced and str(query).startswith("CREATE TABLE rollback_probe_base"):
+                replaced.append(True)
+                (d / "999_rollback_probe.sql").write_bytes(b"CREATE TABLE rollback_probe_replaced (x int);\n")
+            return result
+
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: real(*args, cursor_factory=Cursor, **kwargs))
+    if entry == "main":
+        assert _main("--dsn", in_service) == 0
+    else:
+        with psycopg.connect(in_service) as conn:
+            schema_sets.apply_all(conn, verbose=False)
+    assert replaced and _exists(in_service, "rollback_probe_base"), "control: it was replaced when the first set ran"
+    assert _exists(in_service, "rollback_probe_999") and not _exists(in_service, "rollback_probe_replaced")
+    with psycopg.connect(in_service) as c:
+        recorded = c.execute("SELECT checksum FROM meshychat_migrations WHERE version = 999").fetchone()[0]
+    assert bytes(recorded) == hashlib.sha384(PROBE_999).digest()
+
+
+@pytest.mark.parametrize("change", ["removed", "replaced", "added", "ledger"])
+@pytest.mark.parametrize("entry", ["main", "one set", "apply_all"])
+def test_the_gate_decides_about_exactly_what_will_be_applied(in_service, tmp_path, monkeypatch, capsys, entry, change):
+    """Something changes after the migrations are read, before the gate looks. With the only pending file removed, the
+    gate used to say that nothing was pending, and the file was still applied, with no way back."""
+    from apps.core import rollback
+    files = {"999_rollback_probe.sql": PROBE_999}
+    if change != "removed":
+        files["down/999_rollback_probe_down.sql"] = PROBE_999_DOWN
+    d = _divergence_copy(tmp_path, files)
+    _use(monkeypatch, d)
+    real, changed = sqlmigrate.prepare, []
+
+    def prepare_then_change(conn, **kwargs):
+        ready = real(conn, **kwargs)
+        if not changed and ready.ledger == "meshychat_migrations":
+            changed.append([version for version, *_ in ready.todo])
+            if change == "removed":
+                (d / "999_rollback_probe.sql").unlink()
+            elif change == "replaced":
+                (d / "999_rollback_probe.sql").write_bytes(PROBE_999 + b"-- changed\n")
+            elif change == "added":
+                (d / "998_rollback_probe.sql").write_bytes(TABLE_998)
+                (d / "down" / "998_rollback_probe_down.sql").write_bytes(TABLE_998_DOWN)
+            else:
+                _run_sql(in_service, "INSERT INTO meshychat_migrations (version, description, success, checksum, "
+                                     "execution_time) VALUES (997, 'another run', true, ''::bytea, 0)")
+        return ready
+
+    monkeypatch.setattr(sqlmigrate, "prepare", prepare_then_change)
+
+    def run():
+        if entry == "apply_all":
+            with psycopg.connect(in_service) as conn:
+                schema_sets.apply_all(conn, verbose=False)
+            return 0
+        return _main("--dsn", in_service, *(
+            ["--sql-dir", str(d), "--ledger", "meshychat_migrations"] if entry == "one set" else []))
+
+    capsys.readouterr()
+    if entry == "apply_all":
+        with pytest.raises(rollback.RollForwardRefused, match="changed after the migrations were checked"):
+            run()
+    else:
+        assert run() == 1
+        out = capsys.readouterr()
+        assert "REFUSED, nothing applied" in out.err and "changed after the migrations were checked" in out.err
+        assert "ALLOWED" not in out.out + out.err
+    assert changed == [[999]], "control: 999 was what would have been applied"
+    assert not _exists(in_service, "rollback_probe_999") and not _exists(in_service, "rollback_probe_998")
+    assert not {998, 999} & set(_ledger(in_service))
+    assert run() == 0, "CONTROL: when nothing changes, it applies what is there"
+    assert _exists(in_service, "rollback_probe_999") is (change != "removed")
+
+
+def test_the_gate_refuses_plans_of_other_sets(in_service):
+    from apps.core import rollback
+    with psycopg.connect(in_service) as conn:
+        prepared = schema_sets.prepare_all(conn)
+        assert rollback.gate(conn, prepared=prepared).allowed, "control"
+        for wrong in (prepared[:1], prepared[::-1], []):
+            assert "not those of these sets" in rollback.gate(conn, prepared=wrong).reason
+
+
+def test_migrate_itself_checks_every_file_before_the_first_one_runs(in_service, tmp_path):
+    """Called directly, so no other check can refuse the second file."""
+    hidden = MAKE.replace(b"CONCURRENTLY", b"CONCURRENTLY IF NOT EXISTS")
+    d = _probes(tmp_path, TABLE_998, NO_TXN + hidden, NO_TXN + DROP)
+    before = _ledger(in_service)
+    with psycopg.connect(in_service) as conn, pytest.raises(migrationscript.MigrationRefused, match="999_rollback_probe.sql"):
+        sqlmigrate.migrate(conn, sql_dir=d, ledger="meshychat_migrations", verbose=False)
+    assert not _exists(in_service, "rollback_probe_998") and _ledger(in_service) == before
+    (d / "999_rollback_probe.sql").write_bytes(NO_TXN + MAKE)
+    with psycopg.connect(in_service) as conn:
+        assert sqlmigrate.migrate(conn, sql_dir=d, ledger="meshychat_migrations", verbose=False)["versions"] == [998, 999]
+
+
+def test_nothing_is_applied_when_the_ledger_changed_after_the_check(in_service, tmp_path):
+    d = _divergence_copy(tmp_path, {"998_rollback_probe.sql": TABLE_998})
+    with psycopg.connect(in_service) as conn:
+        ready = sqlmigrate.prepare(conn, sql_dir=d, ledger="meshychat_migrations")
+        assert [version for version, *_ in ready.todo] == [998], "control: it was pending"
+        _run_sql(in_service, "INSERT INTO meshychat_migrations (version, description, success, checksum, execution_time) "
+                             "VALUES (997, 'another run', true, ''::bytea, 0)")
+        with pytest.raises(migrationscript.MigrationRefused, match="the ledger changed"):
+            sqlmigrate.apply_prepared(conn, ready, verbose=False)
+    assert not _exists(in_service, "rollback_probe_998") and max(_ledger(in_service)) == 997
+
+
+def test_an_ordinary_migration_keeps_the_callers_open_transaction(in_service, tmp_path):
+    """What the caller did in it is undone, or committed, together with the migration."""
+    d = _divergence_copy(tmp_path, {"998_rollback_probe.sql": TABLE_998})
+    staged = "CREATE TABLE rollback_probe_staged (x int)"
+    _refuse_row(in_service, "meshychat_migrations", 998)
+    with psycopg.connect(in_service) as conn:
+        conn.execute(staged)
+        with pytest.raises(psycopg.errors.RaiseException, match="no ledger row"):
+            sqlmigrate.migrate(conn, sql_dir=d, ledger="meshychat_migrations", verbose=False)
+    assert not _exists(in_service, "rollback_probe_staged") and not _exists(in_service, "rollback_probe_998")
+    _allow_row(in_service, "meshychat_migrations")
+    with psycopg.connect(in_service) as conn:
+        conn.execute(staged)
+        sqlmigrate.migrate(conn, sql_dir=d, ledger="meshychat_migrations", verbose=False)
+        conn.rollback()
+    assert _exists(in_service, "rollback_probe_staged") and _exists(in_service, "rollback_probe_998"), "committed together"
+
+
+def test_a_first_migration_that_fails_leaves_no_ledger_table(fresh, tmp_path):
+    (tmp_path / "001_bad.sql").write_bytes(b"SELECT 1 / 0;\n")
+    with psycopg.connect(fresh) as conn, pytest.raises(psycopg.errors.DivisionByZero):
+        sqlmigrate.migrate(conn, sql_dir=tmp_path, ledger="probe_migrations", verbose=False)
+    assert not _exists(fresh, "probe_migrations")
+    (tmp_path / "001_bad.sql").write_bytes(b"SELECT 1;\n")
+    with psycopg.connect(fresh) as conn:
+        sqlmigrate.migrate(conn, sql_dir=tmp_path, ledger="probe_migrations", verbose=False)
+    assert _exists(fresh, "probe_migrations"), "CONTROL: one that works does"
+
+
+def test_105_is_one_transaction_with_its_ledger_row_on_a_new_database(fresh):
+    """Only its comments name CREATE INDEX CONCURRENTLY. That made it run outside a transaction."""
+    base = schema_sets.resolve_set_name("base")
+
+    def migrate(upto):
+        with psycopg.connect(fresh) as conn:
+            versions = sqlmigrate.migrate(conn, sql_dir=base.sql_dir, ledger=base.ledger, verbose=False, upto=upto)["versions"]
+            return versions, conn.execute("SHOW lock_timeout").fetchone()[0]
+
+    def state():
+        with psycopg.connect(fresh) as c:
+            return c.execute("SELECT to_regprocedure('meshy_jsonb_values_text(jsonb)') IS NOT NULL, "
+                             f"EXISTS (SELECT 1 FROM {base.ledger} WHERE version = 105)").fetchone()
+
+    assert migrate(104)[0][-1] == 104 and state() == (False, False)
+    _refuse_row(fresh, base.ledger, 105)
+    with pytest.raises(psycopg.errors.RaiseException, match="no ledger row"):
+        migrate(105)
+    assert state() == (False, False), "its function went with its ledger row"
+    _allow_row(fresh, base.ledger)
+    assert migrate(105) == ([105], "5s"), "its SET lock_timeout still lasts for the connection, as before"
+    assert state() == (True, True)
+    assert migrate(106)[0] == [106], "and 106 still builds its index"
 
 
 # ------------------------------------------------------------------ the down scripts
@@ -951,3 +1744,73 @@ def test_060_declines_rollback_reapply_and_backfill_on_isolated_db(in_service):
         assert rep.edges_written >= 1
         owed_after = graph.owed_acks(conn, [recip["name"]], keys=[ask["key"]], states=["declined"])
         assert len(owed_after) == 1 and owed_after[0].state == "declined"
+
+
+def test_065s_rollback_gives_back_a_limit_set_by_hand_before_it(fresh):
+    """#702 review (Codex, 1 Dec 2026): production got gin_pending_list_limit = 512 on mesh_ctx_lexical_terms by hand
+    before 065 ran. Rolling 065 back must give back what 065 found, 512, not the server default that caused the ctx
+    job's timeouts, and still remove ledger row 65. The round trip from the default is the parametrised test above."""
+    from apps.core import rollback
+    target = next(s for s in schema_sets.SETS if s.name == DIVERGENCE)
+    with psycopg.connect(fresh) as conn:
+        for s in schema_sets.SETS:
+            if s.name == DIVERGENCE:
+                break
+            sqlmigrate.migrate(conn, sql_dir=s.sql_dir, ledger=s.ledger, verbose=False)
+        sqlmigrate.migrate(conn, sql_dir=target.sql_dir, ledger=target.ledger, verbose=False, upto=64)
+    with psycopg.connect(fresh) as conn:
+        conn.execute("ALTER INDEX mesh_ctx_lexical_terms SET (gin_pending_list_limit = 512)")
+
+    def state():
+        with psycopg.connect(fresh) as conn:
+            opts, note = conn.execute(
+                "SELECT reloptions, obj_description(oid, 'pg_class') FROM pg_class "
+                "WHERE oid = 'mesh_ctx_lexical_terms'::regclass").fetchone()
+            rows = conn.execute("SELECT count(*) FROM meshychat_migrations WHERE version = 65").fetchone()[0]
+        return opts, note, rows
+
+    assert state() == (["gin_pending_list_limit=512"], None, 0), "CONTROL: the limit set by hand, 065 not applied"
+    with psycopg.connect(fresh) as conn:
+        assert sqlmigrate.migrate(conn, sql_dir=target.sql_dir, ledger=target.ledger, verbose=False,
+                                  upto=65)["versions"] == [65]
+    assert state() == (["gin_pending_list_limit=512"], "065 found gin_pending_list_limit=512", 1)
+    with psycopg.connect(fresh) as conn:
+        assert rollback.rollback(conn, target, 64) == [65]
+    assert state() == (["gin_pending_list_limit=512"], None, 0)
+
+
+def test_an_interrupted_066_build_leaves_its_index_and_a_retry_records_nothing(fresh):
+    """#703 review (Codex, 1 Dec 2026): rehearse 066's failure on a disposable database. CREATE INDEX CONCURRENTLY
+    commits the new index's catalog entry before it waits for the table's writers; here a writer holds the table, the
+    build's lock_timeout fires during that wait, and an INVALID index of the name is left. The real runner's retry must
+    then stop on the name (no IF NOT EXISTS) and record nothing: version 66 absent, the index left as it was."""
+    target = next(s for s in schema_sets.SETS if s.name == DIVERGENCE)
+    with psycopg.connect(fresh) as conn:
+        for s in schema_sets.SETS:
+            if s.name == DIVERGENCE:
+                break
+            sqlmigrate.migrate(conn, sql_dir=s.sql_dir, ledger=s.ledger, verbose=False)
+        sqlmigrate.migrate(conn, sql_dir=target.sql_dir, ledger=target.ledger, verbose=False, upto=65)
+    text = (target.sql_dir / "066_skill_calls_mesh_reads_idx.sql").read_text(encoding="utf-8")
+    build = text[text.index("\nCREATE INDEX CONCURRENTLY") + 1:]
+
+    def index_state():
+        with psycopg.connect(fresh) as conn:
+            row = conn.execute("SELECT i.indisvalid FROM pg_index i "
+                               "WHERE i.indexrelid = to_regclass('public.skill_calls_mesh_reads_idx')").fetchone()
+            rows = conn.execute("SELECT count(*) FROM meshychat_migrations WHERE version = 66").fetchone()[0]
+        return (row[0] if row else None), rows
+
+    assert index_state() == (None, 0), "CONTROL: no index of the name and no row 66 before the attempt"
+    with psycopg.connect(fresh) as writer, psycopg.connect(fresh, autocommit=True) as builder:
+        writer.execute("LOCK TABLE skill_calls IN ROW EXCLUSIVE MODE")       # an open transaction that writes the table
+        builder.execute("SET lock_timeout = '1s'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            builder.execute(build)
+        writer.rollback()
+    assert index_state() == (False, 0), "the interrupted build leaves an INVALID index and no ledger row"
+    with psycopg.connect(fresh) as conn:                                      # not autocommit, as the migrator's command
+        with pytest.raises(psycopg.errors.DuplicateTable):
+            sqlmigrate.migrate(conn, sql_dir=target.sql_dir, ledger=target.ledger, verbose=False, upto=66)
+        conn.rollback()
+    assert index_state() == (False, 0), "the retry stops on the name, records nothing and leaves the index as it was"

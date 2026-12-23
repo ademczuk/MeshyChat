@@ -9,6 +9,16 @@ replaces (`mutate*.py`, kept only in a session scratchpad) rewrote the checkout 
 
 ## Running it
 
+**On Windows, use a throwaway Postgres server** (one made with `initdb`, or a gate's container), never a shared one.
+There, an interrupted pytest stops at once and can't clean up, so every test run that times out can leave its database,
+and the runner never drops one. Exit codes: 0 when all is well; 3 when all is well except that databases may be left (each
+is named); 1 when a control or a mutant failed or something else was left; 2 when the command is wrong. If a signal stops
+the run, the code is 128 plus the signal's number. A signal that comes only during a finished run's last clean-up replaces
+0 and 3 with that number, but not 1 or 2.
+
+**Assumption:** on a shared scratch server, its other users do not rename or recreate this run's databases during the
+session. The checks before conftest drops its own database are for accidents, not for someone who does that on purpose.
+
 Run it with the project's venv. The tests run with the repository's own `tests/conftest.py`, so a run needs
 `MESHY_TEMPLATE_DSN` as every pytest run here does:
 
@@ -78,8 +88,9 @@ What the runner guarantees, and `tests/test_mutants_runner.py` checks on a fixtu
 - a run past the timeout gets an interrupt first, so pytest ends its session and `tests/conftest.py` drops the run's
   database, and is killed only if it is still there 30 s later (`--grace`). On Windows the interrupt is
   CTRL_BREAK_EVENT, which Python does not turn into KeyboardInterrupt: its default handler ends pytest at once, so
-  there a timeout ends the run without a summary or a session finish, conftest's own drop does not run, and the
-  runner's record-based drop (below) covers the run's database;
+  there a timeout ends the run without a summary or a session finish, and conftest's own drop does not run. The same is
+  true of a run that had to be killed. The runner never drops a database: it reports the run's database as one that
+  may be left (below), and it stays on the server until someone checks it and drops it by hand;
 - a test run sees none of the caller's `PYTEST_*` variables, no `PYTHON*` one but the encoding ones, and no
   `DJANGO_SETTINGS_MODULE` (the rule of `tools/ci/local_gate.py`). Every place pytest writes is the run's own:
   `--basetemp`, `--junitxml` and `--log-file` inside the work folder, the cache provider off, and the repository's
@@ -93,12 +104,16 @@ What the runner guarantees, and `tests/test_mutants_runner.py` checks on a fixtu
 - no test run sees a database of the caller's (`MESHY_TEST_DSN`, `MESHY_TEST_DSN_EXPLICIT`, `MESHY_DSN`,
   `DATABASE_URL`, `MESHY_CLONE_TEMPLATE`, `MESHY_LIVE_MODELS`): `tests/conftest.py` makes and drops its own every
   time. `MESHY_NO_TEST_DB` refuses the run (exit 2) before anything starts, because conftest would then make none;
-- a test run's database never outlives it. Each run sets `MESHY_TEST_DB_RECORD` to a file in its scratch folder;
-  `tests/conftest.py` appends the name of each database it makes there before making it (a pytest a test starts
-  inherits the variable and appends its own). After the run, any recorded database that still exists (a pytest
-  killed before `pytest_sessionfinish` never drops its own) is dropped through the `MESHY_TEMPLATE_DSN` server, and
-  the run's line says so; one that cannot be dropped is a LEFTOVER (exit 1). Only names of conftest's shape
-  (`meshy_test_<pid>_<6 hex>`) from the run's own record are touched. Without the variable conftest does exactly
+- the runner never drops a database. It starts no server of its own, and PostgreSQL can only drop by name, so it can't
+  prove that a database is the run's. `tests/conftest.py` drops its own at the end of a normal run, if it can prove
+  that. Each run sets `MESHY_TEST_DB_RECORD` to a file in its scratch folder; `tests/conftest.py` appends the name of
+  each database it makes there before making it, and its identity (oid, cluster id and server start time) right after
+  (a pytest a test starts inherits the variable and appends its own). After the run, the runner reads that file. Each
+  database that may be left (for example, by a pytest that had to be killed) is a LEFTOVER, with its name and the
+  reason. If nothing else is wrong, the exit code is 3, so it isn't mistaken for a failed run (1). That includes one with no single identity and one that can't be checked. Nothing is said about one only
+  if the same server, not restarted, no longer has its name or its oid. Check a leftover, and drop it by hand if
+  nothing needs it. Apart from lines it can't make sense of, only names of conftest's shape
+  (`meshy_test_<pid>_<6 hex>`) from the run's own record are reported. Without the variable conftest does exactly
   what it did before;
 - what a test run leaves running is ended with it: once pytest (which leads its own process group) has exited,
   anything else alive in its group gets SIGTERM, then SIGKILL 5 s later, and only then is pytest reaped, so the
@@ -108,7 +123,8 @@ What the runner guarantees, and `tests/test_mutants_runner.py` checks on a fixtu
   Windows only pytest itself is (best effort);
 - SIGTERM or SIGINT stops a run cleanly: no further test run starts, each running one is interrupted and killed if it
   is still there 10 s later, every checkout is removed, then the work folder, and the exit code is 128 plus the
-  signal's number. A second signal during that cleanup does not cut it short.
+  signal's number. A second signal during that cleanup does not cut it short. A first signal that comes only during a
+  finished run's last clean-up replaces the exit codes 0 and 3 in the same way, but not 1 or 2.
 
 The runner's own mutants are a list too: `python tools/mutants/run.py --list mutants_runner` (about a minute each).
 

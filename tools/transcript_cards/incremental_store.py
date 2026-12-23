@@ -370,6 +370,24 @@ class Store:
         return batch
 
     @_private_errors
+    def shrink(self):
+        """Give the file's free pages back to the disk (VACUUM). Returns the bytes gained, or None when the VACUUM
+        succeeded and only the file's new size could not be read.
+
+        Changes no stored value. SQLite copies the live pages to a temporary file in the temp directory (the user's,
+        not this store's folder), which it deletes, and writes them back under this store's own lock and rollback
+        journal. A kill before that commit leaves the old content: the journal restores it the next time the store is
+        opened. A kill after it leaves the finished, smaller file. The caller checks for room: the file's size in the
+        temp directory for the copy, and as much again beside the store for the journal."""
+        before = self.path.stat().st_size
+        with self._connection() as db:
+            db.execute("VACUUM")
+        try:
+            return before - self.path.stat().st_size
+        except OSError:
+            return None                                # the VACUUM is done; only its measurement is not
+
+    @_private_errors
     def committed(self, key):
         """Bounded committed batch and private approved bytes; no orphan scan."""
         _opaque(key)

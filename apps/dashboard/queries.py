@@ -57,7 +57,7 @@ BEAT_WINDOW_SECS = 65 * 60
 PRESENCE_NO_TTL_STALE_SECS = 6 * 3600
 #: Mesh threads that only daemons write (tools/ census in tests/test_dashboard_liveness.py): a send there is not a
 #: seat's session at work.
-DAEMON_THREADS = ("wake-alerts",)
+DAEMON_THREADS = ("wake-alerts", "context-secret-hold")
 
 PEERS_SQL = """
 {vis}
@@ -664,6 +664,15 @@ def memory_peers_sql(vis: str) -> str:
     return MEMORY_PEERS_SQL.format(vis=vis)
 
 
+# The text search covers the FIRST `MEMORY_SEARCH_PREFIX_CHARS` characters of a value's text, not all of it:
+# a value of 65,000 characters (a transcript-context chunk) used to add the trigrams of all of them to the
+# GIN pending list inside the INSERT that wrote it, and that insert paid the flush (8 to 24 s, sometimes the 30 s
+# statement_timeout). The index that serves this expression is `idx_shared_memory_value_trgm_p8k`
+# (sql_meshychat/062). The expression here and in 062 must be the same, character for character, or the planner
+# will not use the index; tests/test_trgm_prefix_index.py holds the two together. WHAT A SEARCH LOSES: a match
+# that lies after the first 8,000 characters of a value (about 10% of rows are longer) is not found.
+MEMORY_SEARCH_PREFIX_CHARS = 8000
+
 MEMORY_SEARCH_SQL = """
 {vis}
 SELECT {obj}
@@ -674,7 +683,7 @@ WHERE sm.is_head
   AND (%(source_peer_id)s::uuid IS NULL OR sm.created_by_peer_id = %(source_peer_id)s)
   AND (%(category)s::text IS NULL OR sm.tags @> ARRAY[%(category)s]::text[])
   AND (%(q)s::text IS NULL OR sm.id IN (
-        SELECT id FROM shared_memory WHERE meshychat_jsonb_values_text(value) ILIKE '%%' || %(q)s || '%%'
+        SELECT id FROM shared_memory WHERE left(meshychat_jsonb_values_text(value), {prefix}) ILIKE '%%' || %(q)s || '%%'
         UNION
         SELECT id FROM shared_memory
          WHERE EXISTS (SELECT 1 FROM unnest(tags) t WHERE t ILIKE '%%' || %(q)s || '%%')
@@ -684,13 +693,13 @@ LIMIT {limit}
 """
 # The UNION is load-bearing and is NOT a stylistic choice to tidy into an OR:
 # Postgres can only BitmapOr when every arm is indexable, and the tags arm is not served
-# by `idx_shared_memory_value_trgm`, so the OR is slower. `meshychat_jsonb_values_text`
+# by the trigram index, so the OR is slower. `meshychat_jsonb_values_text`
 # matches VALUES only, never JSON KEY NAMES - matching `value::text` instead made
 # `q=title` return every row that HAS a title field (126 rows against 35).
 
 
 def memory_search_sql(vis: str, limit: int) -> str:
-    return MEMORY_SEARCH_SQL.format(vis=vis, obj=MEMORY_OBJ, limit=int(limit))
+    return MEMORY_SEARCH_SQL.format(vis=vis, obj=MEMORY_OBJ, limit=int(limit), prefix=MEMORY_SEARCH_PREFIX_CHARS)
 
 
 MEMORY_EXPORT_SQL = """

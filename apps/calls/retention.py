@@ -94,7 +94,7 @@ READ_SKILLS = ("memory.query", "memory.read", "memory.list")
 
 
 def call_retention_secs(env=None) -> int:
-    """Read MESHYCHAT_CALL_RETENTION_DAYS (the retired MESHY_ spelling is honored by lookup)
+    """Read MESHYCHAT_CALL_RETENTION_DAYS
     when it is an integer of at least 1, else use the 90-day default. Read on every tick, so a
     changed value takes effect without a restart of the loop."""
     env = os.environ if env is None else env

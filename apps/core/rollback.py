@@ -9,7 +9,8 @@ newer schema.
 A pending migration may be applied when ANY of these holds, and otherwise nothing is applied:
 
   1. the database is FRESH: no set's ledger has a row. The way back is to drop it;
-  2. EVERY pending migration has a down script, `<set dir>/down/<same stem>_down.sql`;
+  2. EVERY pending migration has a down script, `<set dir>/down/<same stem>_down.sql`, that
+     `rollback()` would run (`down_plan`);
   3. the operator names a backup made by tools/backup (`--rollback-backup MANIFEST`) whose
      dump verifies (sha256, size), which was taken of THIS database at its CURRENT schema,
      and which is not older than `max_backup_age` (24 h by default). The way back is the
@@ -40,7 +41,32 @@ that backup; host selection and application deployment remain unchanged.
 
 `rollback()` runs down scripts newest first, each in its own transaction together with the
 deletion of its ledger row, after refusing the WHOLE range when any version in it has no down
-script: a partial rollback that stops at a gap leaves a schema no release was built for.
+script, or has one it can't run (`down_plan`): a partial rollback that stops at a gap leaves a
+schema no release was built for.
+
+ONE EXCEPTION. PostgreSQL can't CREATE or DROP an INDEX CONCURRENTLY inside a transaction. A down
+script that needs it has `-- no-transaction` as its exact FIRST LINE and holds that one statement
+alone. Only that line decides this, never a comment or any other words in the file. The script
+and its ledger row are then NOT one transaction. If a run stops between the two, the version is
+still listed as applied:
+  * a DROP must say IF EXISTS, so running the rollback again is safe;
+  * a CREATE must name its index and must NOT say IF NOT EXISTS, so running it again stops at the
+    index that is there. (Without a name, PostgreSQL would make a second index.) That index may be
+    half built and INVALID, so someone must check it first.
+Migrations follow the same rule (apps/core/migrationscript.py holds it, with five frozen exceptions).
+These checks read the script by the rules of PostgreSQL's own scanner (apps/core/sqltokens.py), with
+standard_conforming_strings = on. That is set again before each script, whatever an earlier one did.
+
+ASSUMPTION: down scripts are reviewed files in this repository. The checks are there to catch mistakes.
+They don't try to stop an author who deliberately hides something, for example behind Unicode escapes.
+
+LIMITS:
+  * a second `-- no-transaction` between two parts of one string (`'a'`, then `'b'` on a later line)
+    isn't seen. PostgreSQL ignores it too;
+  * a function body in BEGIN ATOMIC is split at its semicolons, so it counts as several statements.
+    That count can only get a script refused;
+  * of the statements that can't run in a transaction, only those with CONCURRENTLY are looked for.
+    Any other fails when it runs, after the newer versions in the range are already undone.
 
 A down script may state what it deliberately leaves behind with a header line
 `-- KEEPS: table_name` (014's keeps the retired verdicts). tests/test_rollback_gate.py holds
@@ -53,12 +79,11 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from apps.core import sqlmigrate
+from apps.core import migrationscript, sqlmigrate
 
 DOWN_DIR = "down"
 DEFAULT_MAX_BACKUP_AGE = dt.timedelta(hours=24)
 _KEEPS = re.compile(r"^--\s*KEEPS:\s*([A-Za-z_][A-Za-z0-9_]*)\s*$", re.M)
-_NO_TXN = re.compile(r"\bINDEX\s+CONCURRENTLY\b", re.I)
 
 
 class RollForwardRefused(RuntimeError):
@@ -71,7 +96,8 @@ class RollbackRefused(RuntimeError):
 
 
 def down_script(up_path: Path) -> Path | None:
-    """The down script for one migration file, or None."""
+    """The down script for one migration file, or None. An OSError (a folder that can't be read) goes to the caller,
+    which turns it into a refusal (Codex on #701)."""
     cand = up_path.parent / DOWN_DIR / f"{up_path.stem}_down.sql"
     return cand if cand.is_file() else None
 
@@ -125,6 +151,17 @@ def missing_required_down_scripts(migration_set) -> list[int]:
             if path.stem not in allowed and down_script(path) is None]
 
 
+def down_plan(down_path: Path) -> tuple[str, bool]:
+    """(the script's text, whether it runs outside a transaction). Raises ValueError with the reason when it can't be run.
+    A down script runs in one transaction with the removal of its ledger row, so it may not start or end one itself: a
+    COMMIT in it would make the undo stick even if removing the row then failed (Codex on #700)."""
+    body, outside = migrationscript.script_plan(down_path.read_bytes())
+    if migrationscript.starts_or_ends_a_transaction(body):
+        raise ValueError("it starts or ends a transaction itself, so the undo could be committed while the ledger still "
+                         "says the migration is applied")
+    return body, outside
+
+
 def kept_tables(down_path: Path) -> set[str]:
     return set(_KEEPS.findall(down_path.read_text(encoding="utf-8")))
 
@@ -145,22 +182,55 @@ def _declared():
     return schema_sets.SETS
 
 
+def _cannot_undo(up_path: Path) -> str | None:
+    """Why this migration's down script is no way back: it isn't there, or rollback() would refuse it. Otherwise None."""
+    try:
+        down = down_script(up_path)
+    except OSError as exc:
+        return f"its down script can't be looked up ({type(exc).__name__}: {exc})"
+    if down is None:
+        return "no down script"
+    try:
+        down_plan(down)
+    except (OSError, ValueError) as exc:                     # a UnicodeDecodeError is a ValueError
+        return f"{down.name} can't be run: {exc}"
+    return None
+
+
 def gate(conn, sets=None, *, rollback_backup: Path | None = None,
          max_backup_age: dt.timedelta = DEFAULT_MAX_BACKUP_AGE,
-         now: dt.datetime | None = None) -> Verdict:
+         now: dt.datetime | None = None, prepared: list | None = None) -> Verdict:
     """Decide whether applying what is pending in `sets` (default: every declared set) has
-    a way back. Reads only; never raises for a refusal (see `require`)."""
+    a way back. Reads only; never raises for a refusal (see `require`).
+
+    `prepared` is what will be applied (`sqlmigrate.prepare` for each of `sets`, in order).
+    The gate then decides about exactly that. If a set, a pending file, its version or its
+    checksum, or a ledger row is no longer the same, it refuses."""
     sets = tuple(sets if sets is not None else _declared())
     pending: dict[str, list[int]] = {}
     without: dict[str, list[int]] = {}
-    for s in sets:
-        done = sqlmigrate.applied(conn, s.ledger, create_if_missing=False)
-        plan = sqlmigrate.discover(s.sql_dir)
-        todo = [(v, p) for v, _d, p, _c in plan if v not in done]
+    unusable: list[str] = []                 # why, for the scripts that are there but can't be run
+    if prepared is not None and [r.ledger for r in prepared] != [s.ledger for s in sets]:
+        return Verdict(False, "the migrations that were checked are not those of these sets")
+    for n, s in enumerate(sets):
+        try:
+            done = sqlmigrate.applied(conn, s.ledger, create_if_missing=False)
+            every = tuple((v, p, c) for v, _d, p, c in sqlmigrate.discover(s.sql_dir))
+            found = tuple(x for x in every if x[0] not in done)
+        except (OSError, ValueError) as exc:
+            if prepared is None:
+                raise
+            return Verdict(False, f"{s.name}: its migrations can't be read any more ({type(exc).__name__}: {exc})")
+        # Every file, applied ones too: a file rewritten or removed after the check is refused even when nothing is
+        # pending (Codex on #701).
+        if prepared is not None and (prepared[n].done, prepared[n].pending, prepared[n].files) != (done, found, every):
+            return Verdict(False, f"{s.name}: its migration files or its ledger changed after the migrations were checked")
+        todo = [(v, p) for v, p, _c in found]
         pending[s.name] = [v for v, _ in todo]
-        missing = [v for v, p in todo if down_script(p) is None]
-        if missing:
-            without[s.name] = missing
+        problems = {v: why for v, p in todo if (why := _cannot_undo(p))}
+        if problems:
+            without[s.name] = list(problems)
+            unusable += [f"{s.name}: {why}" for why in problems.values() if why != "no down script"]
     if not any(pending.values()):
         return Verdict(True, "nothing is pending", pending)
     ledgers = {s.ledger for s in sets} | {s.ledger for s in _declared()}
@@ -171,11 +241,11 @@ def gate(conn, sets=None, *, rollback_backup: Path | None = None,
                              "drop it", pending, without)
     if not without:
         return Verdict(True, "every pending migration has a down script", pending)
-    need = "; ".join(f"{name}: {vs}" for name, vs in without.items())
+    need = "; ".join([f"{name}: {vs}" for name, vs in without.items()] + unusable)
     if rollback_backup is None:
         return Verdict(False, (
-            f"pending migrations with no down script on a database in service ({need}). "
-            "Write <set>/down/<stem>_down.sql for each, or take a backup now with "
+            f"pending migrations with no down script that can be run, on a database in service ({need}). "
+            "Write or correct <set>/down/<stem>_down.sql for each, or take a backup now with "
             "`python -m tools.backup backup --dsn DSN --out DIR` and pass "
             "--rollback-backup DIR/NAME.manifest.json"), pending, without)
     try:
@@ -185,7 +255,7 @@ def gate(conn, sets=None, *, rollback_backup: Path | None = None,
     if problem:
         return Verdict(False, f"no way back for {need}: the backup {rollback_backup} is not "
                               f"one: {problem}", pending, without)
-    return Verdict(True, f"no down script for {need}; the way back is restoring "
+    return Verdict(True, f"no down script that can be run for {need}; the way back is restoring "
                          f"{rollback_backup}", pending, without)
 
 
@@ -241,7 +311,12 @@ def rollback(conn, migration_set, to_version: int, *, dry_run: bool = False) -> 
     versions undone (or, with dry_run, that would be). Refuses the whole range first."""
     ledger = migration_set.ledger
     done = sqlmigrate.applied(conn, ledger, create_if_missing=False)
-    by_version = {v: (p, c) for v, _d, p, c in sqlmigrate.discover(migration_set.sql_dir)}
+    try:
+        found = sqlmigrate.discover(migration_set.sql_dir)
+    except (OSError, ValueError) as exc:                     # a UnicodeDecodeError is a ValueError
+        raise RollbackRefused(f"{migration_set.name}: its migration files can't be read "
+                              f"({type(exc).__name__}: {exc}), so nothing is undone") from exc
+    by_version = {v: (p, c) for v, _d, p, c in found}
     todo = sorted((v for v in done if v > to_version), reverse=True)
     unknown = [v for v in todo if v not in by_version]
     if unknown:
@@ -251,33 +326,34 @@ def rollback(conn, migration_set, to_version: int, *, dry_run: bool = False) -> 
     if drift:
         raise RollbackRefused(f"{migration_set.name}: versions {drift} were applied from "
                               "different files than these; their down scripts do not match")
-    missing = [v for v in todo if down_script(by_version[v][0]) is None]
+    try:
+        downs = {v: down_script(by_version[v][0]) for v in todo}
+    except OSError as exc:
+        raise RollbackRefused(f"{migration_set.name}: its down scripts can't be looked up "
+                              f"({type(exc).__name__}: {exc}), so nothing is undone") from exc
+    missing = [v for v in todo if downs[v] is None]
     if missing:
         raise RollbackRefused(
             f"{migration_set.name}: no down script for {missing}, so nothing above "
             f"{to_version} is undone. The way back is restoring the backup taken before they "
             "were applied (python -m tools.backup restore)")
+    # Read and check them all before the first one runs. What runs is the text checked here.
+    plans: dict[int, tuple[str, bool]] = {}
+    cannot: list[str] = []
+    for v in todo:
+        try:
+            plans[v] = down_plan(downs[v])
+        except (OSError, ValueError) as exc:             # a UnicodeDecodeError is a ValueError
+            cannot.append(f"{downs[v].name} ({exc})")
+    if cannot:
+        raise RollbackRefused(f"{migration_set.name}: nothing above {to_version} is undone, because these down scripts "
+                              f"can't be run: {'; '.join(cannot)}")
     if dry_run:
         conn.rollback()
         return todo
     for v in todo:
-        body = down_script(by_version[v][0]).read_text(encoding="utf-8")
-        no_txn = bool(_NO_TXN.search(body))
-        old = conn.autocommit
-        try:
-            if no_txn:
-                conn.autocommit = True
-            elif conn.info.transaction_status != 0:   # close the reads above first
-                conn.commit()
-            with conn.cursor() as cur:
-                cur.execute(body)
-                cur.execute(f"DELETE FROM {ledger} WHERE version = %s", (v,))
-            if not no_txn:
-                conn.commit()
-        except Exception:
-            if not no_txn:
-                conn.rollback()
-            raise
-        finally:
-            conn.autocommit = old
+        body, no_txn = plans[v]
+        with migrationscript.running(conn, no_txn) as cur:
+            cur.execute(body)
+            cur.execute(f"DELETE FROM {ledger} WHERE version = %s", (v,))
     return todo

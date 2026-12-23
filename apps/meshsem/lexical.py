@@ -36,13 +36,15 @@ IN PROCESS, LIKE THE VECTORS (apps/meshsem/search.py VectorIndex): refreshed
 incrementally by (indexed_at, src_id) with an overlap window, reconciled every
 FULL_RELOAD_S (one read of the live (src_id, digest) pairs drops deleted rows and loads
 missing or changed ones by id; until 29 Oct 2026 this was a full reload of every row's
-terms), and fully loaded only when new or over the ceiling, which is shared, newest kept. The postings are rebuilt lazily after a refresh that changed something, which the
-job's 60 s tick bounds to about once a minute. The index is never the authority on what
+terms), and fully loaded only when new; the ceiling is shared, newest kept, the oldest
+giving way in place. The postings are rebuilt lazily after a refresh that changed
+something, which the job's 60 s tick bounds to about once a minute. The index is never the authority on what
 may be returned: search.py joins every candidate back to shared_memory (head, gate,
 retention).
 """
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 import re
@@ -89,6 +91,16 @@ SLOW_REFRESH_LOG_S = 2.0
 log = logging.getLogger(__name__)
 
 
+#: The width of everything kept or worked on per POSTING (one term of one document). The mail index holds 11.4 million of
+#: them (production, 15 Dec 2026: 106,453 documents, 107 terms each) and rebuilds its postings whole on the first search
+#: after any new message. At 64 bits that held about 0.7 GB for the length of the rebuild and 0.43 GB for good, on a box
+#: with about 2 GB free (scaled from a fifth of the size); at 32 bits about half of both. Term and document numbers stay
+#: far below 2**31. A weight's error is about 1e-7 of itself: same results in the same order, except between scores closer
+#: than about 1e-6, where also an exact 64-bit tie can split (so "oldest first" holds for equal 32-bit scores).
+TERM_ID = np.int32
+WEIGHT = np.float32
+
+
 class LexicalIndex:
     """One space's terms, with an inverted index for scoring.
 
@@ -117,6 +129,7 @@ class LexicalIndex:
         self.tfs: list[np.ndarray] = []        # per document: term frequencies
         self.ids: list[str] = []
         self.shas: list[str] = []
+        self.ats: list = []                    # per document: the indexed_at its row carried
         self.pos: dict[str, int] = {}
         self.watermark = None                  # (indexed_at, src_id) of the newest row
         self.loaded_mono: float | None = None
@@ -127,21 +140,24 @@ class LexicalIndex:
     def n(self) -> int:
         return len(self.ids)
 
-    def put(self, src_id: str, sha: str, lexemes, tfs) -> None:
+    def put(self, src_id: str, sha: str, lexemes, tfs, at=None) -> None:
         """Add or replace one document. An unchanged digest is a no-op."""
         i = self.pos.get(src_id)
+        if i is not None:
+            self.ats[i] = at
         if i is not None and self.shas[i] == sha:
             return
         lexemes = list(lexemes or [])
         t = np.fromiter((self.vocab.setdefault(x, len(self.vocab)) for x in lexemes),
-                        dtype=np.int64, count=len(lexemes))
-        f = np.asarray(list(tfs or []), dtype=np.float64)
+                        dtype=TERM_ID, count=len(lexemes))
+        f = np.asarray(list(tfs or []), dtype=WEIGHT)
         if t.shape != f.shape:
             raise ValueError(f"{src_id}: {t.shape[0]} terms but {f.shape[0]} frequencies")
         if i is None:
             self.pos[src_id] = len(self.ids)
             self.ids.append(src_id)
             self.shas.append(sha)
+            self.ats.append(at)
             self.terms.append(t)
             self.tfs.append(f)
         else:
@@ -149,27 +165,33 @@ class LexicalIndex:
         self._built = None
 
     def _build(self):
-        """(n, term pointer, posting docs, posting unit weights, idf per term)."""
+        """(n, term pointer, posting docs, posting unit weights, idf per term). Runs whole on the first search after any
+        new document, so its working memory is part of that search's cost: one value per posting in each array, 32 bits
+        wide, and each array given up as soon as the next one is made (TERM_ID's comment has the numbers)."""
         if self._built is not None:
             return self._built
         n, n_terms = self.n, len(self.vocab)
         if n:
             lens = np.fromiter((t.shape[0] for t in self.terms), dtype=np.int64, count=n)
             terms_ = np.concatenate(self.terms)
-            tfs = np.concatenate(self.tfs)
+            w = np.concatenate(self.tfs)               # a copy: the documents' own arrays are never written
         else:
             lens = np.zeros(0, dtype=np.int64)
-            terms_, tfs = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
-        doc = np.repeat(np.arange(n, dtype=np.int64), lens)
-        df = np.bincount(terms_, minlength=n_terms).astype(np.float64)
-        idf = np.log((1.0 + n) / (1.0 + df)) + 1.0
-        w = tfs * idf[terms_]
-        norm = np.sqrt(np.bincount(doc, weights=w * w, minlength=n))
-        unit = w / norm[doc] if w.shape[0] else w      # every posted doc has norm > 0
-        order = np.argsort(terms_, kind="stable")
+            terms_, w = np.zeros(0, dtype=TERM_ID), np.zeros(0, dtype=WEIGHT)
+        df = np.bincount(terms_, minlength=n_terms)
+        idf = np.log((1.0 + n) / (1.0 + df)) + 1.0     # 64 bits, one per term: the query's weights use it too
+        w *= idf.astype(WEIGHT)[terms_]
+        doc = np.repeat(np.arange(n, dtype=TERM_ID), lens)
+        norm = np.sqrt(np.bincount(doc, weights=w * w, minlength=n)).astype(WEIGHT)
+        if w.shape[0]:
+            w /= norm[doc]                             # every posted doc has norm > 0
         ptr = np.zeros(n_terms + 1, dtype=np.int64)
-        np.cumsum(np.bincount(terms_, minlength=n_terms), out=ptr[1:])
-        self._built = (n, ptr, doc[order], unit[order], idf)
+        np.cumsum(df, out=ptr[1:])
+        order = np.argsort(terms_, kind="stable")
+        del terms_
+        doc = doc[order]
+        w = w[order]
+        self._built = (n, ptr, doc, w, idf)
         return self._built
 
     def rank(self, lexemes, tfs, *, limit: int) -> tuple[list[str], np.ndarray]:
@@ -207,27 +229,36 @@ class LexicalIndex:
         """The periodic step once older than FULL_RELOAD_S, in place of a full reload of every
         document's terms: one read of the live (src_id, text_sha256) pairs; drop what is gone; load
         by id what is missing or whose digest differs from the loaded one (a row committed more than
-        OVERLAP_S late, or a late-committed change, pxx P2-2). False, for the full load, when
-        the index is over its ceiling (the full load keeps the newest `ceiling` and refills after
-        deletes, P2-1) or the loads would pass it. The vocabulary keeps a dropped document's terms
-        until the next full load: memory only, a df-0 term scores as an unknown one (pxx INFO)."""
-        if self.over_ceiling:
-            return False
-        cur.execute("SELECT src_id, text_sha256 FROM mesh_lexical WHERE space = %s AND namespace = %s "
+        OVERLAP_S late, or a late-committed change, pxx P2-2). Past the ceiling, "live" is the
+        NEWEST `ceiling` documents, the set a full load would keep, so older ones come back after
+        deletes (P2-1) with no full load (as in search.VectorIndex, 15 Dec 2026). The vocabulary keeps
+        a dropped document's terms until the next full load, now a restart: memory only, a df-0 term
+        scores as an unknown one (pxx INFO). LIMIT, measured 16 Dec 2026: production meets about 1,650
+        new terms a day (at most 2,035), about 8 MB a month if every one were dropped."""
+        cur.execute("SELECT src_id, text_sha256, indexed_at FROM mesh_lexical WHERE space = %s AND namespace = %s "
                     "  AND derivation = %s",
                     (self.space_name, self.namespace, DERIVATION))
-        live = {str(r["src_id"]): r["text_sha256"] for r in cur.fetchall()}
+        found = cur.fetchall()
+        self.over_ceiling = len(found) > ceiling
+        if self.over_ceiling:
+            found = heapq.nlargest(ceiling, found, key=lambda r: (r["indexed_at"], str(r["src_id"])))
+        live = {str(r["src_id"]): r["text_sha256"] for r in found}
         keep = [i for i, s in enumerate(self.ids) if s in live]
         if len(keep) != self.n:
             self.ids = [self.ids[i] for i in keep]
             self.shas = [self.shas[i] for i in keep]
+            self.ats = [self.ats[i] for i in keep]
             self.terms = [self.terms[i] for i in keep]
             self.tfs = [self.tfs[i] for i in keep]
             self.pos = {s: i for i, s in enumerate(self.ids)}
             self._built = None
+        # A row indexed again with the SAME text keeps its digest, so nothing below would touch it: its time is taken here,
+        # or _make_room would let it go by its old one (review of #754, residual 1).
+        for r in found:
+            i = self.pos.get(str(r["src_id"]))
+            if i is not None:
+                self.ats[i] = r["indexed_at"]
         want = [s for s, sha in live.items() if s not in self.pos or self.shas[self.pos[s]] != sha]
-        if self.n + sum(1 for s in want if s not in self.pos) > ceiling:
-            return False
         if want:
             cur.execute("SELECT src_id, text_sha256, indexed_at, lexemes, tfs "
                         "FROM mesh_lexical WHERE space = %s AND namespace = %s "
@@ -235,13 +266,32 @@ class LexicalIndex:
                         "ORDER BY indexed_at ASC, src_id ASC",
                         (self.space_name, self.namespace, DERIVATION, want))
             for r in cur.fetchall():
-                self.put(str(r["src_id"]), r["text_sha256"], r["lexemes"], r["tfs"])
+                self.put(str(r["src_id"]), r["text_sha256"], r["lexemes"], r["tfs"], r["indexed_at"])
                 self._mark(r)
         self.loaded_mono = time.monotonic()
         return True
 
+    def _make_room(self, rows: list, ceiling: int) -> list:
+        """This step's rows that stay. Past the ceiling the index keeps the newest of what it holds and what came, by
+        (indexed_at, src_id), the full load's order: older documents go, and a row older than everything held does not
+        come in (the overlap window reads again what was just evicted). Until 15 Dec 2026 a new document past the ceiling
+        forced a full load, at the ceiling one per new message."""
+        at = dict(zip(self.ids, self.ats))
+        at.update((str(r["src_id"]), r["indexed_at"]) for r in rows)
+        if len(at) <= ceiling:
+            return rows
+        go = {s for s, _at in heapq.nsmallest(len(at) - ceiling, at.items(), key=lambda kv: (kv[1], kv[0]))}
+        stay = [i for i, s in enumerate(self.ids) if s not in go]
+        for name in ("ids", "shas", "ats", "terms", "tfs"):
+            held = getattr(self, name)
+            setattr(self, name, [held[i] for i in stay])
+        self.pos = {s: i for i, s in enumerate(self.ids)}
+        self._built = None
+        self.over_ceiling = True
+        return [r for r in rows if str(r["src_id"]) not in go]
+
     #: The fields a refresh changes; `_clone` copies them shallowly and `_adopt` swaps them in.
-    _STATE = ("vocab", "terms", "tfs", "ids", "shas", "pos", "watermark", "loaded_mono", "over_ceiling", "_built")
+    _STATE = ("vocab", "terms", "tfs", "ids", "shas", "ats", "pos", "watermark", "loaded_mono", "over_ceiling", "_built")
 
     def _clone(self) -> "LexicalIndex":
         """A copy a refresh can change freely: new containers, shared per-document arrays (which put() replaces,
@@ -250,6 +300,7 @@ class LexicalIndex:
         twin.space_name, twin.namespace = self.space_name, self.namespace
         twin.vocab, twin.pos = dict(self.vocab), dict(self.pos)
         twin.terms, twin.tfs, twin.ids, twin.shas = list(self.terms), list(self.tfs), list(self.ids), list(self.shas)
+        twin.ats = list(self.ats)
         twin.watermark, twin.loaded_mono = self.watermark, self.loaded_mono
         twin.over_ceiling, twin._built = self.over_ceiling, self._built
         return twin
@@ -328,8 +379,12 @@ class LexicalIndex:
                                         and time.monotonic() - self.loaded_mono <= FULL_RELOAD_S):
                 rows = pre_rows if pre_rows is not None else self._incremental(cur)
                 fresh = sum(1 for r in rows if str(r["src_id"]) not in self.pos)
-                if self.n + fresh > ceiling:
+                if fresh > ceiling:                        # more new documents than the index holds
                     rows = None
+                elif self.n + fresh > ceiling and fresh:
+                    marks, rows = rows, self._make_room(rows, ceiling)
+                    for r in marks:                        # also the rows that did not come in: they were read
+                        self._mark(r)
             if rows is None:
                 # The full load: its one statement runs under fullload.FULL_LOAD_TIMEOUT_MS, not the request's 30 s.
                 rows = fullload.fetch_all(
@@ -344,7 +399,7 @@ class LexicalIndex:
                 self.loaded_mono = time.monotonic()
             t1 = time.monotonic()
             for r in rows:
-                self.put(str(r["src_id"]), r["text_sha256"], r["lexemes"], r["tfs"])
+                self.put(str(r["src_id"]), r["text_sha256"], r["lexemes"], r["tfs"], r["indexed_at"])
                 self._mark(r)
         self._timing = (t1 - t0, time.monotonic() - t1, len(rows))
 

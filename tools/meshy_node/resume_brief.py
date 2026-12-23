@@ -32,6 +32,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from . import review_receipt
+
 DEFAULT_REPO = "sampleco/MeshyChat"
 OWED_SINCE = timedelta(days=14)  # the owed and brief routes' own default window
 RECENT_SINCE = timedelta(hours=6)
@@ -44,6 +46,7 @@ MIN_BUDGET = 450  # the header, the no-tool line under it (never cut) and the fo
 FOOTER_ROOM = 90  # kept free while sections fill, so the "cut for budget" line always fits
 MORE_ROOM = 64  # kept free under a section's rows, so its "(+N more ...)" line always fits
 GH_TIMEOUT_S = 20
+GH_COMMENTS_PAGE = 100  # `gh pr list --json comments` reads the first page of each PR's comments and no further
 # --hook: the documented SessionStart timeout is 30 s, and the gh calls alone are sequential at up to 20 s each (measured
 # runs 14.0 s and 5.5 s). No source call starts after HOOK_SOFT_S; at HOOK_HARD_S the run gives up, leaving room for
 # interpreter start and exit inside the 30 s.
@@ -224,6 +227,45 @@ def waiting_section(awaiting_fn: Callable[[], dict], now: datetime) -> Section:
     return sec
 
 
+def review_note(comments: object, head: object) -> str:
+    """What the PR's comments say about an AI review of THIS head, in a few words: a reminder of what is missing, never
+    a merge check (that is `review-receipt`, which asks GitHub itself and verifies a fallback receipt). `gh pr list`
+    names the connector without "[bot]" and gives no time of the last edit. A review that was given by message is not
+    seen here, so the line says "on GitHub"."""
+    if not review_receipt.is_sha(head) or not isinstance(comments, list):
+        return "not read"
+    rows, states = [], []
+    for c in comments:
+        login = (c.get("author") or {}).get("login") if isinstance(c, dict) and isinstance(c.get("author"), dict) else None
+        if isinstance(login, str):
+            bot = login + "[bot]" in review_receipt.CONNECTOR_LOGINS
+            body = c.get("body") if isinstance(c.get("body"), str) else ""
+            # no time: two different states cannot be put in order by when they were made, only by their last edit
+            rows.append({"user": {"login": login + "[bot]" if bot else login}, "body": body})
+            states += review_receipt._STATE_RE.findall(body) if bot else []
+    said = review_receipt.github_review(rows, head)
+    cut = len(comments) >= GH_COMMENTS_PAGE
+    if said["state"] == "clean":
+        return f"clean in the first {GH_COMMENTS_PAGE} comments, see the PR" if cut else "clean"
+    if said["state"] in ("findings", "ambiguous"):
+        return "findings open" if said["state"] == "findings" else "unclear, see the PR"
+    if any((review_receipt._receipt_fields(r["body"]) or {}).get("head") == head
+           for r in rows if r["user"]["login"] in review_receipt.DEFAULT_POSTERS):
+        return "a fallback receipt, check it with review-receipt"
+    if cut:
+        return f"not found in the first {GH_COMMENTS_PAGE} comments, see the PR"
+    try:
+        last = json.loads(states[0])["code_review"] if len(set(states)) == 1 else {}
+        sha, status = last.get("commit_sha"), last.get("status")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "MISSING"
+    if sha == head and isinstance(status, str) and re.fullmatch(r"[a-z_]{1,20}", status) and status != "completed":
+        return f"MISSING, the review of this head is {status}"
+    if sha != head and review_receipt.is_sha(sha) and status == "completed":
+        return f"MISSING for this head, the last was of {sha[:8]}"
+    return "MISSING"
+
+
 def pr_section(seat: str, repo: str, owed_rows: list[dict], awaiting_rows: list[dict], gh: Callable[[list[str]], object],
                gate_file: Path | None, now: datetime) -> tuple[Section, dict[int, str]]:
     """The seat's PRs: those whose branch carries its lane prefix (`<seat>/`), and those named in the thread ids of its
@@ -234,15 +276,18 @@ def pr_section(seat: str, repo: str, owed_rows: list[dict], awaiting_rows: list[
     roles: dict[int, str] = {}
     states: dict[int, str] = {}
     heads: dict[int, str] = {}
+    reviews: dict[int, str] = {}
     errors: list[str] = []
     try:
-        listed = gh(["pr", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json", "number,headRefName,headRefOid"])
+        listed = gh(["pr", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json",
+                     "number,headRefName,headRefOid,comments"])
         for p in listed if isinstance(listed, list) else []:
             if str(p.get("headRefName", "")).startswith(seat + "/"):
                 n = int(p["number"])
                 roles[n] = f"yours, branch {p['headRefName']}"
                 states[n] = "OPEN"
                 heads[n] = str(p.get("headRefOid") or "")[:8]
+                reviews[n] = review_note(p.get("comments"), p.get("headRefOid"))
     except Exception as exc:  # noqa: BLE001
         errors.append(f"gh pr list failed ({type(exc).__name__}: {one_line(exc, 80)})")
     for rows, what in ((owed_rows, "owed"), (awaiting_rows, "waiting")):
@@ -259,7 +304,8 @@ def pr_section(seat: str, repo: str, owed_rows: list[dict], awaiting_rows: list[
         except Exception as exc:  # noqa: BLE001
             states[n] = f"? (gh failed: {type(exc).__name__})"
     for n in sorted(roles):
-        sec.rows.append(f"  PR #{n} {states.get(n, '?')}" + (f" head {heads[n]}" if heads.get(n) else "") + f" ({roles[n]})")
+        sec.rows.append(f"  PR #{n} {states.get(n, '?')}" + (f" head {heads[n]}" if heads.get(n) else "") + f" ({roles[n]})"
+                        + (f"; AI review on GitHub: {reviews[n]}" if n in reviews else ""))
     sec.rows.append("  gate: " + gate_line(gate_file, now))
     if errors:
         sec.rows.insert(0, "  " + "; ".join(errors))

@@ -8,6 +8,7 @@ import importlib
 import json
 
 from frozen_outbox import StoreError, _records
+import secret_policy
 
 
 NAMESPACE = "shared/transcript-context"
@@ -32,8 +33,33 @@ class AdmissionError(StoreError):
         super().__init__(self.code + ": local context preflight refused the batch")
 
 
+def policy_texts(value, validator=None):
+    """What a seat's upload policy reads of one item: what the server's screen would read (its text and step; for a
+    tool_exchange the tool name, the stored text, the text with its JSON escapes undone, and the decoded fields)."""
+    if validator is None:
+        validator = importlib.import_module("apps.context.validation")
+    if value.get("item") == "tool_exchange":
+        return [t for t in validator._exchange_screen_text(value) if isinstance(t, str)]
+    return [value[name] for name in validator.SCREENED_FIELDS if isinstance(value.get(name), str)]
+
+
+def policy_refusal(value, secret_policy_name, validator=None):
+    """None, or the refusal code for one record value under the upload policy (secret_policy.py). By the time a record
+    is frozen or sent, the parser has written every hit as an omission, so ANY detector class firing here refuses,
+    and so does a screen that cannot run. Never raises; never returns or keeps anything of the text."""
+    try:
+        if not secret_policy.valid(secret_policy_name):
+            return LOCAL_POLICY
+        if value.get("kind") != "item" or value.get("item") == "omitted":
+            return None
+        hold, omit = secret_policy.classify(policy_texts(value, validator))
+    except Exception:                                          # noqa: BLE001 - whatever failed, the screen did not run
+        return UNAVAILABLE
+    return secret_policy.SECRET if hold or omit else None
+
+
 def freeze_screened(outbox, expected, safe_offset, items, manifest, checkpoint,
-                    *, seat, validator=None, now=None, boundary=None):
+                    *, seat, validator=None, now=None, boundary=None, secret_policy_name=None):
     """Validate/screen ALL records before any output or parser-position commit.
 
     By default use apps.context.validation from the installed application.
@@ -95,6 +121,12 @@ def freeze_screened(outbox, expected, safe_offset, items, manifest, checkpoint,
                     continue
                 validator.screens.screen(*[value[field] for field in validator.SCREENED_FIELDS
                                           if isinstance(value.get(field), str)])
+        if secret_policy_name is not None:
+            # The seat's upload policy, a second time, on the records exactly as they would be frozen.
+            for value in values[:-1]:
+                code = policy_refusal(value, secret_policy_name, validator)
+                if code is not None:
+                    raise AdmissionError(code)
     except AdmissionError:
         raise
     except Exception as error:

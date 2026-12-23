@@ -27,6 +27,10 @@ query rather than assume an empty table. Say so rather than papering over it.
 
 Opt out with MESHY_NO_TEST_DB=1 to run against the shared database on purpose.
 
+ASSUMPTION: on a shared scratch server, nobody else renames or recreates this run's databases
+during the session. PostgreSQL can only drop by name, so a check before a drop can't rule out
+someone doing that on purpose at that moment. The checks here are for accidents (PR 696).
+
 EVERY RUN NAMES ITS SERVER: MESHY_TEMPLATE_DSN, with no default (operator decision 41,
 2026-09-26). The run's database is created and dropped on the server it names, so a run
 without it is REFUSED here, before any connection, MESHY_NO_TEST_DB=1 included. It used to
@@ -39,8 +43,11 @@ tests/test_template_dsn_required.py holds the proof.
 from __future__ import annotations
 
 import os
+import secrets
 import sys
+import types
 import uuid
+from datetime import timezone
 from pathlib import Path
 
 import psycopg
@@ -106,13 +113,118 @@ def _record_the_run_database(name: str) -> None:
     """Append the run's database name to the file MESHY_TEST_DB_RECORD names, BEFORE the database exists.
 
     For a runner that may have to kill this process: tools/mutants/run.py SIGKILLs a pytest that ignores its
-    interrupt, and then pytest_sessionfinish below never drops the database, so the runner drops what this file
-    names. A pytest started by a test inherits the variable and appends its own name. Unset (every ordinary run):
+    interrupt, and then pytest_sessionfinish below never drops the database. The name alone only helps to find a
+    leftover. The runner never drops one: it says which may be left (see _record_the_run_identity). A pytest started by a test inherits the variable and appends its own name. Unset (every ordinary run):
     nothing is written and nothing else changes."""
     record = os.environ.get("MESHY_TEST_DB_RECORD")
     if record:
         with open(record, "a", encoding="utf-8") as f:
             f.write(name + "\n")
+
+
+def _record_the_run_identity(identity: tuple) -> None:
+    """Add a second line for the run's database: its name, oid, cluster id and the server's start time (UTC), with a tab
+    between them. With it, tools/mutants/run.py can tell that the database is gone. It never drops one itself (#696)."""
+    record = os.environ.get("MESHY_TEST_DB_RECORD")
+    if record:
+        name, oid, system, started = identity
+        with open(record, "a", encoding="utf-8") as f:
+            f.write(f"{name}\t{oid}\t{system}\t{started.astimezone(timezone.utc).isoformat()}\n")
+
+
+#: Which database the run created: its name, its oid, the cluster's id and the server's start time, read by the connection
+#: that created it, right after it did. None when the run has no database, or when these couldn't be read.
+RUN_IDENTITY: tuple | None = None
+#: True only if this run chose its database's oid BEFORE creating it, and the server used it. Nothing else proves at the
+#: end that the database is the one this run created, so without it the database is never dropped (Codex on #696).
+RUN_OID_BOUND = False
+_IDENTITY_SQL = ("SELECT d.datname, d.oid, (SELECT system_identifier FROM pg_control_system()), pg_postmaster_start_time() "
+                 "FROM pg_database d WHERE d.datname = ")
+
+
+def _create_run_database(cur, name: str, template: str | None = None) -> int | None:
+    """CREATE the run's database with an oid chosen here, and return that oid. If the oid is taken, try another. If this
+    server doesn't allow it (before PostgreSQL 15, or not for this role), create the database without one and return
+    None: the run goes on, but the database is never dropped. Any other error is the caller's."""
+    create = f'CREATE DATABASE "{name}"' + (f' TEMPLATE "{template}"' if template else "")
+    for _ in range(5):
+        oid = secrets.randbelow(2**31 - 2) + 2**31           # the upper half of the range, far from the oids a new server gives out
+        try:
+            cur.execute(f"{create} OID {oid}")
+            return oid
+        except psycopg.errors.InvalidParameterValue:
+            continue                                         # taken
+        except psycopg.errors.UniqueViolation as exc:        # taken by another CREATE at the same moment
+            if exc.diag.constraint_name != "pg_database_oid_index":
+                raise                                        # something else, such as a name that is already used
+        except (psycopg.errors.SyntaxError, psycopg.errors.InsufficientPrivilege, psycopg.errors.FeatureNotSupported):
+            break                                            # not allowed here
+    cur.execute(create)
+    return None
+
+
+def _remember_identity(cur, name: str, oid: int | None) -> None:
+    """Save RUN_IDENTITY, and add it to the record that tools/mutants/run.py reads. If it can't be read, a run that builds its
+    database from scratch stops before it migrates (_require_run_database). A run that cloned a template goes on, but
+    tests that ask for the identity fail, and the database is left at the end and reported. The connection is in
+    autocommit, so a failed read changes nothing else."""
+    global RUN_IDENTITY, RUN_OID_BOUND
+    RUN_IDENTITY, RUN_OID_BOUND = None, False
+    try:
+        cur.execute(_IDENTITY_SQL + "%s", (name,))
+        row = cur.fetchone()
+    except psycopg.Error as exc:
+        print(f"conftest: this run's database identity could not be read ({type(exc).__name__})", flush=True)
+        return
+    if oid is not None and (row is None or row[1] != oid):
+        raise RuntimeError(f"REFUSING TO RUN: the database this run created, {name}, was replaced or removed right away. "
+                           "Nothing was migrated or dropped.")
+    RUN_IDENTITY = tuple(row) if row else None
+    RUN_OID_BOUND = oid is not None
+    if RUN_IDENTITY is not None:
+        _record_the_run_identity(RUN_IDENTITY)
+
+
+def _is_run_database(conn, identity: tuple | None) -> bool:
+    """Is this connection to the database this run created? It only reads. Without a saved identity, the answer is no."""
+    row = conn.execute(_IDENTITY_SQL + "current_database()").fetchone()
+    return identity is not None and row is not None and tuple(row) == identity
+
+
+def _require_run_database(conn, identity: tuple | None, name: str) -> None:
+    """Call this on the migration connection before its first write. The name in the DSN says where to connect, not which
+    database answers (Codex on #682)."""
+    ours = _is_run_database(conn, identity)
+    conn.rollback()                    # it only read. The migrations must not start inside this read's transaction
+    if not ours:
+        raise RuntimeError("REFUSING TO MIGRATE: this connection is not known to be to the database this run created. "
+                           f"Nothing was migrated. The database it created, {name}, was not dropped and may be left.")
+
+
+def _drop_run_database(conn, name: str, identity: tuple | None, oid_bound: bool) -> str:
+    """Drop the run's database, but only if it is still the one this run created. Returns why it may be left, or "" if it was
+    dropped or already gone. "Already gone" needs the same server: another one not having it proves nothing (Codex on
+    #696). Its sessions are ended only after these checks.
+
+    PostgreSQL can only drop a database by name, so another administrator could still replace it between the check and the
+    drop. Nothing else may use a run's database name until the run has ended."""
+    if identity is None:
+        return "its identity was not saved when it was created"
+    if not oid_bound:
+        return "the server did not use an oid chosen by this run, so it can't be proven to be the one this run created"
+    server = conn.execute("SELECT system_identifier, pg_postmaster_start_time() FROM pg_control_system()").fetchone()
+    if server is None or tuple(server) != identity[2:]:
+        return "this is another server, or it has restarted since"
+    row = conn.execute(_IDENTITY_SQL + "%s", (name,)).fetchone()
+    if row is None:
+        moved = conn.execute("SELECT datname FROM pg_database WHERE oid = %s", (identity[1],)).fetchone()
+        return f"it now has another name, {moved[0]}" if moved else ""
+    if tuple(row) != identity:
+        return "it is not the same database as the one this run created"
+    conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                 "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
+    conn.execute(f'DROP DATABASE IF EXISTS "{name}"')
+    return ""
 
 
 def _provision() -> str | None:
@@ -173,13 +285,14 @@ def _provision() -> str | None:
     with psycopg.connect(admin, autocommit=True) as conn, conn.cursor() as cur:
         if have_template:
             try:
-                cur.execute(f'CREATE DATABASE "{name}" TEMPLATE "{template}"')
+                _remember_identity(cur, name, _create_run_database(cur, name, template))
                 return _publish(dsn)
             except psycopg.Error:
                 pass                        # busy or unusable: migrate instead
-        cur.execute(f'CREATE DATABASE "{name}"')
+        _remember_identity(cur, name, _create_run_database(cur, name))
 
     with psycopg.connect(dsn) as conn:
+        _require_run_database(conn, RUN_IDENTITY, name)
         schema_sets.apply_all(conn, verbose=False)
         # The declaration is the authority on completeness, so ASK IT rather than trusting
         # that apply_all did what it said. This is the one place a wrong answer is cheap to
@@ -375,6 +488,46 @@ _refuse_a_live_run_on_a_server_nobody_named()
 RUN_DSN = _provision()
 
 
+@pytest.fixture(scope="session")
+def run_dsn() -> str:
+    """The exact database this run created (RUN_DSN), for tests that write as the owner. Not a reading of the environment:
+    an old value in a variable could name another database, or another server, with the same database name.
+
+    It skips when the run has none (MESHY_NO_TEST_DB=1), BEFORE any connection."""
+    if not RUN_DSN:
+        pytest.skip("this run has no database of its own (MESHY_NO_TEST_DB=1), and this test writes to one as its owner")
+    return RUN_DSN
+
+
+@pytest.fixture(scope="session")
+def run_identity(run_dsn) -> tuple:
+    """RUN_IDENTITY. Without it, a test that needs it fails: it can't tell which database it would write to."""
+    if RUN_IDENTITY is None:
+        pytest.fail("this run's database identity was not saved when it was created, so no write can be allowed")
+    return RUN_IDENTITY
+
+
+@pytest.fixture(scope="session")
+def run_database_guards():
+    """The functions behind the run's database, for their own tests. A test must not import conftest: that would run this
+    file again and create a second database."""
+    return types.SimpleNamespace(require=_require_run_database, drop=_drop_run_database, record=_record_the_run_identity,
+                                 create=_create_run_database, remember=_remember_identity, finish=pytest_sessionfinish,
+                                 provision=_provision)
+
+
+@pytest.fixture(scope="session")
+def run_is_this(run_identity):
+    """A check for tests that write as the owner: call it on EVERY connection before the first write. It fails unless the
+    connection reaches the database this run created, not another one of the same name (dropped and made again, or
+    another server behind the same address). It only reads. A DSN says where to connect, not what answers there. A server
+    that restarted during the run is refused too."""
+    def check(conn) -> None:
+        if not _is_run_database(conn, run_identity):
+            pytest.fail("refusing to write: this connection is not to the database this run created")
+    return check
+
+
 @pytest.fixture(autouse=True)
 def call_bridge_stopped_and_presence_cleared():
     """Design section 6: "Autouse fixtures clear MANAGER, the new CallRegistry and
@@ -471,16 +624,21 @@ def pytest_sessionfinish(session, exitstatus):
     admin = _admin_dsn(TEMPLATE_DSN)
     name = RUN_DSN.rsplit("/", 1)[-1]
     try:
-        with psycopg.connect(admin, autocommit=True) as conn, conn.cursor() as cur:
-            cur.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                        "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
-            cur.execute(f'DROP DATABASE IF EXISTS "{name}"')
-    except psycopg.Error:
-        pass          # a leftover test database is untidy, not a test failure
+        with psycopg.connect(admin, autocommit=True) as conn:
+            left = _drop_run_database(conn, name, RUN_IDENTITY, RUN_OID_BOUND)
+    except psycopg.Error as exc:
+        left = f"checking or dropping it failed ({type(exc).__name__})"
+    if left:          # a leftover test database is untidy, not a test failure, but it must not be silent
+        line = f"meshychat: this run's test database {name} may be left: {left}"
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None:
+            reporter.write_line(line)
+        else:
+            print(line, file=sys.__stderr__, flush=True)
 
 
 # --- Public cut (build_cut.py): deselect the tests listed in public_cut_deselect.txt. That file gives the reason
-# for each group: internal-only files this repository leaves out, a commit of the original history, known failures.
+# for each group: internal-only files this repository leaves out, and a commit of the original history.
 def pytest_collection_modifyitems(config, items):
     import pathlib
     listed = pathlib.Path(__file__).with_name("public_cut_deselect.txt")

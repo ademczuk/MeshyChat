@@ -250,6 +250,59 @@ def test_the_local_gate_passes_a_green_run_and_names_the_commit(tmp_path):
                if re.search(r"\d+ passed", ln)][-1]
     assert summary in line, "the verdict quotes pytest's own summary line"
     assert "2 passed" in line
+    assert "(workers" not in line, "one worker, the default, is the gate as it always ran"
+
+
+def test_the_local_gate_refuses_workers_below_one_and_runs_nothing(tmp_path):
+    repo, sha = _tiny_repo(tmp_path, GREEN)
+    out = tmp_path / "out"
+    for bad in ("0", "-2", "two"):
+        proc = _run_gate(repo, sha, out, pg_bin=tmp_path, extra_args=("--workers", bad))
+        assert proc.returncode == 2, (bad, proc.stdout, proc.stderr)
+        assert "--workers" in proc.stderr, proc.stderr
+    assert not out.exists(), "an argument error runs nothing"
+
+
+PARALLEL = ("import os\nimport pathlib\n\n"
+            "def test_one():\n"
+            "    pathlib.Path(os.environ['TINY_MARK_DIR'], 'one').write_text("
+            "os.environ.get('PYTEST_XDIST_WORKER', 'serial'))\n\n"
+            "def test_two():\n"
+            "    pathlib.Path(os.environ['TINY_MARK_DIR'], 'two').write_text("
+            "os.environ.get('PYTEST_XDIST_WORKER', 'serial'))\n")
+
+
+def test_the_local_gate_with_workers_runs_in_parallel_or_refuses_without_xdist(tmp_path):
+    """--workers 2: with pytest-xdist each test runs in a worker (gw0, gw1) and the verdict
+    names the workers; without it the gate REFUSES before running anything, never a serial run
+    under a parallel verdict. Which branch applies depends on this interpreter, the one the gate
+    runs pytest with, so both are written here and the one that applies is asserted."""
+    repo, sha = _tiny_repo(tmp_path, PARALLEL)
+    out, marks = tmp_path / "out", tmp_path / "marks"
+    marks.mkdir()
+    proc = _run_gate(repo, sha, out, pg_bin=tmp_path, extra_args=("--workers", "2"),
+                     TINY_MARK_DIR=str(marks))
+    line = _verdict(proc)
+    if importlib.util.find_spec("xdist") is not None:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert line.startswith(f"LOCAL GATE PASS {sha}"), line
+        assert "2 passed" in line and "(workers: 2)" in line, line
+        ran_in = {p.name: p.read_text(encoding="utf-8") for p in marks.iterdir()}
+        assert set(ran_in) == {"one", "two"}, ran_in
+        assert all(w.startswith("gw") for w in ran_in.values()), f"not in xdist workers: {ran_in}"
+    else:
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert line.startswith(f"LOCAL GATE REFUSED {sha}"), line
+        assert "needs pytest-xdist" in line, line
+        assert not list(marks.iterdir()), "nothing ran"
+
+
+def test_the_fast_gate_refuses_workers(tmp_path):
+    repo, sha = _tiny_repo(tmp_path, GREEN)
+    proc = _run_gate(repo, sha, tmp_path / "out", pg_bin=tmp_path,
+                     extra_args=("--fast", "--base", sha, "--workers", "2"))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "--workers applies to the full gate only" in _verdict(proc)
 
 
 def test_the_local_gate_refuses_to_start_without_a_template_dsn(tmp_path):

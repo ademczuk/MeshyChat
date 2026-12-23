@@ -23,9 +23,10 @@ MESHY_CLONE_TEMPLATE or MESHY_LIVE_MODELS, so tests/conftest.py makes and drops 
 MESHY_TEMPLATE_DSN server every time; with MESHY_NO_TEST_DB set (conftest would then make none, and the tests would
 write into the database MESHY_TEST_DSN names) the run is refused before anything starts (--check excepted).
 Each run sets MESHY_TEST_DB_RECORD to a file in its scratch folder, where tests/conftest.py appends the name of each
-database it makes before making it; after the run (its whole process group ended) any of those that still exists,
-which a pytest killed before pytest_sessionfinish leaves, is dropped through the MESHY_TEMPLATE_DSN server, and one
-that cannot be is a LEFTOVER (exit 1).
+database it makes before making it, and its identity right after. After the run (its whole process group ended), one
+that still exists, such as one left by a pytest killed before pytest_sessionfinish, is a LEFTOVER (exit 3 if all else is well), and so
+is one without a single identity or one that can't be checked. The runner never drops a database: it starts no server of its
+own, and PostgreSQL can only drop by name. Nothing is said only if the same server, not restarted, no longer has it.
 
 A list is a module in tools/mutants/lists/ whose MUTANTS holds (name, path, original, replacement, [test files]):
 `path` is relative to the repository, `original` must occur in that file exactly once at the commit under test, and
@@ -66,14 +67,16 @@ is not followed. On Windows only pytest itself is waited for and ended (best eff
 
 SIGTERM or SIGINT stops the run: no further test run starts, each running one is interrupted (so tests/conftest.py
 drops its database) and killed if it is still there after STOP_GRACE_S, every checkout is removed, then the work
-folder; the exit code is 128 + the signal's number.
+folder; the exit code is 128 + the signal's number. A signal that comes only during a finished run's last clean-up
+replaces 0 and 3 with that number, but not 1 or 2.
 
 Every temp folder of a run (checkouts, pytest's tmp_path, an empty bytecode prefix per run) is made inside one work
 folder that is removed at the end, and no worktree stays registered. Bytecode: PYTHONDONTWRITEBYTECODE=1 and a fresh,
 empty PYTHONPYCACHEPREFIX for every run, so no .pyc of one mutant is ever read for the next. Git runs with
 core.hooksPath set to an empty folder: a throwaway checkout runs no hook.
 
-Exit 0 only when every control passed and every mutant was CAUGHT; 1 otherwise; 2 when the command is wrong.
+Exit 0 only when every control passed, every mutant was CAUGHT and nothing may be left; 3 when that is all true except
+that databases may be left (each is named); 1 for anything else that failed; 2 when the command is wrong.
 Standard library only.
 """
 from __future__ import annotations
@@ -592,6 +595,7 @@ class Children:
         self.live: set[subprocess.Popen] = set()
         self.stopping = False
         self.stragglers: list[str] = []
+        self.left_databases: list[str] = []                # kept apart: on their own, they are not a failed run
 
     def start(self, cmd: list[str], **kwargs) -> subprocess.Popen | None:
         with self.lock:
@@ -625,10 +629,9 @@ class Children:
 
 
 def run_pytest(children: Children, checkout: str, tests: list[str], scratch: str, timeout: float,
-               grace: float = INTERRUPT_GRACE_S) -> tuple[int | None, str, float, list | None, list[str]] | None:
+               grace: float = INTERRUPT_GRACE_S) -> tuple[int | None, str, float, list | None] | None:
     """(pytest's exit code or None on the timeout, its output, seconds, the failures its junit report records or None
-    when there is none, the databases of the run dropped here) for the tests, run in the checkout; None when a stop
-    came first. After the timeout pytest is interrupted and, `grace` seconds later, killed.
+    when there is none) for the tests, run in the checkout; None when a stop came first. After the timeout pytest is interrupted and, `grace` seconds later, killed.
 
     pytest is given every place it writes: --basetemp, --junitxml and --log-file inside `scratch`, the cache provider
     off, and the repository's addopts cleared (`-o addopts=`), so neither the environment nor the repository's
@@ -636,8 +639,8 @@ def run_pytest(children: Children, checkout: str, tests: list[str], scratch: str
     given relative to the checkout, pytest's working folder: pytest expands $VARIABLES and ~ in --junitxml, and the
     work folder's own path (under TMPDIR) may hold a `$`. Its output goes to a file, never a pipe, so a child that
     keeps a pipe open cannot hold a wait. Whatever is left of its process group once it has exited is ended before
-    this returns (end_group), and then any database tests/conftest.py made for the run and could not drop (a killed
-    pytest never reaches pytest_sessionfinish) is dropped by the name conftest recorded (drop_run_databases)."""
+    this returns (end_group). Then any database tests/conftest.py made for the run that may be left (a killed pytest
+    never reaches pytest_sessionfinish) is reported as a straggler, never dropped (left_run_databases)."""
     pycache = os.path.join(scratch, "pyc")
     tmp = os.path.join(scratch, "tmp")
     os.makedirs(pycache)
@@ -669,61 +672,93 @@ def run_pytest(children: Children, checkout: str, tests: list[str], scratch: str
                 if not exited(p, grace):
                     _kill(p)
                     exited(p, None)
+            took = time.monotonic() - start                # pytest's own time, without the clean-up and reports below
         finally:
             problems = [end_group(p)]                      # the rest of its group, then the leader is reaped
             children.reaped(p)
-            dropped, problem = drop_run_databases(record)  # what a killed pytest could not drop
-            problems.append(problem)
+            left = left_run_databases(record)              # what a killed pytest could not drop
             with children.lock:
                 children.stragglers.extend(x for x in problems if x)
+                children.left_databases.extend([left] if left else [])
     with open(log, "rb") as f:
         out = f.read().decode("utf-8", "replace")
-    return (None if timed_out else p.returncode), out, time.monotonic() - start, failures_in(junit), dropped
+    return (None if timed_out else p.returncode), out, took, failures_in(junit)
 
 
+#: The exit code when everything else is well, but databases may be left (on Windows, after any run that timed out).
+EXIT_DATABASES_LEFT = 3
 #: The shape of the name tests/conftest.py gives a run's database (`meshy_test_<pid>_<6 hex>`).
 RUN_DATABASE = re.compile(r"meshy_test_[0-9]+_[0-9a-f]{6}")
-#: Run with the runner's interpreter (the project's venv, which has psycopg): drop each named database that still
-#: exists, on the server MESHY_TEMPLATE_DSN names, through its `postgres` database as tests/conftest.py's
-#: _admin_dsn does. The DSN comes from the environment, never the command line.
-DROP_SCRIPT = """
-import os, sys
+#: Run with the runner's interpreter (the project's venv, which has psycopg), on the server MESHY_TEMPLATE_DSN names, through
+#: its `postgres` database as tests/conftest.py's _admin_dsn does. The DSN comes from the environment, never the command line.
+#: Each argument is a name, or a name with its recorded oid, cluster id and server start time (tab-separated). It ONLY
+#: READS, and prints each database that may be left. It prints nothing for one only if this is the same server, not
+#: restarted, and has neither that name nor that oid.
+LEFT_SCRIPT = """
+import datetime, os, sys
 import psycopg
 dsn = (os.environ.get("MESHY_TEMPLATE_DSN") or "").strip()
 with psycopg.connect(dsn.rpartition("/")[0] + "/postgres", autocommit=True, connect_timeout=10) as conn:
-    for name in sys.argv[1:]:
-        if conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone():
-            conn.execute('DROP DATABASE IF EXISTS "%s" WITH (FORCE)' % name)
-            print("dropped " + name, flush=True)
+    system, started = conn.execute("SELECT system_identifier, pg_postmaster_start_time() FROM pg_control_system()").fetchone()
+    server = [str(system), started.astimezone(datetime.timezone.utc).isoformat()]
+    for arg in sys.argv[1:]:
+        name, *identity = arg.split(chr(9))
+        if not identity:
+            why = "no single identity was recorded for it, so it can't be checked"
+        elif identity[1:] != server:
+            why = "this is another server, or it has restarted since, so it can't be checked"
+        elif conn.execute("SELECT 1 FROM pg_database WHERE datname = %s OR oid::text = %s", (name, identity[0])).fetchone():
+            why = "its name or its oid is still there"
+        else:
+            continue
+        print("left " + name + ": " + why, flush=True)
 """
 
 
-def drop_run_databases(record: str) -> tuple[list[str], str | None]:
-    """Drop each database the run's tests/conftest.py recorded in `record` (MESHY_TEST_DB_RECORD, written before the
-    database is made) that still exists. Only a name of conftest's shape is touched, and only one this run's own
-    record holds. ([dropped], what may be left and why, or None)."""
+def recorded_databases(text: str) -> tuple[list[str], list[str]]:
+    """The run's database record as LEFT_SCRIPT's arguments, and the lines in it that no test run writes. A name with no
+    complete identity line, or with two different ones, is passed without an identity, so it is always reported."""
+    identities: dict[str, set[str]] = {}
+    odd = []
+    for line in text.splitlines():
+        name, *identity = line.split("\t")
+        if RUN_DATABASE.fullmatch(name):
+            identities.setdefault(name, set())
+            if len(identity) == 3 and all(identity) and "\0" not in line:
+                identities[name].add(line)
+                continue
+            if not identity:
+                continue
+        odd.append(line)
+    return [found.pop() if len(found) == 1 else name for name, found in sorted(identities.items())], odd
+
+
+def left_run_databases(record: str) -> str | None:
+    """Which databases the run's tests/conftest.py recorded in `record` (MESHY_TEST_DB_RECORD) may be left, by name and
+    with the reason, or None. It drops nothing: someone must check each one, and drop it by hand if it's no longer needed."""
     try:
         with open(record, encoding="utf-8") as f:
-            recorded = f.read().split()
+            text = f.read()
     except FileNotFoundError:
-        return [], None
-    names = sorted({n for n in recorded if RUN_DATABASE.fullmatch(n)})
-    odd = [n for n in recorded if not RUN_DATABASE.fullmatch(n)]
-    problem = "the run's database record holds names no test run gives: %r" % odd[:3] if odd else None
-    if not names:
-        return [], problem
-    try:
-        p = subprocess.run([sys.executable, "-I", "-c", DROP_SCRIPT, *names], capture_output=True, env=clean_env(),
-                           stdin=subprocess.DEVNULL, timeout=120)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [], "the run's databases %s may be left: %s" % (", ".join(names), exc)
-    dropped = [ln.split(" ", 1)[1] for ln in p.stdout.decode("utf-8", "replace").splitlines()
-               if ln.startswith("dropped ")]
-    if p.returncode != 0:
-        why = (p.stderr.decode("utf-8", "replace").strip().splitlines() or ["exit %d" % p.returncode])[-1][:200]
-        problem = "the run's databases %s may be left; dropping them failed: %s" % (
-            ", ".join(n for n in names if n not in dropped), why)
-    return dropped, problem
+        return None
+    except (OSError, UnicodeError) as exc:
+        return "the run's database record can't be read, so its databases may be left (%s)" % type(exc).__name__
+    args, odd = recorded_databases(text)
+    problems = ["the run's database record holds lines no test run writes: %r" % odd[:3]] if odd else []
+    if args:
+        names = ", ".join(a.split("\t", 1)[0] for a in args)
+        try:
+            p = subprocess.run([sys.executable, "-I", "-c", LEFT_SCRIPT, *args], capture_output=True, env=clean_env(),
+                               stdin=subprocess.DEVNULL, timeout=120)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            problems.append("the run's databases may be left, because they couldn't be checked (%s): %s" % (type(exc).__name__, names))
+        else:
+            lines = p.stdout.decode("utf-8", "replace").splitlines()
+            problems += ["the run's database " + ln.split(" ", 1)[1] for ln in lines if ln.startswith("left ")]
+            if p.returncode != 0:
+                why = (p.stderr.decode("utf-8", "replace").strip().splitlines() or ["exit %d" % p.returncode])[-1][:200]
+                problems.append("the run's databases may be left, because checking them failed (%s): %s" % (why, names))
+    return "; ".join(problems) or None
 
 
 def exited(p: subprocess.Popen, timeout: float | None) -> bool:
@@ -847,7 +882,7 @@ def failures_in(junit: str) -> list[tuple[str, str, str, str]] | None:
 
 def _interrupt(p: subprocess.Popen) -> None:
     """SIGINT to the run's group: pytest ends its session. On Windows CTRL_BREAK_EVENT, which Python does not turn
-    into KeyboardInterrupt: it ends pytest at once (no session finish), so there drop_run_databases is what drops
+    into KeyboardInterrupt: it ends pytest at once (no session finish), so there left_run_databases is what reports
     the run's database."""
     try:
         if os.name == "nt":
@@ -1096,7 +1131,9 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(work, ignore_errors=True)
         for sig, old in handlers.items():
             signal.signal(sig, old)
-    return code or (128 + STOP["signum"] if STOP["signum"] is not None else 0)
+    if STOP["signum"] is not None and code in (0, EXIT_DATABASES_LEFT):
+        return 128 + STOP["signum"]                        # a stop is never reported as success; a failure keeps its own code
+    return code
 
 
 def _main(a: argparse.Namespace, work: str) -> int:
@@ -1180,9 +1217,9 @@ def _main(a: argparse.Namespace, work: str) -> int:
             if isinstance(done, str):
                 verdict, line = ("ERROR", done, False), done
             else:
-                rc, out, secs, failures, dropped, checkout = done
+                rc, out, secs, failures, checkout = done
                 verdict = classify(rc, out, a.timeout, failures, path, checkout)
-                line = "%s | %s (%.0fs)%s" % (verdict[1], last_summary(out), secs, _dropped(dropped))
+                line = "%s | %s (%.0fs)" % (verdict[1], last_summary(out), secs)
             results[name] = verdict
             run.say("%-8s [%s] %s | %s" % (verdict[0], ln, name, line))
 
@@ -1200,7 +1237,11 @@ def _main(a: argparse.Namespace, work: str) -> int:
         if run.leftovers:
             print("LEFTOVER (a checkout: remove it with `git worktree remove --force <path>`): %s"
                   % "; ".join(run.leftovers), flush=True)
-    return _summary(mutants, results, sha, a.assertions_only) or (1 if run.leftovers else 0)
+        if run.children.left_databases:
+            print("LEFTOVER DATABASES (check each one, and drop it by hand if nothing needs it): %s"
+                  % "; ".join(run.children.left_databases), flush=True)
+    return (_summary(mutants, results, sha, a.assertions_only)
+            or (1 if run.leftovers else EXIT_DATABASES_LEFT if run.children.left_databases else 0))
 
 
 def _controls(run: Run, pool: concurrent.futures.Executor, controls: list[tuple[str, ...]]) -> bool:
@@ -1215,17 +1256,13 @@ def _controls(run: Run, pool: concurrent.futures.Executor, controls: list[tuple[
         # A control slower than --timeout: a mutant's run of these tests may time out (CAUGHT) with no fault found.
         slow = ("; the control took %.0fs, longer than --timeout %gs: a mutant of these tests that times out proves "
                 "nothing" % (secs, run.timeout)) if rc == 0 and secs > run.timeout else ""
-        run.say("control  %s: exit %s | %s%s%s" % (
+        run.say("control  %s: exit %s | %s%s" % (
             " ".join(tests), "timeout after %gs (--control-timeout)" % run.control_timeout if rc is None else rc,
-            last_summary(out), _dropped(done[4]), slow))
+            last_summary(out), slow))
         if rc != 0:
             green = False
             run.say(out.rstrip()[-3000:])
     return green
-
-
-def _dropped(names: list[str]) -> str:
-    return "; dropped the database the run left: %s" % ", ".join(names) if names else ""
 
 
 def _summary(mutants: list, results: dict, sha: str, assertions_only: bool) -> int:

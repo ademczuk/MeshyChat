@@ -40,14 +40,16 @@ import base64
 import binascii
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -60,7 +62,8 @@ from context_parser import (CONTEXT_ADAPTER_VERSION, DEFAULT_BATCH_ITEMS, DIALEC
                             ContextParser, PlanStateFull, item_key, manifest_key, manifests, serialize)
 from frozen_outbox import FrozenOutbox, Record  # noqa: E402
 from incremental_store import Limits, Store, StoreBusy, StoreConflict, StoreError, StoreFull, StoreIOError  # noqa: E402
-from screened_outbox import AdmissionError, freeze_screened  # noqa: E402
+from screened_outbox import AdmissionError, freeze_screened, policy_refusal, policy_texts  # noqa: E402
+import secret_policy  # noqa: E402
 
 NAMESPACE = "shared/transcript-context"
 #: The store's parser identity is the ADAPTER version only: the adapter defines the bytes an item becomes, and the
@@ -75,6 +78,7 @@ PREFIX_BYTES = 4096
 #: the last 23 hours (a reviewer 3c6e04). CUT_FINGERPRINT_BYTES before the cut are checked unchanged on every pass.
 TAIL_THRESHOLD_BYTES = 8 * 1024 * 1024
 TAIL_WINDOW_BYTES = 8 * 1024 * 1024
+LEAN_BACKFILL_H = 72.0                 # --lean without --max-backfill-h: turns from the last 72 hours (oxxxxxx)
 CUT_FINGERPRINT_BYTES = 4096
 #: How far into a file the cut decision reads to learn its src when its own lane has frozen nothing yet.
 CUT_IDENTITY_BYTES = 1024 * 1024
@@ -101,7 +105,21 @@ PLAN_LINE_MAX = 4 * 1024 * 1024
 LIMITS = Limits(checkpoint_bytes=4 * 1024 * 1024, database_bytes=1024 * 1024 * 1024, output_bytes=32 * 1024 * 1024,
                 sources=9_999, batches=999_999)
 
+#: A store file is shrunk when at least this many bytes, and this share of it, are free pages (shrink_one). Read-back
+#: proofs are deleted once their batch is complete, but SQLite keeps the pages: 40 % of 1.6 GB on HQD and 80 % of 6.2 GB
+#: on pxx's Mac on 16 Dec 2026. These two values reach 596 of HQD's 663 MB in 14 of 238 files; a file in use reuses a
+#: few free pages and stays below them.
+SHRINK_MIN_FREE_BYTES, SHRINK_MIN_FREE_SHARE = 4 * 1024 * 1024, 0.25
+#: A shrink has no time bound of its own: the pass that runs it is ended by whoever started it (the postbox worker,
+#: after 180 s). A store whose shrink was cut off is therefore left alone for this long before it is tried again, so a
+#: slow disk costs one cut-off pass a day and not every pass (shrink_one's marker file, SHRINK_MARK).
+SHRINK_RETRY_S = 24 * 3600
+SHRINK_MARK = "shrink-started"
+
 EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_CONFLICT, EXIT_UNREACHABLE = 0, 2, 3, 4, 5
+#: In the store folder, under an upload policy only: held batches and whether their alert went out; an operator's
+#: "omit" per held batch; the items omitted per UTC day.
+SECRET_HOLDS, SECRET_RELEASE, SECRET_DAILY = "secret-holds.json", "secret-release.json", "secret-daily.json"
 
 
 class SourceConflict(Exception):
@@ -110,6 +128,11 @@ class SourceConflict(Exception):
 
 class Unreachable(Exception):
     """The server or the local store could not answer now; nothing was lost, try the next pass."""
+
+
+class SecretStop(Exception):
+    """Under an upload policy (secret_policy.py): this source stops for this pass, its batch not frozen. Already
+    reported (Report.secret_holds); carries nothing."""
 
 
 @dataclass
@@ -129,8 +152,16 @@ class Report:
     unreachable: bool = False
     unreachable_reason: str | None = None   # a fixed code, never server or transcript text
     f3_deferred: list = field(default_factory=list)   # src of sources resumed text-only under --f3 (enrolled before)
+    #: How many of the sources this pass opened run with tool output ("f3") and how many text-only ("text_only"): the
+    #: EFFECTIVE mode per source, which --f3 alone does not say (issue #768 (c)).
+    source_modes: dict = field(default_factory=dict)
     visited: list = field(default_factory=list)   # [{"source_index": i, "batches": budget spent}], in visit order
     held_this_pass: bool = False
+    #: {"freed_bytes": n, "failed": stores that could not be shrunk}, with "unmeasured": True when a store WAS shrunk and
+    #: its new size could not be read; None when there was nothing to shrink (shrink_one).
+    shrunk: dict | None = None
+    #: Batches an upload policy holds: {"src", "gen", "batch", "code", "classes", "items", "new"}; never text or a path.
+    secret_holds: list = field(default_factory=list)
 
     def status(self):
         if self.conflicts:
@@ -160,7 +191,8 @@ class Report:
                                "records": {"emitted": self.records_emitted, "excluded": sum(self.excluded.values()),
                                            "pending": self.records_pending}},
                 "conflicts": self.conflicts, "reason": self.unreachable_reason, "f3_deferred": self.f3_deferred,
-                "visited": self.visited}
+                "source_modes": dict(sorted(self.source_modes.items())), "visited": self.visited,
+                "shrunk": self.shrunk, **({"secret_holds": self.secret_holds} if self.secret_holds else {})}
 
 
 # ---- the transport: memory.write and the authenticated read-back, as this seat ----------------------------------
@@ -218,6 +250,12 @@ def _write_json(path, value):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_bytes(json.dumps(value, sort_keys=True).encode("utf-8"))
     os.replace(tmp, path)
+
+
+def _key_record(entry):
+    """The key's record inside a hold-ledger entry ({"classes", "items", "since"}), or None."""
+    rec = entry.get("key") if isinstance(entry, dict) else None
+    return rec if isinstance(rec, dict) else None
 
 
 def _read_json(path, default):
@@ -404,6 +442,7 @@ class Enrollment(_LaneState):
         # that had a tail always gets one again (SourcePass.plan_tail). GitHub Codex r4435554091, a reviewer 246a0d P2.
         self.record.update(gen=self.gen + 1, complete_through=0, accounted_through=0, accounted_from=0,
                            accounted_tail_sha256=EMPTY_SHA256, cut=None, cut_sha256=None, cut_src=None)
+        self.record.pop("hold_floor", None)      # an upload policy's memory of the old generation's bound: read anew
         _write_json(self.file, self.record)
 
 
@@ -489,6 +528,8 @@ class SourcePass:
 
     def __init__(self, cfg, path, transport, report, now, budget, head=None):
         self.cfg, self.transport, self.report, self.now, self.budget = cfg, transport, report, now, budget
+        self._mode_counted = False       # this source is in report.source_modes (_enroll)
+        self._text_only_held = None      # this generation would resume text-only on a policy seat under --f3 (_enroll)
         self.tail = None                 # the file's own lane: its tail lane's pass, when the file has a cut
         if head is None:
             self.lane, self.start = "head", 0
@@ -500,10 +541,59 @@ class SourcePass:
         self.outbox = FrozenOutbox(self.store)
         self.outbox.prune_completed_evidence()
         self.snapshot = self._enroll()
+        self.hold_floor = self._first_floor()
+        self._stored_holds = {}          # (batch, ordinal) -> the HOLD classes the stored form of that item showed
+        self._hold_unrecorded = False    # a hold was found in this pass whose record could not be written (_freeze)
         self._stream = None              # the file capture is reading; its head is the prefix read this pass
         self.rewritten = bool(self.snapshot.revision) and _rewritten(self.enrollment.path,
                                                                      self.enrollment.info.st_size, self.snapshot,
                                                                      self.start)
+
+    def _floor_now(self):
+        """Rule 3's floor for this pass: now minus --max-backfill-h, to the second."""
+        return (self.now.astimezone(timezone.utc) - timedelta(hours=self.cfg.max_backfill_h)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def _first_floor(self):
+        """Under an upload policy with a time bound: the bound as it stood when this lane was first read, or when it
+        last froze a batch with nothing held behind it (_raise_hold_floor). Kept in the lane's enrollment record and
+        written BEFORE anything of the lane is parsed: if that write fails, the lane is not read this pass (held, a
+        screen-unavailable hold), so no turn is ever screened under a floor that is not on record. The parser keeps
+        the hold of any turn at or after it (ContextParser.hold_floor_s). None without a policy or a bound."""
+        if not self.cfg.secret_policy or self.cfg.max_backfill_h <= 0:
+            return None
+        floor = self.enrollment.record.get("hold_floor")
+        if floor is not None:
+            return floor                 # whatever is there: a value that is no time holds everything (set_hold_floor)
+        floor = self._floor_now()
+        self.enrollment.record["hold_floor"] = floor
+        try:
+            _write_json(self.enrollment.file, self.enrollment.record)
+        except OSError:
+            del self.enrollment.record["hold_floor"]
+            self._secret_hold({"src": None, "gen": self.enrollment.gen, "batch": None}, secret_policy.UNAVAILABLE, (), 0,
+                              keys_record=False)
+            raise SecretStop() from None
+        return floor
+
+    def _raise_hold_floor(self, parser, batch_number):
+        """A batch is frozen: the floor on record rises to this pass's, and from here on in this pass too, so what is
+        read next is judged this pass as it will be on the next (a turn that is past the bound when its batch first
+        comes up holds nothing, as before). NOT when a later batch already has a hold in this parse: its turn may be
+        older than this pass's floor and must go on holding. A write that fails leaves the older floor, on record and
+        in this pass: more holds, never fewer."""
+        if self.hold_floor is None or not parser.floor or any(b > batch_number for b, _classes in parser.secret_holds):
+            return
+        old = self.enrollment.record.get("hold_floor")
+        if isinstance(old, str) and old >= parser.floor:
+            return
+        self.enrollment.record["hold_floor"] = parser.floor
+        try:
+            _write_json(self.enrollment.file, self.enrollment.record)
+        except OSError:
+            self.enrollment.record["hold_floor"] = old
+            return
+        self.hold_floor = parser.floor
+        parser.set_hold_floor(parser.floor)
 
     def _committed(self):
         """Where this lane's next record starts: its committed offset, never before its lane's start."""
@@ -633,9 +723,12 @@ class SourcePass:
                 record = json.loads(line.decode("utf-8", "replace"))
             except ValueError:
                 continue                                 # not JSON: the lane counts it unreadable and goes on
+            # With the seat's policy: the verdicts this seeds the tail lane with must be the policy's own, or an
+            # over-long step with a key in it, added before the cut, is remembered as clean (issue #768).
             probe = ContextParser(self.cfg.seat, self.cfg.dialect, batch_items=self.cfg.batch_items,
                                   gen=self.enrollment.gen, namespace=NAMESPACE,
-                                  source_path=os.path.abspath(self.enrollment.path), f3=False)
+                                  source_path=os.path.abspath(self.enrollment.path), f3=False,
+                                  secret_policy_name=self.cfg.secret_policy)
             probe.src, probe.subagent, probe.plan = tail_src, False, dict(sentinel)
             plan_before = probe.plan
             # A record the parser refuses stops the file in its own lane too (SourcePass._feed), so it fails closed
@@ -644,6 +737,12 @@ class SourcePass:
                 probe.feed(record)
             except PlanStateFull:
                 raise SourceConflict("plan_state_full") from None
+            except secret_policy.ScreenUnavailable:
+                # the screen cannot run: the lane is not enrolled this pass and nothing of it is read (held, as a
+                # floor that cannot be written holds it); the next pass asks again
+                self._secret_hold({"src": None, "gen": self.enrollment.gen, "batch": None}, secret_policy.UNAVAILABLE, (), 0,
+                                  keys_record=False)
+                raise SecretStop() from None
             except (ValueError, TypeError, AttributeError):
                 raise SourceConflict("parser_refused") from None
             if probe.plan is not plan_before:                # the parser took it as a plan update
@@ -675,8 +774,40 @@ class SourcePass:
             src = None
         return mode, src if isinstance(src, str) else None
 
+    def _policy_from_start(self, new_lane):
+        """Whether this lane has been read under the seat's policy since its first record: the parser trusts a plan
+        step's remembered verdict only then (ContextParser.plan_verdicts_trusted, issue #768). Kept in the lane's
+        enrollment record as the policy's name, written when the lane (or its next generation) is enrolled and BEFORE
+        anything of it is parsed. A pass without the policy takes the mark away, so a policy switched on again later
+        does not inherit it. Two ways the write can fail, and they are not the same:
+        - a mark that cannot be PUT on record leaves the lane untrusted and the pass goes on: more holds, never fewer;
+        - a mark that is on record and cannot be TAKEN OFF stops the lane before anything of it is parsed
+          (SourceConflict "policy_mark_unwritable"). Read on, a pass without the policy would put its own unscreened
+          verdicts into the checkpoint under a mark that still vouches for them, and the next pass under the policy
+          would trust them (Codex on 48cee6a5)."""
+        record, name = self.enrollment.record, self.cfg.secret_policy
+        have = record.get("policy_from_start")
+        want = name if (new_lane and name) else (have if (name and have == name) else None)
+        if want != have:
+            if want is None:
+                record.pop("policy_from_start", None)
+            else:
+                record["policy_from_start"] = want
+            try:
+                _write_json(self.enrollment.file, record)
+            except OSError:
+                if have is None:
+                    record.pop("policy_from_start", None)
+                    return False
+                record["policy_from_start"] = have      # as the file still has it
+                raise SourceConflict("policy_mark_unwritable") from None
+        return bool(name) and want == name
+
     def _enroll(self):
         source, generation = self.enrollment.ids()
+        # Asked only where a policy is or was in play: a seat without one reads its store exactly as before.
+        marked = bool(self.cfg.secret_policy) or "policy_from_start" in self.enrollment.record
+        self.plan_trusted = marked and self._policy_from_start(not self._is_enrolled(source, generation))
         # F3 is per source generation: a source keeps the mode it was enrolled with, so one source never mixes F1 and
         # F3 items (txxxx). Switching --f3 ON applies to sources enrolled from then on (new session files, and
         # a rewritten file's next generation); a source already enrolled without it resumes text-only and is listed
@@ -685,10 +816,20 @@ class SourcePass:
         # kill switch for tool output, and is never a silent downgrade.
         enrolled, wire_src = self._enrolled_f3(source, generation) if self.cfg.f3 else (None, None)  # --f3 peeks
         self.f3 = bool(self.cfg.f3) and enrolled is not False
+        if self.lane == "head" and not self._mode_counted:           # once per source, whatever follows in this pass
+            self._mode_counted = True
+            mode = "f3" if self.f3 else "text_only"
+            self.report.source_modes[mode] = self.report.source_modes.get(mode, 0) + 1
         if self.cfg.f3 and enrolled is False:
             # by its WIRE src and generation, as every other report field names sources (module docstring), so a
             # deferred source joins to its ctx/ and ctxm/ keys and to context_held (pxx on #471, P2-1)
             self.report.f3_deferred.append({"src": wire_src, "gen": self.enrollment.gen})
+        # A seat under a policy that runs with --f3 means its tool output to be screened. A source that would go on
+        # text-only sends none of it, and a key there holds nothing and alerts nobody. So nothing more of it is READ:
+        # held, one alert (issue #768 (c)). Decided here for this generation, and acted on in run(), after the frozen
+        # batches are sent and after a rewritten file has opened its next generation, which enrolls with f3.
+        self._text_only_held = ({"src": wire_src, "gen": self.enrollment.gen, "batch": None}
+                                if self.cfg.secret_policy and self.cfg.f3 and enrolled is False else None)
         fresh = ContextParser(self.cfg.seat, self.cfg.dialect, batch_items=self.cfg.batch_items,
                               gen=self.enrollment.gen, namespace=NAMESPACE,
                               # Antigravity (#421) and Kimi (#425) take a source's identity from its path, not from a
@@ -726,6 +867,7 @@ class SourcePass:
                     return
                 self.enrollment.next_generation()
                 self.snapshot = self._enroll()
+                self.hold_floor = self._first_floor()   # the new generation's own floor, on record before it is read
                 self.rewritten = False
                 # The new generation's cut first: reading it from offset 0 in this pass would send the backlog before
                 # its tail (a reviewer 246a0d P2 #2). With a cut, its tail lane runs now, ahead of this lane, as
@@ -735,6 +877,15 @@ class SourcePass:
                     self.tail = SourcePass(self.cfg, self.enrollment.path, self.transport, self.report, self.now,
                                            self.budget, head=self)
                     self.tail.run()
+            if self._text_only_held is not None:
+                # Not before this line: the old generation's frozen batches are sent, and a rewritten file is in its
+                # next generation (enrolled with f3, so it is not held). What is left is a text-only generation that
+                # would be read on. The tail lane only reports and returns: its file's own lane must still drain and
+                # may still open the next generation in this pass.
+                self._secret_hold(self._text_only_held, secret_policy.TEXT_ONLY, (), 0, keys_record=False)
+                if self.lane == "tail":
+                    return
+                raise SecretStop()
             self.capture()
             self.drain()
         finally:
@@ -787,6 +938,11 @@ class SourcePass:
                     self._hold(key, action.record, refused)
                     return False
                 if self.budget.spent():
+                    return False
+                code = self._screen_frozen(action.record)
+                if code is not None:             # frozen before the policy, or by another one: held, never sent
+                    self._hold(key, action.record, code)
+                    self._secret_hold(json.loads(action.record.value), code, (), 1, keys_record=False)
                     return False
                 attempt = self.outbox.begin_send(key)
                 self.budget.spend()
@@ -850,6 +1006,209 @@ class SourcePass:
         if held.pop(key, None) is not None:
             self.enrollment.set_held(held)
 
+    # -- the seat's upload policy (secret_policy.py); every method is a no-op without one ---------------------------
+
+    def _screen_frozen(self, record):
+        """A refusal code for a frozen record about to be sent, or None. Items frozen before the policy was set never
+        passed its screen: each is screened here, whole, and a hit of ANY class holds it (a frozen record cannot be
+        turned into an omission)."""
+        if not self.cfg.secret_policy:
+            return None
+        try:
+            value = json.loads(record.value)
+        except ValueError:
+            return secret_policy.UNAVAILABLE
+        code = policy_refusal(value, self.cfg.secret_policy)
+        if code == secret_policy.SECRET:
+            return secret_policy.FROZEN  # a hit in a FROZEN record: no omit can release it, and its alert says so
+        if code is None and self.cfg.max_backfill_h > 0 and isinstance(value, dict) and value.get("kind") == "item":
+            # The bound is on what LEAVES the seat: an item frozen inside it and sent late (the server was down, the
+            # pass budget ran out) is measured again now, at the moment of the send: the pass's start plus the time
+            # the pass has run, so a turn that crosses the bound DURING a pass does not go either. A time that cannot
+            # be read counts as too old.
+            if _age_s(value.get("time"), self._sending_at()) > self.cfg.max_backfill_h * 3600.0:
+                return secret_policy.AGED
+        return code
+
+    def _sending_at(self):
+        """Now, for the time bound: the pass's start plus the whole seconds the pass has run."""
+        return self.now + timedelta(seconds=int(max(0.0, _monotonic() - self.budget.started)))
+
+    def _too_old_to_freeze(self, batch_items):
+        """Under an upload policy with a time bound: whether an item of the batch has crossed the bound since the
+        parser admitted it at the start of this pass (or is within FREEZE_MARGIN_S of it). Such a batch is not frozen
+        this pass: on the next one the parser drops that item, and nothing is ever frozen that the check before a send
+        would then refuse for good. An item whose time cannot be read is left to that check."""
+        if not self.cfg.secret_policy or self.cfg.max_backfill_h <= 0:
+            return False
+        at, bound_s = self._sending_at(), self.cfg.max_backfill_h * 3600.0
+        ages = [_age_s(i.get("time"), at) for i in batch_items]
+        return any(a != float("inf") and a + FREEZE_MARGIN_S > bound_s for a in ages)
+
+    def _stored_hold_of(self, value):
+        """The HOLD classes the stored form of one item shows, by the freeze screen's own reading. The parser asks this
+        for a turn the bound has dropped since its batch was first read (ContextParser.stored_screen). Raises
+        ScreenUnavailable when the reading cannot run."""
+        try:
+            return secret_policy.classify(policy_texts(json.loads(serialize(value))))[0]
+        except secret_policy.ScreenUnavailable:
+            raise
+        except Exception:                                      # noqa: BLE001 - whatever failed, the screen did not run
+            raise secret_policy.ScreenUnavailable("detector_error") from None
+
+    def _screen_as_stored(self, batch_items):
+        """Under the policy, first thing about a batch: every item is read once more AS IT WILL BE STORED, with the very
+        reading the screen before the freeze uses (screened_outbox.policy_texts). The parser's screen reads what the
+        transcript held. The stored form can show a detector something that never was there: a tool exchange is stored
+        as JSON, where a line break is the two characters backslash-n, so "password_min_length=8" at a line's end runs
+        on into the next line and looks like a value; a lean cut can do the same. Measured on 1,904 real items of one
+        session: the freeze's screen refused 7 that the parser had passed, and such a refusal is a hold nothing
+        releases. So an item this reading flags is turned into an omission HERE, as the parser would have written it,
+        and a HOLD class marks its batch like the parser's own find. The two screens then cannot disagree about a
+        single-part item, at the price of an omission the transcript itself did not call for.
+        Returns the HOLD classes found, one tuple per such item; None when the screen could not run.
+        Idempotent across passes: a re-parse gives the item back and this turns it again. A part of a multi-part
+        exchange is left to the freeze's screen (its other parts may be in a batch that is already frozen)."""
+        holds = []
+        for item in batch_items:
+            key = (item.get("batch"), item.get("ordinal"))
+            if item.get("item") == "omitted":
+                if key in self._stored_holds:
+                    holds.append(self._stored_holds[key])
+                continue
+            if item.get("kind") != "item":
+                continue
+            try:
+                hold, omit = secret_policy.classify(policy_texts(json.loads(serialize(item))))
+            except Exception:                                  # noqa: BLE001 - whatever failed, the screen did not run
+                return None
+            if not (hold or omit) or item.get("parts", 1) != 1 or item.get("part", 1) != 1:
+                continue
+            omission = {k: item[k] for k in ("schema", "kind", "seat", "src", "gen", "batch", "ordinal")}
+            omission["item"] = "omitted"
+            omission.update({k: item[k] for k in ("dialect", "adapter_version", "time")})
+            if "native_ref" in item:
+                omission["native_ref"] = item["native_ref"]
+            omission["omitted_reason"] = "secret"
+            item.clear()
+            item.update(omission)
+            if hold:
+                self._stored_holds[key] = tuple(hold)
+                holds.append(tuple(hold))
+        return holds
+
+    def _secret_hold(self, at, code, classes, count, keys_record=True):
+        """Report one held batch, and note it in the store's hold ledger. `at` names the batch (src, gen, batch).
+        The ledger does two things: an alert goes out once per hold, and a KEY's hold of an unfrozen batch is on record
+        ("key": its classes, its item count, since when), which is what keeps the batch held after the turn has aged
+        out of it and what an omit entry is measured against (_released). `keys_record=False`: a hold that is not the
+        parser's own finding in an unfrozen batch (the second screen's refusal, a frozen record) leaves that record
+        alone. A ledger that cannot be written does not change this pass's hold; see _key_hold for the next pass."""
+        entry = {"src": at.get("src"), "gen": at.get("gen"), "batch": at.get("batch"), "code": code,
+                 "classes": sorted(classes), "items": int(count), "new": True}
+        key = "%s/%s/%s" % (entry["src"], entry["gen"], entry["batch"])
+        try:
+            ledger = _read_json(self.cfg.store_dir / SECRET_HOLDS, {})
+            if not isinstance(ledger, dict):
+                raise ValueError("not a ledger")              # never written over: it may be all that records a hold
+            prev = ledger.get(key)
+            # The key's record is kept through every later entry for the batch (a pass on which the screen could not
+            # run must not wipe it); only _resolve_hold, after the freeze, takes it away. It is written anew, with a
+            # new "since", whenever what holds the batch CHANGES: an omit entry written before that no longer counts.
+            key_rec = _key_record(prev)
+            changed = False
+            if keys_record and code == secret_policy.SECRET and not (
+                    key_rec and key_rec.get("classes") == entry["classes"] and key_rec.get("items") == entry["items"]):
+                key_rec = {"classes": entry["classes"], "items": entry["items"], "since": self.now.timestamp()}
+                changed = True
+            if (not changed and isinstance(prev, dict) and prev.get("code") == code
+                    and prev.get("classes") == entry["classes"] and prev.get("items") == entry["items"]):
+                entry["new"] = not prev.get("alerted", False)
+            else:
+                ledger[key] = {"code": code, "classes": entry["classes"], "items": entry["items"],
+                               "since": self.now.timestamp(), "alerted": False, **({"key": key_rec} if key_rec else {})}
+                _write_json(self.cfg.store_dir / SECRET_HOLDS, ledger)
+        except (OSError, ValueError):
+            self._hold_unrecorded = True                       # see _freeze: this lane's cursor does not move this pass
+        self.report.held_this_pass = True
+        self.report.failed[code] = self.report.failed.get(code, 0) + 1
+        if not any((h["src"], h["gen"], h["batch"]) == (entry["src"], entry["gen"], entry["batch"])
+                   for h in self.report.secret_holds):
+            self.report.secret_holds.append(entry)
+
+    def _key_hold(self, at):
+        """What the hold ledger says of this batch before it may be frozen: the key's record ({"classes", "items",
+        "since"}) when a key held it on an earlier pass and no freeze has resolved it; None when there is none; False
+        when the ledger cannot be read, and then nothing may go, since a hold may be recorded in it. LIMIT: a hold
+        whose ledger write failed is not on record; it is found again on every pass while its turn is inside the bound."""
+        try:
+            ledger = _read_json(self.cfg.store_dir / SECRET_HOLDS, {})
+        except (OSError, ValueError):
+            return False
+        if not isinstance(ledger, dict):
+            return False
+        prev = ledger.get("%s/%s/%s" % (at.get("src"), at.get("gen"), at.get("batch")))
+        if prev is None:
+            return None
+        if not isinstance(prev, dict):
+            return False
+        return _key_record(prev)
+
+    def _resolve_hold(self, at):
+        """The batch is frozen: its entry leaves the ledger, which then lists unresolved holds only."""
+        try:
+            ledger = _read_json(self.cfg.store_dir / SECRET_HOLDS, {})
+            if isinstance(ledger, dict) and ledger.pop("%s/%s/%s" % (at.get("src"), at.get("gen"), at.get("batch")), None) is not None:
+                _write_json(self.cfg.store_dir / SECRET_HOLDS, ledger)
+        except (OSError, ValueError):
+            pass
+
+    def _released(self, at, key_rec):
+        """An operator's "omit" for this batch (secret-release.json in the store folder, {"src/gen/batch": "omit"}),
+        given for the hold as it stands: the file must have been written AFTER the key's record took its present
+        form (`key_rec["since"]`). An omit answers the alert it followed; a key that joins the batch afterwards
+        changes the record, is alerted, and needs the file saved again (the independent read of 91fdfa8b, P2-2).
+        Comparing the entry with the ledger alone would not do: the hold that reports the new key rewrites the
+        ledger, and the old omit would match it one pass later. Anything else, a missing file or an unreadable one:
+        not released."""
+        path = self.cfg.store_dir / SECRET_RELEASE
+        try:
+            got = _read_json(path, {})
+            written = path.stat().st_mtime
+        except (OSError, ValueError):
+            return False
+        if not (isinstance(got, dict) and got.get("%s/%s/%s" % (at.get("src"), at.get("gen"), at.get("batch"))) == "omit"):
+            return False
+        since = key_rec.get("since") if isinstance(key_rec, dict) else None
+        return type(since) in (int, float) and written > since
+
+    def _count_omitted(self, batch_items):
+        """The day's count of items this policy omitted, added when their batch is frozen (once: a batch freezes once)."""
+        n = sum(1 for i in batch_items if i.get("item") == "omitted" and i.get("omitted_reason") == "secret")
+        if not n:
+            return
+        try:
+            daily = _read_json(self.cfg.store_dir / SECRET_DAILY, {})
+            if not isinstance(daily, dict):
+                daily = {}
+            day = self.now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            daily[day] = int(daily.get(day, 0)) + n
+            _write_json(self.cfg.store_dir / SECRET_DAILY, daily)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _parser(self, state, f3=None, carry=None, keep=0):
+        """ContextParser.from_state with this seat's policy; `carry` hands over the items list and the holds recorded
+        before the line being fed again (`keep` of them)."""
+        parser = ContextParser.from_state(state, namespace=NAMESPACE, f3=f3, secret_policy_name=self.cfg.secret_policy)
+        parser.set_hold_floor(self.hold_floor)
+        parser.plan_verdicts_trusted = self.plan_trusted
+        parser.stored_screen = self._stored_hold_of if self.cfg.secret_policy else None
+        if carry is not None:
+            parser.items = carry.items
+            parser.secret_holds = list(carry.secret_holds[:keep])
+        return parser
+
     # -- capturing -------------------------------------------------------------------------------------------------
 
     def capture(self):
@@ -873,11 +1232,12 @@ class SourcePass:
 
     def _capture(self, snap, start, size, stream):
         try:
-            parser = ContextParser.from_state(snap.parser_state()["parser"], namespace=NAMESPACE, f3=self.f3)
+            parser = self._parser(snap.parser_state()["parser"], f3=self.f3)
         except ValueError:
             # A checkpoint from another parser STATE_VERSION, not migrated by the parser: refused, never
             # reinterpreted (plan step 3 item 3). Frozen batches were already drained before this; review decides.
             raise SourceConflict("parser_state_version") from None
+        self._lean(parser)
         items = parser.items                                  # every item this pass emitted, in order
         self._frozen_batch = parser.batch - 1                 # the last batch number frozen
         self._lines = []                                      # (line end offset, class) for each record read
@@ -929,6 +1289,7 @@ class SourcePass:
                 self._lines.append((line_end, "unreadable_line"))
                 continue
             before_state, before_count, before_batch = parser.state(), len(items), parser.batch
+            before_holds = len(parser.secret_holds)
             was_empty = parser.batch_count == 0
             reasons = self._feed(parser, record)
             if parser.batch == before_batch:
@@ -944,8 +1305,7 @@ class SourcePass:
             if was_empty:
                 raise SourceConflict("one record produced more items than a batch holds")
             del items[before_count:]
-            parser = ContextParser.from_state(before_state, namespace=NAMESPACE)
-            parser.items = items
+            parser = self._parser(before_state, carry=parser, keep=before_holds)
             parser.close_batch()
             if not self._freeze(parser, items, before_batch, line_start):
                 return False
@@ -973,9 +1333,10 @@ class SourcePass:
         if not (self.f3 and self._idle()):
             return
         try:
-            parser = ContextParser.from_state(snap.parser_state()["parser"], namespace=NAMESPACE, f3=self.f3)
+            parser = self._parser(snap.parser_state()["parser"], f3=self.f3)
         except ValueError:
             raise SourceConflict("parser_state_version") from None
+        self._lean(parser)
         if not parser.due_pending(everything=True):
             return
         items = parser.items
@@ -999,8 +1360,9 @@ class SourcePass:
         now = self.now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         for ref in parser.due_pending(now=now, everything=everything):
             before_state, before_count, before_batch = parser.state(), len(items), parser.batch
+            before_holds = len(parser.secret_holds)
             was_empty = parser.batch_count == 0
-            parser.flush_pending(now=now, everything=everything, only=ref)
+            self._flush_one(parser, now, everything, ref)
             if parser.batch == before_batch:
                 continue
             if parser.batch == before_batch + 1 and parser.batch_count == 0:      # filled the batch exactly
@@ -1010,12 +1372,11 @@ class SourcePass:
             if was_empty:
                 raise SourceConflict("one flushed exchange produced more items than a batch holds")
             del items[before_count:]
-            parser = ContextParser.from_state(before_state, namespace=NAMESPACE)
-            parser.items = items
+            parser = self._parser(before_state, carry=parser, keep=before_holds)
             parser.close_batch()
             if not self._freeze(parser, items, before_batch, stream.pos):
                 return None
-            parser.flush_pending(now=now, everything=everything, only=ref)
+            self._flush_one(parser, now, everything, ref)
             if parser.batch == before_batch + 2 and parser.batch_count == 0:
                 if not self._freeze(parser, items, before_batch + 1, stream.pos):
                     return None
@@ -1023,11 +1384,32 @@ class SourcePass:
                 raise SourceConflict("one flushed exchange produced more items than a batch holds")
         return parser
 
+    def _lean(self, parser):
+        """The lean upload rules for this pass, set on the parser before it reads anything, so they reach its
+        checkpoint and every re-parse from that checkpoint makes the same items. Rules 1 and 2 follow --lean each pass;
+        rule 3's floor is now minus --max-backfill-h and only rises (ContextParser.raise_floor)."""
+        parser.trim = bool(self.cfg.lean)
+        if self.cfg.max_backfill_h > 0:
+            parser.raise_floor(self._floor_now())
+
+    def _flush_one(self, parser, now, everything, ref):
+        try:
+            parser.flush_pending(now=now, everything=everything, only=ref)
+        except secret_policy.ScreenUnavailable:
+            self._screen_failed(parser)
+
+    def _screen_failed(self, parser):
+        """The screen could not run on an item: its batch is held like a key, and the source stops for this pass."""
+        self._secret_hold({"src": parser.src, "gen": parser.gen, "batch": parser.batch}, secret_policy.UNAVAILABLE, (), 0)
+        raise SecretStop()
+
     def _feed(self, parser, record):
         """A record the parser refuses stops this source with a fixed code, never its text (antigravity F2)."""
         skipped_before = len(parser.skipped)
         try:
             parser.feed(record)
+        except secret_policy.ScreenUnavailable:
+            self._screen_failed(parser)
         except PlanStateFull:
             raise SourceConflict("plan_state_full") from None
         except ValueError:
@@ -1059,13 +1441,51 @@ class SourcePass:
             return True
         if self.budget.spent():                               # every freeze is budgeted (antigravity F6)
             return False
+        if self.cfg.secret_policy and self._hold_unrecorded:
+            # THE RULE (oxxxxxx): no lane's cursor moves in a pass in which a hold was found that is not on
+            # record, whatever found it (the parser, the stored form, a screen that could not run). Checked here, the
+            # one place the cursor is advanced. The next pass finds the hold again from the source.
+            return False
+        if self.cfg.secret_policy:
+            at = batch_items[0]
+            stored = self._screen_as_stored(batch_items)
+            if stored is None:                                # the screen could not run: held until it does
+                self._secret_hold(at, secret_policy.UNAVAILABLE, (), 0)
+                return False
+            flagged = [classes for batch, classes in parser.secret_holds if batch == batch_number] + stored
+            prior = self._key_hold(at)
+            if prior is False:                                # the ledger cannot be read: held until it can
+                self._secret_hold(at, secret_policy.UNAVAILABLE, (), 0)
+                return False
+            if flagged or prior:
+                classes, count = sorted({c for cs in flagged for c in cs}), len(flagged)
+                if not flagged:
+                    # A key held this batch on an earlier pass and nobody has released it. That the turn is no longer
+                    # in the batch (it aged past the seat's bound between two passes) releases nothing: one second
+                    # later the clean rest would otherwise go (closure read 3bcbd6). The hold stands as recorded.
+                    classes = [c for c in prior["classes"] if isinstance(c, str)] if isinstance(prior.get("classes"), list) else []
+                    count = prior["items"] if type(prior.get("items")) is int else 0
+                as_recorded = bool(prior) and prior.get("classes") == classes and prior.get("items") == count
+                if not (as_recorded and self._released(at, prior)):
+                    self._secret_hold(at, secret_policy.SECRET, classes, count)
+                    return False
+        if self._too_old_to_freeze(batch_items):
+            return False
         records, manifest = _records(batch_items)
         try:
             freeze_screened(self.outbox, self.snapshot, safe_offset, records, manifest,
-                            _checkpoint(parser.state(), *self._prefix(safe_offset)), seat=self.cfg.seat)
+                            _checkpoint(parser.state(), *self._prefix(safe_offset)), seat=self.cfg.seat,
+                            secret_policy_name=self.cfg.secret_policy)
         except AdmissionError as exc:
+            if self.cfg.secret_policy and exc.code in (secret_policy.SECRET, secret_policy.UNAVAILABLE):
+                self._secret_hold(batch_items[0], exc.code, (), 0, keys_record=False)   # the second screen refused: held, not a conflict
+                return False
             self.report.conflicts.append({"src": batch_items[0]["src"], "code": str(exc)})
             return False
+        self._count_omitted(batch_items)
+        if self.cfg.secret_policy:
+            self._resolve_hold(batch_items[0])
+            self._raise_hold_floor(parser, batch_number)
         self.snapshot = self.store.resume(*self.enrollment.ids(), PARSER_ID)
         if self._stream is not None:
             self._stream.cut(safe_offset)
@@ -1175,12 +1595,27 @@ class _Stream:
         return self.seg.hexdigest()
 
 
+def _monotonic():
+    """The clock a pass's own running time is read from (tests put their own in its place)."""
+    return time.monotonic()
+
+
+#: Under an upload policy with a time bound, a batch is not frozen while one of its items is within this many seconds of
+#: the bound: it waits, the item ages out, and the parser drops it. So what may LEAVE is bounded by --max-backfill-h as
+#: written, and the freeze stops this much short of it: a clean turn in its last 300 s before the bound is never sent.
+#: Why (oxxxxxx): the age is measured again right before a send, and a frozen item refused there stops its
+#: session for good; without a margin a turn that crosses the bound between its freeze and its send in the same pass
+#: would do that at a seat's first backfill. With it, only an outage longer than the margin can.
+FREEZE_MARGIN_S = 300.0
+
+
 class Budget:
     """--max-batches: at most this many frozen batches and record sends in one pass, so a backfill cannot starve
     the caller's other work. None is unbounded."""
 
     def __init__(self, limit):
         self.limit, self.used = limit, 0
+        self.started = _monotonic()      # the pass's start on the monotonic clock (SourcePass._now_s)
 
     def spent(self):
         return self.limit is not None and self.used >= self.limit
@@ -1200,6 +1635,9 @@ class Config:
     f3: bool = False          # ingest plan D1: tool_exchange and thinking items; off until the server accepts them
     tail_window_bytes: int = TAIL_WINDOW_BYTES        # 0: no tail lane, every file from offset 0 only
     tail_threshold_bytes: int = TAIL_THRESHOLD_BYTES
+    lean: bool = False        # lean upload rules 1 and 2 (oxxxxxx): trim big tool results, skip repeated exchanges
+    max_backfill_h: float = 0.0   # lean rule 3: turns older than this many hours are not sent; 0 sends every age
+    secret_policy: str | None = None   # the seat's upload policy (secret_policy.py); None: stored as written
 
 
 def visit_order(sources):
@@ -1354,9 +1792,96 @@ def _collect_persisted_holds(cfg, report, now):
             continue
 
 
+def _free_and_size(db_path):
+    """(free bytes, file size) of a store file from its first 100 bytes, without opening SQLite: page size at offset
+    16, number of free pages at offset 36 (sqlite.org/fileformat.html, 1.3). (0, 0) when it is no such file."""
+    try:
+        with open(db_path, "rb") as f:
+            head, size = f.read(100), os.fstat(f.fileno()).st_size
+    except OSError:
+        return 0, 0
+    if len(head) < 100 or not head.startswith(b"SQLite format 3\x00"):
+        return 0, 0
+    page = int.from_bytes(head[16:18], "big")
+    return int.from_bytes(head[36:40], "big") * (65536 if page == 1 else page), size
+
+
+def _cut_off_lately(store, now_s):
+    """Whether a shrink of this store was started less than SHRINK_RETRY_S ago and never finished (its marker is
+    still there). A marker that cannot be read counts as fresh: the store is left alone."""
+    try:
+        started = (store / SHRINK_MARK).stat().st_mtime
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return now_s - started < SHRINK_RETRY_S
+
+
+def shrink_one(store_dir):
+    """Shrink the one store file of this seat with the most free bytes, also when its transcript has gone. One file per
+    pass, so a pass stays short. Nothing stored changes, so a store that cannot be shrunk now (busy, damaged, no room
+    on the disk, cut off lately) is counted, the next one is tried, and the pass keeps its result. The search ENDS at
+    the first VACUUM that ran, whatever could be measured of it, and at the first one that found the disk full: the
+    next VACUUM would only fill it again."""
+    found, failed, now_s = [], 0, time.time()
+    try:
+        folders = list(Path(store_dir).iterdir())
+    except OSError:
+        return None
+    for folder in folders:
+        store = folder / "store"
+        if os.path.lexists(store / "incremental.sqlite-journal"):
+            # A rollback journal beside it: the store was cut off in a write (a killed shrink, a killed commit). Its
+            # header can then show no free page at all while the journal still holds the old, larger content (a kill
+            # after page 1 was rewritten), and such a store was never seen again. Opened through Store, SQLite rolls
+            # the journal back first, and the header read below is true.
+            try:
+                Store(store, LIMITS)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):     # StoreError is a ValueError
+                failed += 1
+                continue
+        free, size = _free_and_size(store / "incremental.sqlite")
+        if free >= SHRINK_MIN_FREE_BYTES and free >= SHRINK_MIN_FREE_SHARE * size:
+            found.append((free, size, store))
+    for _free, size, store in sorted(found, key=lambda item: item[0], reverse=True):
+        try:
+            # Room in two places: the journal is written beside the store, the copy of the live pages in the temp
+            # directory (measured: 696 MB there next to 700 MB of journal). Twice the size beside the store is kept as
+            # it was, which covers both when they are one disk.
+            if (not _cut_off_lately(store, now_s) and shutil.disk_usage(store).free >= 2 * size
+                    and shutil.disk_usage(tempfile.gettempdir()).free >= size):
+                (store / SHRINK_MARK).write_bytes(b"")
+                try:
+                    freed = Store(store, LIMITS).shrink()
+                finally:
+                    # Gone again however the shrink ended, a busy store and a full disk included: only a KILL leaves
+                    # the marker. One that cannot be removed makes the store wait SHRINK_RETRY_S for nothing: safe.
+                    try:
+                        os.remove(store / SHRINK_MARK)
+                    except OSError:
+                        pass
+                return {"freed_bytes": freed or 0, "failed": failed, **({"unmeasured": True} if freed is None else {})}
+        except StoreFull:
+            return {"freed_bytes": 0, "failed": failed + 1}
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):     # StoreError is a ValueError
+            pass
+        failed += 1
+    return {"freed_bytes": 0, "failed": failed} if failed else None
+
+
 def run_pass(cfg, transport, now=None):
     now = now or datetime.now(timezone.utc)
     report = Report(cfg.seat)
+    required = secret_policy.required_for(cfg.seat)
+    if (cfg.secret_policy is not None and not secret_policy.valid(cfg.secret_policy)) or (
+            required is not None and cfg.secret_policy != required):
+        # A seat that must screen runs with exactly its policy or sends nothing: no source is opened, read or sent.
+        report.held_this_pass = True
+        report.failed[secret_policy.LOCAL_POLICY] = 1
+        report.secret_holds.append({"src": None, "gen": None, "batch": None, "code": secret_policy.LOCAL_POLICY,
+                                    "classes": [], "items": 0, "new": True})
+        return report
     budget = Budget(cfg.max_batches)
     for index in visit_order(cfg.sources):
         path = cfg.sources[index]
@@ -1374,6 +1899,8 @@ def run_pass(cfg, transport, now=None):
                 own.tail = tail
                 tail.run()
             own.run()
+        except SecretStop:
+            pass                                      # reported where it was raised; the next source goes on
         except SourceConflict as exc:
             report.conflicts.append({"src": None, "code": str(exc)})
         except StoreFull as exc:
@@ -1393,6 +1920,8 @@ def run_pass(cfg, transport, now=None):
         if budget.spent():
             break
     _collect_persisted_holds(cfg, report, now)
+    if report.status() == "drained":              # never in front of an upload
+        report.shrunk = shrink_one(cfg.store_dir)
     return report
 
 
@@ -1449,13 +1978,22 @@ def main(argv=None):
     ap.add_argument("--tail-window-bytes", type=int, default=TAIL_WINDOW_BYTES,
                     help="a file with more than this many bytes uncommitted sends its last this-many bytes first, as a "
                     "tail lane of its own; 0 turns tail lanes off")
+    ap.add_argument("--lean", action="store_true",
+                    help="lean upload (oxxxxxx): a tool result over 8 KB goes out as its first 2 KB, a marker with "
+                    "its size and sha256 and its last 1 KB; a one-part exchange already sent from the same session is "
+                    "not sent again; and turns older than --max-backfill-h (72 by default with --lean) are not sent")
+    ap.add_argument("--max-backfill-h", type=float, default=None,
+                    help="turns older than this many hours are not sent; 0 sends every age")
+    ap.add_argument("--secret-policy", default=None,
+                    help="the seat's upload policy (secret_policy.py, hold-omit-v1): near-certain keys hold their batch, "
+                    "looser credential shapes are omitted; none: stored as written. An unknown name sends nothing")
     ap.add_argument("--json", action="store_true")
     try:
         args = ap.parse_args(argv)
     except SystemExit as exc:
         return EXIT_USAGE if exc.code else EXIT_OK
     if args.namespace != NAMESPACE or (args.max_batches is not None and args.max_batches < 1) or (
-            args.tail_window_bytes < 0):
+            args.tail_window_bytes < 0) or (args.max_backfill_h is not None and not 0 <= args.max_backfill_h < 1e6):
         print(json.dumps({"status": "usage", "error": "unsupported namespace or --max-batches"}))
         return EXIT_USAGE
     sources = list(args.source)
@@ -1471,7 +2009,10 @@ def main(argv=None):
     _configure_django()
     cfg = Config(args.seat, args.dialect, Path(args.store_dir), sources, args.max_batches, f3=args.f3,
                  tail_window_bytes=args.tail_window_bytes,
-                 tail_threshold_bytes=args.tail_window_bytes or TAIL_THRESHOLD_BYTES)
+                 tail_threshold_bytes=args.tail_window_bytes or TAIL_THRESHOLD_BYTES, lean=args.lean,
+                 max_backfill_h=(args.max_backfill_h if args.max_backfill_h is not None
+                                 else (LEAN_BACKFILL_H if args.lean else 0.0)),
+                 secret_policy=args.secret_policy)
     try:
         transport = NodeTransport(args.state_file, args.base_url, args.seat)
     except Exception as exc:                        # noqa: BLE001 - a state that cannot load is a usage fault

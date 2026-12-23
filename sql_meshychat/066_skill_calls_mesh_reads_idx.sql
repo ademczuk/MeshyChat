@@ -1,0 +1,44 @@
+-- no-transaction
+-- The unread queries' reads get an index of their own: completed memory.read calls in the mail namespace, by caller
+-- and time (oxxxxxx, B1 of the timeout diagnosis, 1 Dec 2026).
+--
+-- WHY. apps/mesh/graph.py's _UNREAD_SQL and _FLEET_UNREAD_SQL open with a "reads" CTE: this caller's completed
+-- memory.read calls in shared/mesh-chat since the window opened. The only index for it was
+-- skill_calls_caller_created_idx (caller_peer_id, created_at DESC). That index finds EVERY call the caller made in the
+-- window and leaves the skill, status and namespace to a filter on the heap row. On production (skill_calls 14 GB,
+-- 128 MB of shared_buffers) the planner estimated 85,344 rows fetched for one busy seat's 7-day window, to keep about
+-- 173 (EXPLAIN without ANALYZE, 1 Dec 2026). The route's own 10 s bound (apps/mesh/views.py UNREAD_TIMEOUT_MS)
+-- cancelled the query 947 times from 28 Nov 23:00 UTC to 1 Dec (database log), and each cancel answers timed_out with
+-- no list.
+--
+-- WHAT THIS IS. A partial btree on (caller_peer_id, created_at DESC) holding only the rows that CTE keeps. Its WHERE
+-- is the CTE's filter, character for character apart from the table alias (graph._MESH_READ_FILTER, which writes the
+-- namespace as a literal so a generic prepared plan can use this index; tests/test_query_cost_bounds.py holds the two
+-- equal). The old index stays: other queries use it.
+--
+-- COST. One more index on a write-heavy table, but only completed mail reads enter it. A concurrent index build
+-- scans skill_calls TWICE (the build, then the validation pass) and waits for every transaction that writes the table
+-- before each phase: run the deploy in a quiet hour, with drive E's headroom checked first.
+--
+-- ONE STATEMENT, CONCURRENTLY, and NOT idempotent on purpose, as 062: no IF NOT EXISTS, so a build that stopped half
+-- way and left an INVALID index of this name stops the next run with an error, and nothing is recorded, instead of
+-- being skipped and recorded as applied (tests/test_rollback_gate.py rehearses exactly that on a disposable database).
+--
+-- BEFORE THE DEPLOY, SAVE (read-only, on the database the migrator will use, in the same window):
+--   1. to_regclass('public.skill_calls_mesh_reads_idx') IS NULL, and
+--      SELECT count(*) FROM public.meshychat_migrations WHERE version = 66 is 0;
+--   2. current_database(), pg_control_system().system_identifier and pg_postmaster_start_time();
+--   3. the time the deploy's migrate step starts.
+-- IF IT STOPS ON AN EXISTING INDEX: stop and leave it. The index is 066's own half-built one ONLY if 1 was saved true
+-- before this attempt on the database named in 2, nothing else built indexes in between, and it is still INVALID with
+-- exactly the definition below (pg_get_indexdef, indisvalid false). Then, still in that window and on the same
+-- instance (point 2 read again and equal), check again IMMEDIATELY before the drop that
+-- SELECT count(*) FROM public.meshychat_migrations WHERE version = 66 is 0, and drop it OUTSIDE any transaction
+-- (autocommit; DROP INDEX CONCURRENTLY refuses to run inside one):
+--   DROP INDEX CONCURRENTLY public.skill_calls_mesh_reads_idx
+-- then run the normal migrator again; only the migrator writes row 66. If any of that is missing or differs: drop
+-- nothing, and decide in a reviewed plan. Never write a ledger row by hand. Meanwhile nothing breaks: the code reads
+-- through this index only when it is valid, and without it the unread queries plan as they did before 066.
+CREATE INDEX CONCURRENTLY skill_calls_mesh_reads_idx
+    ON skill_calls (caller_peer_id, created_at DESC)
+    WHERE skill_name = 'memory.read' AND status = 'completed' AND args->'args'->>'namespace' = 'shared/mesh-chat';

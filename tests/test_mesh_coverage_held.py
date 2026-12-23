@@ -132,8 +132,13 @@ def test_a_failed_count_serves_the_held_pair_and_holds_it_one_more_ttl(clock):
 
 def test_a_failed_count_with_nothing_held_raises(clock):
     conn = _Conn("db_empty", psycopg.errors.DiskFull("no space"), (1, 2))
-    with pytest.raises(psycopg.errors.DiskFull):
+    with pytest.raises(graph.CoverageUnavailable) as caught:        # the views answer it as null (19 Nov)
         graph.coverage(conn)
+    assert isinstance(caught.value.__cause__, psycopg.errors.DiskFull)
+    with pytest.raises(graph.CoverageUnavailable):                  # within the retry time: no second count
+        graph.coverage(conn)
+    assert len(conn.statements) == 1
+    clock[0] += graph.COVERAGE_RETRY_S
     assert graph.coverage(conn) == (1, 2), "a failure held nothing"
 
 

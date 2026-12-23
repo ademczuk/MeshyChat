@@ -182,12 +182,67 @@ def test_the_routes_use_the_configuration_read_at_startup(tmp_path):
 
 
 HEALTH = r'''
-import json, os, sys
+import json, logging, os, sys
+from concurrent.futures import Future
+from pathlib import Path
+from unittest.mock import Mock
+
 import meshychat.asgi
 from django.test import Client
+from apps.files import blob as blobmod, repository
+from meshychat import urls
+
+class InlineProbes:
+    def submit(self, probe):
+        # These other dependencies are outside the startup-store assertion.
+        result = Future()
+        result.set_result(probe() if probe is urls.probe_blob else None)
+        return result
+
+urls._PROBES = InlineProbes()
+# Keep the real ready-row/file comparison; only the database answers are fixed.
+ready_key = "startup-fixture/ready"
+ready_conn = Mock(spec=["close"])
+urls.dbconn.connect = Mock(return_value=ready_conn)
+repository.newest_ready_keys = Mock(return_value=[ready_key])
+repository.still_ready = Mock(return_value=[ready_key])
+if sys.argv[2] != "set":
+    _, startup_store = blobmod.active()
+    startup_store.put_bytes(ready_key, b"fixed ready object")
 c = Client()
+
+
+class _Keep(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+keep = _Keep()
+health_log = logging.getLogger("meshychat.health")
+health_log.addHandler(keep)
+if health_log.getEffectiveLevel() > logging.WARNING:
+    health_log.setLevel(logging.WARNING)
+# A False whose own log says the blob probe missed /v1/health's 2 s deadline, or could not read the ready rows in
+# time, is the box's latency and not the store's answer (gates fg669b, fg673o and eight more: [True, False, False],
+# [False, True, False] and [False, False, False], the False on a different call each time). Ask again, at most three
+# times in all; any other False is kept at once.
+SLOW = ("blob probe exceeded", "could not compare the ready file rows")
+
+
 def blob():
-    return json.loads(c.get("/v1/health").content)["blob"]
+    for _ in range(3):
+        start = len(keep.lines)
+        answer = json.loads(c.get("/v1/health").content)["blob"]
+        said = keep.lines[start:]
+        if answer or not any(s in line for line in said for s in SLOW):
+            break
+    return [answer, said]
+
+
 out = [blob()]
 # AFTER startup: the backend variable gone, the directory variable naming a real
 # directory that is not the store's (sys.argv[1]), or both set on a server that started
@@ -195,14 +250,28 @@ out = [blob()]
 if sys.argv[2] == "set":
     os.environ["MESHYCHAT_BLOB_BACKEND"] = "fs"
     os.environ["MESHYCHAT_BLOB_DIR"] = sys.argv[1]
+    os.environ["MESHYCHAT_BLOB_TOKEN_SECRET"] = sys.argv[3]
+    os.environ["MESHYCHAT_PUBLIC_BASE_URL"] = sys.argv[4]
 else:
     os.environ.pop("MESHYCHAT_BLOB_BACKEND")
     os.environ["MESHYCHAT_BLOB_DIR"] = sys.argv[1]
 out.append(blob())
 if sys.argv[2] != "set":
+    assert out[-1][0] is True, "dropping the environment changed the startup blob result"
     startup_dir = sys.argv[3]
-    os.rename(startup_dir, startup_dir + "-gone")     # the STORE's directory goes away
+    ready_file = Path(startup_dir) / ready_key
+    withheld = ready_file.with_name(ready_file.name + "-held")
+    ready_file.rename(withheld)                      # only a ready row's file is missing
     out.append(blob())
+    repository.still_ready.assert_called_once_with(ready_conn, [ready_key])
+    withheld.rename(ready_file)
+    out.append(blob())
+    os.rename(startup_dir, startup_dir + "-gone")     # the STORE's directory goes away
+    ready_reads = repository.newest_ready_keys.call_count
+    out.append(blob())
+    assert repository.newest_ready_keys.call_count == ready_reads, (
+        "a missing startup directory must stop before the ready-row query"
+    )
 print("RESULT " + json.dumps(out), flush=True)
 '''
 
@@ -228,20 +297,22 @@ def test_health_reports_the_store_built_at_startup_not_the_environment(tmp_path)
       * started without a store: false, and still false after the environment names a
         complete fs configuration.
 
-    The store's directory holds a file for every ready row in the run's database first
-    (tests/blob_ready_files.py): since divergence 047 the fs probe also looks for them, and
-    modules that ran earlier leave ready rows whose files are elsewhere."""
-    from tests.blob_ready_files import place_ready_files
-
+    The child supplies one stable database row. The real startup store, ready
+    file comparison, missing-file recheck and missing directory are exercised
+    through /v1/health without sharing database state."""
     env = _fs(tmp_path)
-    place_ready_files(env["MESHYCHAT_BLOB_DIR"])
     env["MESHY_ALLOWED_HOSTS"] = "testserver"
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    assert _health(env, str(elsewhere), "drop", env["MESHYCHAT_BLOB_DIR"]) == [True, True, False]
+    got = _health(env, str(elsewhere), "drop", env["MESHYCHAT_BLOB_DIR"])
+    assert [answer for answer, _ in got] == [True, True, False, True, False], got
+    # The last False is the store's own answer about its missing directory, never a slow moment.
+    assert any("blob health check failed" in line for line in got[4][1]), got
 
     bare = {"MESHY_ALLOWED_HOSTS": "testserver"}
-    assert _health(bare, str(elsewhere), "set") == [False, False]
+    got = _health(bare, str(elsewhere), "set", HEX, BASE)
+    assert [answer for answer, _ in got] == [False, False], got
+    assert all(any("no blob store was built at startup" in line for line in said) for _, said in got), got
 
 def test_a_complete_r2_configuration_starts():
     """F25 beside B11: before the object-store backend existed, `MESHYCHAT_BLOB_BACKEND=r2`

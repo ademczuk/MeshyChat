@@ -9,10 +9,11 @@ an operator writes down; advertising one is a claim other nodes will act on.
          "model": "bge-reranker-v2-m3"},
     ]
 
-or the environment equivalent, `MESHY_MODEL_PROVIDERS` as a JSON array. The providers are
-HQB's, on the LAN: HQD runs NO model servers by operator ruling (2026-09-23), so a
-127.0.0.1 entry there declares something that is not listening. apps/meshsem/README.md
-has the full list (embed :7875, rerank :7876, chat :7872).
+or the environment equivalent, `MESHY_MODEL_PROVIDERS` as a JSON array. Since 14 Dec 2026
+production's box (HQD) serves its own embedder on 127.0.0.1:7875 and declares its own
+reranker on 127.0.0.1:7876, with HQB's on the LAN listed after them; any other loopback
+entry declares something that is not listening. apps/meshsem/README.md has the full list
+and deploy/hqd/models/README.md says how the two are run.
 
 ## Why this app holds no database handle
 

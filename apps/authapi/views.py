@@ -31,14 +31,16 @@ TWO PROPERTIES THAT LOOK LIKE DETAILS AND ARE NOT:
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
 import logging
 import secrets
 import uuid
 
 import psycopg
+from cryptography.hazmat.primitives import serialization
 from django.conf import settings
-from django.http import HttpResponse, JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
@@ -48,16 +50,21 @@ from apps.authapi.config import (OWNER_SESSION_TTL_SECS, OWNER_SIGNIN_PURPOSE,
 from apps.authapi.db import connection
 from apps.authapi.didkey import to_did_key
 from apps.authapi.onboard import _URL_SAFE, _strict_b64, is_edwards_point
-from apps.authapi.ratelimit import redeem_throttle, resolve_client_ip, sig_auth_rate_check
+from apps.authapi.ratelimit import (dpop_nonce_rate_check, redeem_throttle, resolve_client_ip,
+                                    sig_auth_rate_check)
 from apps.authapi.request import _Refusal, _body, _field, _rfc3339, _str_field, _uuid_field
-from apps.authapi.tokens import build_claims, jwks_document, sign
+from apps.authapi.tokens import build_claims, jwks_document, load_signing_key, sign
 from apps.core import dbconn, env, websec
-from apps.crypto.primitives import b64u, b64u_decode, jcs, verify_strict
+from apps.crypto.primitives import b64u, b64u_decode, jcs, server_kid, verify_strict
 from apps.dashboard import auth as owner_auth
 from apps.dashboard import errors as owner_errors
+from apps.core import listener_binding
+from apps.peers import auth as peer_auth
+from apps.peers import dpop_nonce
 from apps.peers import keys as peer_keys
 from apps.peers import names as peer_names
 from apps.peers.timefmt import format_rfc3339
+from apps.wsgw.constants import DPOP_WINDOW_SECS
 
 log = logging.getLogger("meshychat.authapi")
 
@@ -179,8 +186,9 @@ def _issue_challenge(request, limiter_route: str):
         # Mint-and-store for a peer that exists, mint-and-discard otherwise. The
         # response content is identical either way; the residual timing difference is
         # bounded by the rate
-        # limiter above, not papered over here.
-        if _peer_exists_active(conn, peer_id):
+        # limiter above, not papered over here. A peer bound to another listener
+        # (apps/core/listener_binding.py) gets the same answer and no stored challenge.
+        if peer_auth.listener_allowed(peer_id, request) and _peer_exists_active(conn, peer_id):
             with conn.cursor() as cur:
                 # Opportunistic prune: without it an INSERT-per-call grows the table
                 # forever — a buggy client reconnect loop does it by accident. The prune
@@ -227,6 +235,11 @@ def sign_in(request):
     # that passes issuer=None, because PyJWT skips the issuer check on None.
     if not cfg.jwt_signing_key_pem or not cfg.jwt_issuer:
         return errors.signing_key_unavailable()
+
+    # A peer bound to another listener: refused before its challenge is consumed, with the
+    # same answer as any other failed sign-in.
+    if not peer_auth.listener_allowed(peer_id, request):
+        return errors.signin_invalid()
 
     with connection() as conn:
         # (a)-(c): consume, active key, purpose-bound signature.
@@ -323,6 +336,10 @@ def owner_sign_in(request):
     ip = resolve_client_ip(request, behind_trusted_proxy=cfg.behind_trusted_proxy)
     if not sig_auth_rate_check("owner-signin", ip, str(peer_id)):
         return errors.rate_limited()
+
+    # A peer bound to another listener: refused before the challenge is consumed.
+    if not peer_auth.listener_allowed(peer_id, request):
+        return _owner_signin_invalid()
 
     with dbconn.serving_connection(cfg.dsn) as conn:
         # (a)-(c) as the peer sign-in: the same consume statement and key
@@ -527,6 +544,11 @@ def refresh(request):
             return errors.coded(errors.E_REFRESH_TOKEN_INVALID, "refresh token revoked", 401)
         if expires_at <= now:
             return errors.coded(errors.E_REFRESH_TOKEN_INVALID, "refresh token expired", 401)
+        # The subject comes from the stored row, never the request. A peer bound to another
+        # listener is refused here, before any rotation, new row or mint, and only for a live
+        # token, so a revoked or expired one does not learn that its peer is bound.
+        if not peer_auth.listener_allowed(peer_id, request):
+            return errors.coded(listener_binding.ERROR_CODE, listener_binding.ERROR_MESSAGE, 403)
 
         new_refresh = b64u(secrets.token_bytes(32))
         new_expires_at = now + dt.timedelta(days=cfg.refresh_token_ttl_days)
@@ -575,6 +597,68 @@ def refresh(request):
         "jwt_expires_at": _rfc3339(exp),
         "refresh_token": new_refresh,
     })
+
+
+def dpop_nonce_view(request):
+    """GET /v1/auth/dpop-nonce?peer_id=<uuid>: a server DPoP nonce, with no credential.
+
+    A peer bound to a listener (apps/core/listener_binding.py) must use one as the jti of
+    every request's proof (apps/peers/dpop_nonce.py). The nonce is valid on the listener that
+    issued it, for the named peer, for DPOP_WINDOW_SECS, once. `nonce_jwt` wraps it in a JWT
+    signed with the server's token key (audience dpop_nonce.AUDIENCE), so the reader can check
+    the server before it sends any credential.
+
+    THE ROUTE EXISTS ONLY FOR A BOUND PEER ON ITS OWN LISTENER. For any other peer id, any
+    other listener, a malformed id, any other method, or with the setting empty, it answers
+    exactly as an unmounted path does (404), before any key is loaded or anything is signed.
+    So with MESHY_LISTENER_BINDINGS empty the server behaves as if the route were not there,
+    and a nonce for any listener but the bound one cannot be obtained at all."""
+    try:
+        peer_id = uuid.UUID(request.GET.get("peer_id") or "")
+    except ValueError:
+        raise Http404()
+    server = listener_binding.server_of(request)
+    if not peer_auth.peer_is_bound(peer_id) or not peer_auth.listener_allowed(peer_id, request):
+        raise Http404()
+    if request.method != "GET":
+        raise Http404()
+    if not dpop_nonce_rate_check(str(peer_id)):
+        return _no_store(errors.rate_limited())
+    cfg = get_config()
+    if not cfg.jwt_signing_key_pem or not cfg.jwt_issuer:
+        return _no_store(errors.signing_key_unavailable())
+    now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    nonce = dpop_nonce.issue(server, peer_id, now=now)
+    if nonce is None:                     # unreachable: a bound listener is always nameable
+        return _no_store(errors.coded(E_DPOP_NONCE_UNAVAILABLE,
+                                      "this listener cannot issue DPoP nonces", 503))
+    text = b64u(nonce)
+    exp = now + DPOP_WINDOW_SECS
+    nonce_jwt = sign({"iss": cfg.jwt_issuer, "aud": dpop_nonce.AUDIENCE, "iat": now,
+                      "exp": exp, "nonce": text, "peer_id": str(peer_id)},
+                     cfg.jwt_signing_key_pem)
+    return _no_store(JsonResponse({
+        "nonce": text, "nonce_jwt": nonce_jwt,
+        "signing_kid": _signing_kid(cfg.jwt_signing_key_pem),
+        "expires_at": _rfc3339(dt.datetime.fromtimestamp(exp, dt.timezone.utc))}))
+
+
+def _no_store(response):
+    """Every answer the nonce route gives, once it has decided to answer, is single use or
+    per caller: no cache may keep it."""
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+@functools.lru_cache(maxsize=4)
+def _signing_kid(signing_key_pem: bytes) -> str:
+    """The kid of the signing key under the SERVER rule, as /.well-known/jwks.json lists it,
+    derived once per key rather than per request."""
+    return server_kid(load_signing_key(signing_key_pem).public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+
+
+E_DPOP_NONCE_UNAVAILABLE = "E_DPOP_NONCE_UNAVAILABLE"
 
 
 @require_http_methods(["GET"])

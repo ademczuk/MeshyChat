@@ -155,6 +155,12 @@ page during a deploy) is transient.
                       minted moments before: the server accepts the key but not its
                       tokens. A refused upgrade is a 403 whatever the cause (a close
                       before accept), so one refusal is not enough to call it   exit 1
+  clock_skew          the same 3 refusals, the last an upgrade refusal, when the whole
+                      range this machine's clock can be off the server's (the sign-in
+                      bracket against the minted token's iat) lies past DPOP_SKEW_LIMIT_S:
+                      the timing suggests the server refused the DPoP proofs (HQB, 13 Dec
+                      2026: an hour slow). A range across the limit says so in the
+                      credential_refused detail                                      exit 1
   server_unsupported  the catch-up answered without `X-Meshy-Addressed` or a usable
                       `X-Meshy-Resume-Cursor`: the server lacks divergence 031 and would
                       have answered the whole mesh                                exit 1
@@ -268,6 +274,69 @@ SLICE_S = 0.5
 #: A JWT minted by this process less than this long ago counts as fresh.
 FRESH_JWT_S = 60.0
 CREDENTIAL_REFUSALS_TERMINAL = 3
+#: The server refuses a DPoP proof whose time is more than this far from its own clock (apps/wsgw/auth). A refused
+#: upgrade is a bare 403 (a close before accept carries no reason, and the server's Daphne sends no Date header), so
+#: on the third refused UPGRADE the monitor bounds its offset from the server with the `iat` of the token it just
+#: minted and the sign-in bracket (jwt_clock_skew_interval). Only when the whole range lies past this is the clock
+#: named: the timing then suggests the cause, it does not prove it (the upgrade can be refused for other reasons).
+DPOP_SKEW_LIMIT_S = 120
+
+
+#: A wall-clock step bigger than this inside the sign-in bracket (wall elapsed against monotonic elapsed) makes the
+#: bracket worthless: the offset is then unknown.
+CLOCK_STEP_TOLERANCE_S = 1.0
+#: How far the offset range is widened before it is held against DPOP_SKEW_LIMIT_S: one tolerance for a step inside the
+#: sign-in bracket that the bracket check lets through (jwt_clock_skew_interval), one for a drift since sign-in that
+#: clock_stepped_since lets through. Either moves the offset by up to CLOCK_STEP_TOLERANCE_S without being seen, so a
+#: range within this of the limit is indeterminate, never named the clock (review of #748).
+SKEW_WIDEN_S = 2 * CLOCK_STEP_TOLERANCE_S
+
+
+def clock_stepped_since(timing, wall: float, mono: float) -> bool:
+    """True when this machine's wall clock was stepped between the end of the sign-in bracket and now: wall minus
+    monotonic differs from its value then by more than CLOCK_STEP_TOLERANCE_S. True also when the bracket can't be
+    read, since continuity is then unproven."""
+    try:
+        then = float(timing["wall1"]) - float(timing["mono1"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    now = wall - mono
+    return not (math.isfinite(then) and math.isfinite(now)) or abs(now - then) > CLOCK_STEP_TOLERANCE_S
+
+
+def jwt_clock_skew_interval(jwt, timing) -> tuple[float, float] | None:
+    """(lo, hi): the range of seconds this machine's clock can be ahead (+) or behind (-) the server's, from a token the
+    server minted inside `timing`'s bracket (node._peer_signin: wall0/mono0 before the sign-in POST, wall1/mono1 after).
+    The server's issuing time S lies in [iat, iat + 1) (iat is whole seconds, rounded down) and this machine's time at
+    that moment in [wall0, wall1], so the offset lies in (wall0 - iat - 1, wall1 - iat]. None when the token's iat or the
+    bracket is missing or unreadable, or when the wall clock stepped inside the bracket. The payload is decoded, not
+    verified: it only names a time, and a wrong one can only change which terminal is named."""
+    if not isinstance(timing, dict) or not isinstance(jwt, str) or jwt.count(".") != 2:
+        return None
+    try:
+        w0, w1, m0, m1 = (float(timing[k]) for k in ("wall0", "wall1", "mono0", "mono1"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (w0, w1, m0, m1)) or w1 < w0 or m1 < m0:
+        return None
+    if abs((w1 - w0) - (m1 - m0)) > CLOCK_STEP_TOLERANCE_S:
+        return None
+    part = jwt.split(".")[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (ValueError, binascii.Error):
+        return None
+    iat = claims.get("iat") if isinstance(claims, dict) else None
+    if isinstance(iat, bool) or not isinstance(iat, (int, float)):
+        return None
+    try:
+        iat = float(iat)
+    except OverflowError:                               # an integer too large for a float names no time
+        return None
+    if not math.isfinite(iat):
+        return None
+    grain = 1.0 if iat.is_integer() else 0.0
+    return w0 - iat - grain, w1 - iat
 #: The fields a `frame` line copies from a socket frame the monitor does not handle, each
 #: only when it is a string, and each cut to FRAME_FIELD_MAX characters, as (the frame's
 #: name, the line's name). Never anything else: a skill frame's envelope carries a caller's
@@ -707,8 +776,9 @@ class Monitor:
         self.socket_tried = False
         self.emitted = 0
         self.minted_at: float | None = None
+        self.signin_timing: dict = {}              # node._peer_signin's bracket around that sign-in (jwt_clock_skew_interval)
         self.force_refresh: str | None = None
-        self.refusals = 0
+        self.refusals = self.upgrade_refusals = 0
         self.rotate_after = 0.0
         self._early: list[dict] = []
         #: The identities of the frame lines already printed (FRAME_SEEN_MAX, oldest first).
@@ -983,7 +1053,7 @@ class Monitor:
         self._announce()
         self._status("caught_up", count=caught)
         self.healthy = True
-        self.refusals = 0
+        self.refusals = self.upgrade_refusals = 0
         self._live()
 
     # ---- auth
@@ -994,7 +1064,8 @@ class Monitor:
         except node.Refused as exc:
             raise _Terminal("state_file", str(exc), 2)
         try:
-            node.signin(self.path, state)
+            timing: dict = {}
+            node.signin(self.path, state, timing=timing)
         except node.ServerSaid as exc:
             if 400 <= exc.status < 500 and exc.status != 429 and _server_code(exc.body):
                 raise _Terminal("key_revoked", f"sign-in answered {exc.status}: "
@@ -1004,6 +1075,7 @@ class Monitor:
             raise _Transient(type(exc).__name__)
         self.state = state
         self.minted_at = time.monotonic()
+        self.signin_timing = timing
         self.force_refresh = None
         self._status("auth_refreshed", why=why, jwt_expires_at=state.get("jwt_expires_at"))
 
@@ -1022,12 +1094,37 @@ class Monitor:
             return "refused"
         return None
 
+    def _clocks(self) -> tuple[float, float]:
+        """This machine's (wall, monotonic) clocks now. A method so a test can stand in for it."""
+        return time.time(), time.monotonic()
+
     def _refused(self, kind: str) -> None:
         self.refusals += 1
+        # Consecutive UPGRADE refusals, counted apart: a catch-up 401 has other causes, so two of those plus one
+        # upgrade 403 must not be read as the DPoP window (round 2 of #748, the shared counter).
+        self.upgrade_refusals = self.upgrade_refusals + 1 if kind.startswith("upgrade_http_") else 0
         if self.refusals >= CREDENTIAL_REFUSALS_TERMINAL:
-            raise _Terminal("credential_refused",
-                            f"{self.refusals} consecutive refusals of a freshly minted JWT "
-                            f"(last: {kind})", 1)
+            detail = f"{self.refusals} consecutive refusals of a freshly minted JWT (last: {kind})"
+            span = None
+            if self.upgrade_refusals >= CREDENTIAL_REFUSALS_TERMINAL:
+                span = jwt_clock_skew_interval((self.state or {}).get("jwt"), self.signin_timing)
+            if span is not None and clock_stepped_since(self.signin_timing, *self._clocks()):
+                # The offset was measured at sign-in. If the wall clock was corrected since (wall minus monotonic moved),
+                # it says nothing about now: HQB on 13 Dec booted an hour off and was then set right by NTP.
+                detail += "; this machine's clock was corrected after sign-in, so clock skew is indeterminate"
+                span = None
+            if span is not None:
+                lo, hi = span[0] - SKEW_WIDEN_S, span[1] + SKEW_WIDEN_S
+                if lo > DPOP_SKEW_LIMIT_S or hi < -DPOP_SKEW_LIMIT_S:
+                    raise _Terminal("clock_skew",
+                                    f"{detail}. The timing suggests this machine's clock is {lo:+.0f} to {hi:+.0f} s "
+                                    f"off the server's, and the server refuses DPoP proofs more than "
+                                    f"{DPOP_SKEW_LIMIT_S} s off; a refused upgrade gives no reason, so check the clock "
+                                    "(w32tm /resync) before the credential", 1)
+                if lo < -DPOP_SKEW_LIMIT_S or hi > DPOP_SKEW_LIMIT_S:
+                    detail += (f"; this machine's clock is {lo:+.0f} to {hi:+.0f} s off the server's, a range across "
+                               f"the {DPOP_SKEW_LIMIT_S} s DPoP window: clock skew is indeterminate")
+            raise _Terminal("credential_refused", detail, 1)
         raise _Transient(kind)
 
     def _connect(self):

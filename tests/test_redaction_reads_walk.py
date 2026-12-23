@@ -120,19 +120,35 @@ def test_no_statement_tests_the_key_against_the_whole_table(app_conn, owner_conn
     assert sum("(completed_at, id) > (%s, %s)" in q for q in walks) >= 2, "control: next-page statements were sent"
 
 
-def test_the_walks_statements_are_planned_on_the_index(app_conn, owner_conn):
-    """Both statements of the walk, as Postgres plans them here. `enable_seqscan` is left on: a
-    predicate that stopped matching the index's would fall back to the table and fail this."""
+@pytest.mark.parametrize("pressure", [None, "SET LOCAL random_page_cost = 1000"], ids=["as-configured", "index-made-dear"])
+def test_the_walks_statements_are_planned_on_the_index(app_conn, owner_conn, pressure):
+    """Both statements of the walk can only be planned on the index (issue #735).
+
+    `enable_seqscan` is OFF. With it on, this asked which plan is CHEAPEST on a table of a few hundred rows, and
+    under 8 gate workers, with the other workers' rows and statistics moving, the planner sometimes chose a Seq
+    Scan on `skill_calls` (2 of 6 runs, 11 Dec 2026). Off, a table scan costs so much that the planner takes it
+    only when no index can serve the statement, so a predicate that stopped matching 028's partial index still
+    comes out as a table scan or another index, and fails here. The second case makes every index page read 250
+    times dearer: the same pressure the moving statistics put on the old form of this test, which it does not
+    survive. Control: a statement outside the index's predicate is NOT planned on it, so the assertion can fail.
+    """
     with owner_conn.cursor() as cur:
+        cur.execute("SET LOCAL enable_seqscan = off")
+        if pressure:
+            cur.execute(pressure)
         first = "\n".join(r[0] for r in cur.execute("EXPLAIN " + redact._READS_FIRST, (500,)).fetchall())
         nxt = "\n".join(r[0] for r in cur.execute(
             "EXPLAIN " + redact._READS_NEXT, ("2026-01-01T00:00:00Z", str(uuid.uuid4()), 500)).fetchall())
+        outside = "\n".join(r[0] for r in cur.execute(
+            "EXPLAIN SELECT id, completed_at FROM skill_calls WHERE skill_name = 'memory.write' "
+            "ORDER BY completed_at, id LIMIT %s", (500,)).fetchall())
         cur.execute("SELECT indexdef FROM pg_indexes WHERE indexname = %s", (INDEX,))
         assert cur.fetchone() is not None, "control: the index exists in this database"
     owner_conn.rollback()
     assert INDEX in first and "Seq Scan" not in first, first
     assert INDEX in nxt and "Seq Scan" not in nxt, nxt
     assert re.search(r"Index Cond: \(ROW\(completed_at, id\) >", nxt), nxt
+    assert INDEX not in outside, "control: a statement outside the index's predicate is not planned on it\n" + outside
 
 
 def test_a_read_still_naming_the_key_refuses_the_redaction(app_conn, owner_conn, monkeypatch):

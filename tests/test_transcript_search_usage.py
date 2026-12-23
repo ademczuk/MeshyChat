@@ -1,4 +1,4 @@
-"""TKT-4629: server-side per-seat counting of transcript searches in `mesh_route_usage`,
+"""TKT-4236: server-side per-seat counting of transcript searches in `mesh_route_usage`,
 and `GET /v1/mesh/transcript-usage` (plus `meshy_node transcript-usage` and
 `python -m apps.mesh transcript-usage`).
 

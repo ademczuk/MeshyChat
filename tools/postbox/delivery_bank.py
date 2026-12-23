@@ -566,6 +566,13 @@ def routing(d):
     return {k: d[k] for k in fields if k in d}
 
 
+def _hold_reason(h):
+    """The rule that holds a banked line: the string a hold predicate returned for it, or None for the unnamed hold
+    (#199's cc hold, and every line banked before reasons existed)."""
+    reason = h.get('reason')
+    return reason if isinstance(reason, str) and reason else None
+
+
 class Bank:
     def __init__(self, ident, offset_file, offset, consumer, report=None):
         self.ident = ident
@@ -618,6 +625,22 @@ class Bank:
         key = self._event_tokens.get(id(event)) or id(event)
         return self._requires_ack.get(key) is True
 
+    def ack_flag(self, event):
+        """The spool line's own requires_ack for an event of the pending collect: True, False, or None when the line
+        carried no JSON boolean there. requires_ack() folds None into False; a guard that must not hold a line whose
+        frame said nothing (held_by_default's rule: absent data keeps today's wake rule) asks here. Read-only."""
+        key = self._event_tokens.get(id(event)) or id(event)
+        value = self._requires_ack.get(key)
+        return value if type(value) is bool else None
+
+    def was_held(self, event):
+        """Whether an event of the pending collect was released from a hold (banked by an earlier pass, or held and
+        released inside this one) instead of being read fresh from the spool. Judged by the bank's own validated
+        token, never by the line's routing fields, which a spool line may carry in any shape (#726 r1: a set built
+        from a held line's raw key and version raised TypeError on every pass). Read-only."""
+        t = self._event_tokens.get(id(event))
+        return t is not None and t in self._held_at
+
     def held_after(self):
         """The rows still held once the pending collect is committed (or the held rows now, with none pending), as
         copies: what a notice may name as held mail (SD 255 (e)). Read-only: it changes no state."""
@@ -657,8 +680,17 @@ class Bank:
             and not skip(h['routing'], h.get('rx_at'))
         ]
         held_tokens = {h['token'] for h in held_lines}
+        # A hold predicate may carry `rules`: the reasons that can keep a line held right now (None is the unnamed
+        # hold, which is all a plain predicate enforces). A held line whose reason is not among them is held by a rule
+        # that is off, or whose state is gone, and nothing would ever re-judge it: release starts, as it does when the
+        # whole hold is turned off (#726 r1: with the cc hold disabled and a hop limit still on, held copies stayed
+        # hidden until another wake or the age bound).
+        rules = getattr(hold, 'rules', None)
+        if not isinstance(rules, (frozenset, set, tuple, list)):
+            rules = (None,)
         releasing = (self.held_releasing or (bool(held_lines) and (hold is None or bool(at_turn_boundary)))
                      or len(held_lines) >= HOLD_MAX_LINES
+                     or any(_hold_reason(h) not in rules for h in held_lines)
                      or any(not -HOLD_CLOCK_SKEW_S <= time.time() - _epoch(h['held_at']) <= HOLD_MAX_AGE_S
                             for h in held_lines))
         spool_pending = False
@@ -761,13 +793,19 @@ class Bank:
                     # and wake the seat with nothing addressed to it. Any other edit wakes, as docs/design/edit.md says.
                     # A keyless line matches nothing: two missing keys are not the same message. A held copy the seat
                     # has already handled (exact version in the handled receipt) is not waiting, so its edit wakes. Only
-                    # a held message copy counts: an earlier held edit of the same key is not the copy itself.
+                    # a held message copy counts: an earlier held edit of the same key is not the copy itself. And only
+                    # a copy held by the unnamed hold (#199's cc hold): a line a NAMED rule holds (the hop limit of
+                    # wake_guards) is not "a cc copy waiting for its thread", so its edit wakes like any other edit and
+                    # brings the line with it (#726 r1: with the cc hold off, a hop-held copy and its edit both waited).
                     edits_held = (d.get('event') == 'edit' and d.get('role') == 'cc' and isinstance(d.get('key'), str)
                                   and any(h['routing'].get('event') == 'message'
                                           and h['routing'].get('key') == d.get('key')
+                                          and _hold_reason(h) is None
                                           and (d.get('key'), version(h['routing'])) not in completed
                                           for h in held_lines))
-                    if hold is not None and not at_turn_boundary and (hold(d) or edits_held) and not releasing and not events:
+                    # The predicate's answer is truthy to hold; a string names the rule that holds (kept on the line).
+                    held_by = hold(d) if hold is not None and not at_turn_boundary else False
+                    if hold is not None and not at_turn_boundary and (held_by or edits_held) and not releasing and not events:
                         # #199: a general hold predicate may select tokenless routing (e.g. status). A spool-position
                         # token preserves that line across restart without deduplicating unrelated unknown identities.
                         # It is not unique across a spool reset; held_by_default never reaches it, since a held
@@ -777,6 +815,8 @@ class Bank:
                             end = f.tell()
                             continue
                         h = {'token': t, 'routing': event, 'held_at': utc_now()}
+                        if isinstance(held_by, str) and held_by:
+                            h['reason'] = held_by
                         if 'rx_at' in d:
                             h['rx_at'] = d['rx_at']
                         if 'requires_ack' in d:
@@ -1009,6 +1049,7 @@ def peek_bank(log_path, consumer='session', ident=None, now=None):
             'from': r.get('from'),
             'created_at': r.get('created_at'),
             'held_at': held_at,
+            'role': r.get('role'),          # held_stop says "cc message" only when every held row is a cc copy
         })
 
     return {

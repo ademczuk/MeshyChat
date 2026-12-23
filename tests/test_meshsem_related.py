@@ -494,6 +494,43 @@ def test_t6e_an_outage_keeps_the_sources_completed_before_it(owner, app, world, 
     assert (s.id("c"), s.id("a")) in _pairs(_edges(owner, world.space, names))
 
 
+def test_t6f_a_stale_mail_index_relates_nothing_keeps_the_watermark_and_fails_once_it_lasts(
+        owner, app, world, monkeypatch):
+    """Codex on #673: when the mail index skipped a full load for lack of memory, the tick built pools from the stale
+    index and moved the watermark past rows it never saw. Now a stale tick relates nothing and keeps the watermark. It is
+    not an error until the index has been stale for related.STALE_MAX_S; after that every tick fails, so the job's
+    consecutive failures (and MeshyChatJobFailing) show a skip that lasts. Neither status is written to the state row,
+    whose CHECK doesn't list them. With the index back, the next tick relates the rows and the clock starts again."""
+    related = _mod("related")
+    s = Scene(owner)
+    _start_here(owner, world, app)
+    for n in ("a", "b"):
+        s.add(n)
+    _pair(world.rr, s, "b", "a", 3.0, 3.0)
+    _prepare(app)
+    before = _state(owner, world.space)
+    now = [1000.0]
+    monkeypatch.setattr(related, "_clock", lambda: now[0])
+    monkeypatch.setattr(related, "_stale_since", {})
+    real = search.VectorIndex.refresh
+    monkeypatch.setattr(search.VectorIndex, "refresh", lambda self, conn, **kw: "skipped_short_of_memory")
+    related.run_job(app, registry.by_name(JOB))                 # not an error yet
+    now[0] += related.STALE_MAX_S / 2
+    assert _relate(app)[-1].status == "index_stale"
+    st = _state(owner, world.space)
+    names = [s.id(n) for n in "ab"]
+    assert (st["watermark_id"], st["last_status"]) == (before["watermark_id"], before["last_status"])
+    assert _pairs(_edges(owner, world.space, names)) == set()
+    now[0] += related.STALE_MAX_S
+    with pytest.raises(related.RelatedJobFailed, match="index_stale_too_long"):
+        related.run_job(app, registry.by_name(JOB))
+    assert _state(owner, world.space)["watermark_id"] == before["watermark_id"]
+    monkeypatch.setattr(search.VectorIndex, "refresh", real)
+    assert _relate(app)[-1].status == "ok"
+    assert (s.id("b"), s.id("a")) in _pairs(_edges(owner, world.space, names))
+    assert related._stale_since == {}, "the clock starts again after a refresh that is not stale"
+
+
 def test_t7_a_short_rerank_answer_refuses_the_whole_tick(owner, app, world):
     related = _mod("related")
     rc = _mod("relatedcal")

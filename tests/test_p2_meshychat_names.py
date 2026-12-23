@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import functools
+import hashlib
 import os
 import re
 import shutil
@@ -15,7 +16,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from apps.core import schema_sets, sqlmigrate
+from apps.core import migrationscript, schema_sets, sqlmigrate
 from tests.fixtures import signed_rows as signed
 
 
@@ -69,7 +70,44 @@ def _copy_meshychat(tmp_path: Path, mutate, name: str = "046_p2_meshychat_names.
     changed = mutate(source)
     assert changed != source, "the RED control did not mutate 046"
     path.write_text(changed, encoding="utf-8", newline="\n")
+    if path.parent == copied:
+        # 046 has its own BEGIN and COMMIT, and only its exact bytes may. Allow this edited copy, for this test only.
+        this_copy = (MESHYCHAT.ledger, P2_VERSION, name, hashlib.sha384(path.read_bytes()).hexdigest())
+        migrationscript.OLD_TRANSACTIONS = migrationscript.OLD_TRANSACTIONS | {this_copy}
     return copied
+
+
+@pytest.fixture(autouse=True)
+def _the_frozen_list_is_put_back(monkeypatch):
+    monkeypatch.setattr(migrationscript, "OLD_TRANSACTIONS", migrationscript.OLD_TRANSACTIONS)
+
+
+#: Nine trigger functions carry the product's short word as their REAL name: the rename migration never renames
+#: them, so they are neither old names nor part of the rename mapping. Every other name that holds the short
+#: word outside the long one is a name the migration must have renamed.
+_KEPT_SHORT_NAMES = frozenset({
+    "meshy_call_chunk_notify",
+    "meshy_call_status_notify",
+    "meshy_mesh_commit_stamp",
+    "meshy_mesh_edit_notify",
+    "meshy_mesh_edit_stamp",
+    "meshy_mesh_redaction_notify",
+    "meshy_mesh_redaction_stamp",
+    "meshy_webhook_attempt_notify",
+    "meshy_webhook_verify_notify",
+})
+
+
+def _is_old_name(name: str) -> bool:
+    low = name.lower()
+    return "meshy" in low.replace("meshychat", "") and low not in _KEPT_SHORT_NAMES
+
+
+def _renamed_name(name: str) -> str:
+    """`name` as the migration leaves it. A grant row names a function with its arguments, `f(args)`."""
+    if name.split("(", 1)[0] in _KEPT_SHORT_NAMES:
+        return name
+    return name.replace("meshy_", "meshychat_")
 
 
 def _old_catalog_names(conn) -> dict[str, list[str]]:
@@ -88,7 +126,7 @@ def _old_catalog_names(conn) -> dict[str, list[str]]:
         "sequences": "SELECT c.relname FROM pg_class c WHERE c.relnamespace='public'::regnamespace "
                      "AND c.relkind='S'",
     }
-    return {kind: [row[0] for row in conn.execute(query).fetchall() if "meshy" in row[0].lower()]
+    return {kind: [row[0] for row in conn.execute(query).fetchall() if _is_old_name(row[0])]
             for kind, query in queries.items()}
 
 
@@ -159,7 +197,7 @@ def _pre_046_reference() -> dict[str, dict[str, set[tuple]]]:
     assert before["relations"] and before["functions"] and before["defaults"], before
 
     def renamed(rows: set[tuple]) -> set[tuple]:
-        return {(row[0].replace("meshy_", "meshychat_"), *row[1:]) for row in rows}
+        return {(_renamed_name(row[0]), *row[1:]) for row in rows}
     return {"raw": before,
             "renamed": {"schema": before["schema"], "relations": renamed(before["relations"]),
                         "functions": renamed(before["functions"]), "defaults": before["defaults"]}}

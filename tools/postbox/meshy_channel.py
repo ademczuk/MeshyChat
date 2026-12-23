@@ -37,6 +37,10 @@ try:
     import owedline  # noqa: E402  (the asks this seat owes a reply to, roadmap 8.2)
 except ImportError:     # likewise for owedline.py
     owedline = None
+try:
+    import wake_guards  # noqa: E402  (C4: cooldown, hop limit and named reasons; each off unless set)
+except ImportError:     # an install without wake_guards.py delivers exactly as before
+    wake_guards = None
 IDENTITY = os.environ.get("MESHY_IDENTITY", "")
 #: Seconds between retries after a delivery pass failed (tail).
 RETRY_S = 30
@@ -148,6 +152,48 @@ def _asks(bank, d):
         return False
 
 
+def _ack_flag(bank, d):
+    """This event's requires_ack as the spool line carried it: True, False, or None when it carried none, which the
+    wake guards treat as "do not hold" (absent frame data keeps today's wake rule). A bank without ack_flag() answers
+    through requires_ack(); a bank that raises answers None, so a guard never holds on an error."""
+    flag = getattr(bank, "ack_flag", None)
+    if flag is None:
+        return _asks(bank, d)
+    try:
+        value = flag(d)
+    except Exception:  # noqa: BLE001
+        return None
+    return value if type(value) is bool else None
+
+
+def _was_held(bank, d):
+    """Whether the bank released this event from a hold, by the bank's own token for it (Bank.was_held)."""
+    held = getattr(bank, "was_held", None)
+    try:
+        return bool(held(d)) if held is not None else False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_guard_failures = set()
+
+
+def _guard_failed(ident, phase, exc):
+    """A wake guard raised. Logged once per kind to <log>.channel.err, and False comes back: the caller's "no guard
+    for the rest of this pass". No [PROBLEM] notice: _record_channel_error's says the mail waits and is retried, and
+    here it does not wait, it is delivered as if no guard were set."""
+    seen = (ident.get("name"), phase, type(exc).__name__)
+    if seen not in _guard_failures:
+        _guard_failures.add(seen)
+        try:
+            _append_channel_err(ident, {"at": delivery_bank.utc_now(), "phase": "wake guards: " + phase,
+                                        "identity": ident.get("name"),
+                                        "error": "%s: %s" % (type(exc).__name__, str(exc)[:200])})
+        except Exception:  # noqa: BLE001 - the log line is bookkeeping too
+            pass
+    return False
+
+
 def read_template(ident):
     """The read and the reply for every message of a batch, given once (pxx B): on Windows both shells, as
     read_cmd gives them. KEY stands for each line's msg/ key."""
@@ -189,13 +235,14 @@ def held_rows(held, now=None):
     return rows
 
 
-def held_line(rows):
-    """(line, the keys it names) for the held rows, or (None, []) when nothing is held."""
+def held_line(rows, noun="cc message"):
+    """(line, the keys it names) for the held rows, or (None, []) when nothing is held. `noun` is "message" when a
+    held row is not a cc copy (the hop limit of wake_guards holds to-mail too: a reviewer c869d2 P2)."""
     if not rows:
         return None, []
     shown, more = rows[:HELD_SHOWN], len(rows) - HELD_SHOWN
-    return ("held: %d cc message%s banked without a wake, oldest %s: %s%s"
-            % (len(rows), "" if len(rows) == 1 else "s", _age(rows[0][2]),
+    return ("held: %d %s%s banked without a wake, oldest %s: %s%s"
+            % (len(rows), noun, "" if len(rows) == 1 else "s", _age(rows[0][2]),
                ", ".join("%s (%s, %s)" % (k, label, _age(a)) for k, label, a in shown),
                " (+%d)" % more if more > 0 else "")), [k for k, _, _ in shown]
 
@@ -212,12 +259,15 @@ def held_for_notice(ident, bank, now=None):
         after = getattr(bank, "held_after", None)
         if after is None:
             return None, [], None
-        rows = held_rows(after(), now)
+        held = after()
+        rows = held_rows(held, now)
+        all_cc = all(isinstance(h, dict) and isinstance(h.get("routing"), dict)
+                     and h["routing"].get("role") in ("cc", None) for h in held or [])
         keys = sorted(k for k, _, _ in rows)
         last = _named_keys(_held_paths(ident)[0])        # [] when never shown; None when unreadable: shown again
         if keys == last:
             return None, [], None
-        line, named = held_line(rows)
+        line, named = held_line(rows, "cc message" if all_cc else "message")
         return line, named, keys
     except Exception as exc:  # noqa: BLE001 - the notice goes either way
         return "held: the held list could not be read (%s)" % type(exc).__name__, [], None
@@ -426,6 +476,18 @@ def tail(ident):
             cfg_stat = ident.get("_config_stat") or postbox_os.config_stat(os.path.join(HERE, "config.json"))
             hold_options = postbox_os.hold_options(ident, setting_problem)
             postbox_os.settle_seconds(ident, "channel_settle_s", setting_problem)     # a malformed setting: said once
+            # C4: read once, like hold_options; a malformed guard setting is one [PROBLEM] and that guard stays off.
+            guards = None
+            if wake_guards is not None:
+                try:
+                    guards = wake_guards.Guards(ident, setting_problem, postbox_os.settle_bypass, postbox_os._rx_epoch)
+                except Exception as exc:  # noqa: BLE001 - guards that cannot start are off, said once; the mail goes
+                    setting_problem("%s: the wake guards could not start (%s); mail is delivered without them"
+                                    % (ident.get("name"), type(exc).__name__))
+            elif any(k in ident for k in ("wake_cooldown_s", "wake_max_defer_s", "wake_hop_limit")):
+                # An install without wake_guards.py ignored these settings without a word (pxx).
+                setting_problem("%s: wake_* settings are set but wake_guards.py is not beside meshy_channel.py; "
+                                "mail is delivered without them" % ident.get("name"))
             break
         except Exception as exc:  # noqa: BLE001
             seen = "%s: %s" % (type(exc).__name__, (str(exc).splitlines() or [""])[0][:200])
@@ -441,7 +503,13 @@ def tail(ident):
         try:
             cfg_stat, hold_options = postbox_os.refresh_hold_options(
                 os.path.join(HERE, "config.json"), ident, cfg_stat, hold_options, setting_problem)
-            _deliver_once(ident, bank, hold_options)
+            if guards is not None and guards.active:
+                _deliver_once(ident, bank, hold_options, guards)
+            else:
+                # With no wake_* setting the call is the one every caller and every stand-in knew before C4: three
+                # arguments (#726 r5: the fourth, passed always, broke a three-argument stand-in in another test
+                # file, and that test then retried on its mocked sleep for ever, which would have hung the gate).
+                _deliver_once(ident, bank, hold_options)
         except Exception as exc:  # noqa: BLE001 - any failure here would otherwise end delivery for the session
             # Keyed by the type and the message's first line, so a number that changes inside a longer message does
             # not make a new report every retry (dxxxxx's review).
@@ -455,17 +523,56 @@ def tail(ident):
         time.sleep(1)
 
 
-def _deliver_once(ident, bank, hold_options=None):
+def _deliver_once(ident, bank, hold_options=None, guards=None):
     """One pass of tail's loop: collect what is new, push it as one event or one batch, commit the cursor."""
     if hold_options is None:
         hold_options = postbox_os.hold_options(ident)
+    base_hold = hold_options.get("hold")
+    # C4. With no wake_* setting nothing below touches the guards, and every call into them is fenced: a guard that
+    # raises is logged once and the pass goes on as if none were set (#726 r1: an exception here, even with every
+    # guard off, stopped all delivery for the seat, directives included).
+    guarded = guards is not None and guards.active
+    if guarded:
+        try:
+            guards.begin_pass()        # a reset by hand is carried out on every pass, idle ones too (r4)
+            # G4: a sender past its hop limit is held through #199's own hold, beside the cc hold when that is on.
+            hop_hold = guards.hop_hold(base_hold)
+        except Exception as exc:  # noqa: BLE001
+            guarded = _guard_failed(ident, "hop limit", exc)
+        else:
+            if hop_hold is not None:
+                hold_options = dict(hold_options, hold=hop_hold)
     end, events = bank.collect(wanted, fetched=delivery_bank.fetched_reader(ident, getattr(bank, "report", None)), **hold_options)
     # The window is asked for first: with none set, the bank is asked nothing new and delivery runs as it always did.
     window = postbox_os.settle_seconds(ident, "channel_settle_s") if events else 0
-    if window and postbox_os.settle_hold(events, bank.received(), ident, window, cut=getattr(bank, "cut", True)):
-        # The burst is still settling: nothing is pushed and nothing committed, so the mail stays in the spool and
-        # the next pass collects it again, with whatever arrived meanwhile (Bank.collect may run twice, #199).
-        return
+    if events and (window or guarded):
+        received, cut = bank.received(), getattr(bank, "cut", True)
+        wake_now = False
+        if guarded:
+            try:
+                # The guards' exemptions and the deferral cap come BEFORE either window (#726 r1): an ask or an
+                # operator voice's mail addressed here waits for neither, and with a cooldown set no fresh message
+                # waits past wake_max_defer_s, whatever the settle window says. The cap is counted here in elapsed
+                # time from this first sight of the batch, so a stepped wall clock cannot stretch it (r2).
+                wake_now = guards.wake_now(events, received, lambda d: _ack_flag(bank, d), lambda d: _was_held(bank, d),
+                                           cut=cut)
+            except Exception as exc:  # noqa: BLE001
+                guarded = _guard_failed(ident, "exemptions", exc)
+        if not wake_now:
+            if window and postbox_os.settle_hold(events, received, ident, window, cut=cut):
+                # The burst is still settling: nothing is pushed and nothing committed, so the mail stays in the spool
+                # and the next pass collects it again, with whatever arrived meanwhile (Bank.collect may run twice, #199).
+                return
+            if guarded:
+                try:
+                    cooling = guards.cooldown_hold(events, received, lambda d: _ack_flag(bank, d), cut=cut,
+                                                   released=lambda d: _was_held(bank, d))
+                except Exception as exc:  # noqa: BLE001
+                    cooling, guarded = False, _guard_failed(ident, "cooldown", exc)
+                if cooling:
+                    # G2: inside the cooldown after the last push, and no fresh message has waited past the deferral
+                    # cap: the same as a settling burst, nothing is pushed or committed and the mail stays in the spool.
+                    return
     if events:
         # One fresh message, the usual notice, carries the the directive rule exception in its own text. The banked-delivery
         # policy (BATCH_INSTRUCTIONS) adds nothing to it but a second copy of that exception: 1,539 of a single
@@ -499,6 +606,11 @@ def _deliver_once(ident, bank, hold_options=None):
         held, named, shown = held_for_notice(ident, bank)
         if held:
             parts[0] += "\n" + held
+        if guarded:
+            try:
+                guards.note_attempt()          # what this pass counted is pushed now, not deferred (Codex r9 P3)
+            except Exception as exc:  # noqa: BLE001 - bookkeeping only
+                _guard_failed(ident, "attempt note", exc)
         if single:
             push(parts[0], **metadata[0])
         elif len(parts) == 1:
@@ -511,9 +623,30 @@ def _deliver_once(ident, bank, hold_options=None):
             owedline.delivered(token)
         if shown is not None:
             record_held_shown(ident, shown, named)
+        if guarded:
+            def woke(d):
+                # A line released from a hold rode along (the bank says so by its own token: was_held); a line the hop
+                # limit would have held in THIS pass rode along; a cc copy the cc hold would have held (no ask) rode
+                # along too. Only the rest woke the seat and count toward its sender's hop limit.
+                if _was_held(bank, d) or d.get("key") in guards.hop_held_keys:
+                    return False
+                # "No ask" is an EXPLICIT false, as in held_by_default: a cc copy whose frame carried no flag is not
+                # held by the cc hold, so it woke the seat and its sender is charged (r5).
+                return d.get("role") == "to" or base_hold is None or _ack_flag(bank, d) is not False
+            try:
+                guards.record_push(events, woke)       # after the push returned, before the commit (G6)
+            except Exception as exc:  # noqa: BLE001 - bookkeeping: a failed write must not stop the commit and re-push the mail
+                _guard_failed(ident, "wake record", exc)
         bank.commit(end, events)
     elif end != bank.offset or bank.held_changed:
         bank.commit(end, [])
+    if not events and guarded:
+        try:
+            # G7: what the hop limit holds while nothing wakes, read from the bank's committed held lines on EVERY
+            # quiet pass, so a commit whose compatibility write failed after the checkpoint is still recorded (r1 P3).
+            guards.note_held(getattr(bank, "held", None))
+        except Exception as exc:  # noqa: BLE001 - bookkeeping only
+            _guard_failed(ident, "held note", exc)
 
 
 #: The plugin has NO callable tool, and says so. This server answers tools/list with an empty list, but after a

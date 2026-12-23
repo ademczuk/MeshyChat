@@ -59,10 +59,14 @@ if not dj_settings.configured:  # pragma: no cover
 
 import jwt as pyjwt  # noqa: E402
 from django.test import Client, override_settings  # noqa: E402
+from psycopg.rows import dict_row  # noqa: E402
 
+from apps.core import rls  # noqa: E402
+from apps.memoryskills import redact  # noqa: E402
 from apps.mesh import projection as mesh_projection  # noqa: E402
 from apps.meshsem import embedjob, fusion, search, spaces, store  # noqa: E402
 from tests.fixtures import meshsem_db as db  # noqa: E402
+from tests.fixtures import signed_rows as sr  # noqa: E402
 from tests.fixtures.meshsem_fake import FakeModelHost  # noqa: E402
 
 
@@ -367,6 +371,62 @@ def test_a_superseded_version_is_never_returned(client, owner, world):
         cur.execute("UPDATE shared_memory SET is_head = FALSE WHERE id = %s", (v1["id"],))
     hits = client.get(f"/v1/mesh/search?q={word}", **_bearer(reader["peer_id"])).json()["hits"]
     assert v1["key"] not in [h["key"] for h in hits]
+
+
+def _redact(owner, peer, key):
+    """One mail message through memory.redact's own code for a row: the record, the tombstone, the derived rows."""
+    with rls.projection_writer(owner), owner.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT id, version, value, signed_bytes, payload_jcs_sha256, created_by_peer_id FROM shared_memory "
+                    "WHERE namespace = %s AND key = %s AND is_head FOR UPDATE", (db.NS, key))
+        redact._redact_one(cur, cur.fetchone(), db.NS, key, peer["peer_id"], peer["owner_id"], "sent_in_error", False,
+                           b"request", "call-redact", [])
+
+
+@pytest.mark.parametrize("rerank", [0, 1])
+def test_a_redacted_message_is_no_hit_while_the_indexes_still_hold_it(client, owner, world, rerank):
+    """Both indexes are warm with the text when the message is redacted, and no job and no reconcile runs after it: the
+    tombstone is still the head, so only the candidate query can keep it out (the review of #753, P1-2)."""
+    reader = _reader(owner)
+    word = f"zr{uuid.uuid4().hex[:10]}"
+    gone = db.row(owner, reader, {"body": f"{word} uxxx table", "thread_id": f"t-{word}-a"}, embed_policy="allowed")
+    stays = db.row(owner, reader, {"body": f"{word} uxxx table for the harbour", "thread_id": f"t-{word}-b"},
+                   embed_policy="allowed")
+    anchor = db.row(owner, reader, {"body": f"{word} uxxx", "thread_id": f"t-{word}-c"}, embed_policy="allowed")
+    _project_edges(owner)
+    _drain(owner)
+
+    def ask():
+        found = client.get(f"/v1/mesh/search?q={word}+uxxx+table&k=5&rerank={rerank}", **_bearer(reader["peer_id"]))
+        beside = client.get(f"/v1/mesh/context?key={anchor['key']}&k=5&rerank={rerank}", **_bearer(reader["peer_id"]))
+        assert (found.status_code, beside.status_code) == (200, 200), (found.content[:300], beside.content[:300])
+        return ({h["key"] for h in found.json()["hits"]}, {h["key"] for h in beside.json()["related"]["hits"]})
+
+    hits, related = ask()
+    assert {gone["key"], stays["key"]} <= hits and {gone["key"], stays["key"]} <= related, "control: found before"
+    _redact(owner, reader, gone["key"])
+    assert str(gone["id"]) in search.lexical_index_for(world.space).pos, "control: the word index still holds it"
+    assert str(gone["id"]) in search.index_for(world.space).pos, "control: the vector index still holds it"
+    hits, related = ask()
+    assert gone["key"] not in hits and gone["key"] not in related
+    assert stays["key"] in hits and stays["key"] in related
+    assert str(gone["id"]) in search.lexical_index_for(world.space).pos, "control: no reconcile ran between"
+
+
+def test_a_message_that_only_carries_the_tag_redacted_is_still_found(client, owner, world):
+    """The tag is the writer's to set; the record memory.redact writes is what says a message was withdrawn."""
+    reader = _reader(owner)
+    word = f"zt{uuid.uuid4().hex[:10]}"
+    rid = uuid.uuid4()
+    key = f"msg/{int(time.time() * 1000)}-{rid.hex}"
+    sr.insert(owner, sr.row(reader["peer_id"], reader["owner_id"], db.NS, key, {"body": f"{word} uxxx table"}, rid=rid,
+                            call_id=f"call-{rid}", extra_args={"tags": ["redacted"]}, is_head=True,
+                            author_label=reader["label"], embed_policy="allowed"))
+    with owner.cursor() as cur:
+        cur.execute("SELECT tags FROM shared_memory WHERE id = %s", (rid,))
+        assert cur.fetchone()[0] == ["redacted"], "control: the row carries the tag"
+    _drain(owner)
+    hits = client.get(f"/v1/mesh/search?q={word}", **_bearer(reader["peer_id"])).json()["hits"]
+    assert key in [h["key"] for h in hits]
 
 
 def test_bad_parameters_are_422_and_writes_are_405(client, owner, world):

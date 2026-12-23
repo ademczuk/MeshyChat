@@ -16,6 +16,26 @@ from unittest import mock
 import capture_queue as queue
 
 
+def _wait_for_marker_text(path, child, deadline):
+    """The text a child wrote into a marker file, once it is there in full (issue #735).
+
+    Most markers here only have to EXIST, and `touch()` is enough for them. This one carries the scratch path.
+    `write_text` creates the file before it writes the text, so under load (8 gate workers, 11 Dec 2026) the
+    reader saw it empty: `Path("")` then made `scratch / source.name` the bare relative name, and the test
+    failed with FileNotFoundError 'rollout-fixture.jsonl' in 3 of 6 runs. The writer now renames a finished file
+    into place, and this waits for text as well, so a writer that does not cannot reopen the race.
+    """
+    while time.monotonic() < deadline:
+        if path.exists():
+            text = path.read_text()
+            if text:
+                return text
+        if child.poll() is not None:
+            break
+        time.sleep(0.05)
+    raise AssertionError(f"worker did not reach the frozen-source parser (marker {path} missing or empty)")
+
+
 class CaptureQueueTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -165,7 +185,8 @@ q.scan(sys.argv[1])
 from pathlib import Path
 import capture_queue as q
 def loader(project,seat,out,**kw):
- Path(sys.argv[2]).write_text(kw['codex_dir'])
+ p=Path(sys.argv[2]); part=p.with_name(p.name+'.part')
+ part.write_text(kw['codex_dir']); part.replace(p)
  time.sleep(30)
 q.stage(sys.argv[1],run_loader=loader)
 """
@@ -174,11 +195,8 @@ q.stage(sys.argv[1],run_loader=loader)
                               cwd=Path(queue.__file__).parent, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, **options) as child:
             try:
-                deadline = time.monotonic() + 10
-                while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertTrue(ready.exists(), "worker did not reach the frozen-source parser")
-                scratch = Path(ready.read_text())
+                scratch = Path(_wait_for_marker_text(ready, child, time.monotonic() + 10))
+                self.assertTrue(scratch.is_absolute(), f"the marker held {str(scratch)!r}, not the scratch folder")
                 self.assertEqual((scratch / source.name).read_bytes(), original)
                 if os.name == "nt":
                     # Independently inspect the resulting DACL, including the raw
@@ -213,6 +231,36 @@ ConvertTo-Json -InputObject $rows -Compress -Depth 4"""
         self.assertFalse(queue.status(self.spool)[0]["pending"])
         with closing(queue.database(self.spool)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM scratch").fetchone()[0], 0)
+
+    def test_a_marker_is_read_only_once_its_writer_has_finished(self):
+        """#735, the race itself, made deterministic: the writer creates the marker and writes its text only when
+        told to. Read as soon as it exists, the marker is empty, which is what failed under 8 gate workers; the
+        helper waits for the text. Control: the empty read, so this test reproduces the failure it guards."""
+        marker, go = self.root / "slow-marker", self.root / "go"
+        expected = str(self.root / "scratch-folder")
+        code = """import sys,time
+from pathlib import Path
+f=open(sys.argv[1],'w'); f.flush()
+while not Path(sys.argv[3]).exists(): time.sleep(0.01)
+f.write(sys.argv[2]); f.close()
+time.sleep(30)
+"""
+        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        with subprocess.Popen([getattr(sys, "_base_executable", sys.executable), "-c", code, str(marker), expected,
+                               str(go)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options) as child:
+            try:
+                deadline = time.monotonic() + 10
+                while not marker.exists() and child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists(), "control: the writer created the marker")
+                self.assertEqual(marker.read_text(), "", "control: read as soon as it exists, the marker is empty")
+                self.assertEqual(Path(marker.read_text()) / "rollout-fixture.jsonl", Path("rollout-fixture.jsonl"),
+                                 "control: an empty marker turns the scratch path into the bare relative name")
+                go.touch()
+                self.assertEqual(_wait_for_marker_text(marker, child, time.monotonic() + 10), expected)
+            finally:
+                child.kill()
+                child.wait(timeout=5)
 
     def test_replaced_scratch_identity_is_preserved_for_review(self):
         queue.enqueue(self.spool, self.config)

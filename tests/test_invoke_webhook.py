@@ -851,6 +851,32 @@ def test_w2_a_2xx_records_webhook_fired_and_the_call_stays_queued(
     assert len(rec.of_type(DOORBELL)) == 1
 
 
+def test_an_outcome_is_never_recorded_before_its_claim_when_the_clock_steps_back(
+        wh, signing_key, owner, world, recorders):
+    """claimed_at and finished_at are two reads of the database's wall clock. A gate run on
+    2 Dec 2026 saw that clock step back 111 ms between them, so W2's claimed_at <= finished_at
+    failed. Here the step is made larger and certain: the claim is moved 5 s into the future
+    after it is taken, and the outcome recorded then is still not earlier than the claim.
+    CONTROL: the record lands (the claim still holds the row)."""
+    rec = recorders()
+    verified(wh, owner, world, rec)
+    invoke(world)
+    conn = dbconn.connect()
+    try:
+        claim = wh.claim_attempt(conn, "clock-step")
+        assert claim is not None
+        owner.execute("UPDATE peer_webhook_attempts SET claimed_at = claimed_at + "
+                      "interval '5 seconds' WHERE id = %s", (claim.id,))
+        assert wh.record_attempt(conn, claim, "skipped", error_class="clock_step") is True
+    finally:
+        conn.close()
+    [row] = attempts(owner, world["target"]["peer_id"])
+    assert (row["state"], row["error_class"]) == ("skipped", "clock_step"), row
+    utc = _dt.timezone.utc
+    assert row["claimed_at"].astimezone(utc) <= row["finished_at"].astimezone(utc), row
+    assert rec.of_type(DOORBELL) == []
+
+
 def test_a_failed_ring_is_recorded_fires_nothing_and_is_not_retried(
         wh, signing_key, owner, world, recorders):
     rec = recorders(respond=lambda s: echo(s) if _type(s) == VERIFY else (500, b"no"))
@@ -1232,8 +1258,12 @@ def test_w9_run_call_worker_listens_for_the_doorbell_and_sweeps_every_five_secon
               is not None, "the first pass to verify the registration", 10)
         assert key_path.exists(), "the first start did not create the key"
         invoke(world)
-        waited = _wait(lambda: len(rec.of_type(DOORBELL)) == 1, "the doorbell", 2.0)
-        assert waited < 2.0
+        # 4 s, not 2 (gate fg676b: "timed out after 2.0s waiting for the doorbell" on a loaded gate box). The claim is that a queued
+        # call rings from the LISTEN notification, inside one 5 s sweep; 4 s keeps it inside the sweep. NOT claimed any more: that
+        # this first wait tells the notification from a sweep that happened to land early. The second half of this test pins the
+        # sweep (a lost notification is sent within one sweep); a LISTEN that never rings still fails the wait below.
+        waited = _wait(lambda: len(rec.of_type(DOORBELL)) == 1, "the doorbell", 4.0)
+        assert waited < 4.0
 
         quiet = make_world(owner)
         rec2 = recorders()

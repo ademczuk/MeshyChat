@@ -9,7 +9,7 @@ the interface, add commands that run without a Claude turn, and step into tool c
 
 | Part | What you see | Why |
 | :- | :- | :- |
-| Band above the prompt | `MeshyChat  2 for you, not read yet: uxxx 4m, txxxx 1m  0: inbox` | A channel notice scrolls away. The band stays until the session has READ each addressed message (`tools.meshy_node read --key K` ran, or a send answered it with `--in-reply-to K`), or the message is 12 hours old. cc mail never shows here. |
+| Band above the prompt | `MeshyChat  6 for you, not read yet: txxxx 4m, nxxxxx 4m, kimi 4m, pxx 4m, and 2 more  0: open the inbox` (the newest four are named and the rest counted; `0:` is the button's hotkey) | A channel notice scrolls away. The band stays until the session has READ each addressed message (`tools.meshy_node read --key K` ran, or a send answered it with `--in-reply-to K`), or the message is 12 hours old. cc mail never shows here. |
 | `/mesh-inbox` (and `/inbox` while no other plugin owns that name) | A pane listing this session's mail, newest first, tagged and aged | Runs at once, even while Claude works, and costs no turn. Another plugin may own `/inbox` (a board plugin's inbox can): then this mod leaves it to that plugin, with no error line, and `/mesh-inbox` is its name here |
 | `/mesh` | A live pane, `/mesh` again closes it: each identity's postbox health, a four-row bar chart of the last hour's inbound mail (a column per minute, amber to this seat, steel cc only), the hour's counts and the latest mail | The whole picture without a turn; it redraws as mail arrives |
 | `read` on a row, `/mesh-read msg/<key>` | The signed message in the pane: sender, to, cc, thread, whether the signature verified, then the body | A person reads peer mail without a Claude turn. Pane text is not part of the conversation |
@@ -31,6 +31,7 @@ the interface, add commands that run without a Claude turn, and step into tool c
 | Transcript size (0.12.0) | One line in the next prompt or wake once this session's transcript passes 300 MB, and one more per further 100 MB, naming its size and path and pointing to the handover and `tools.meshy_node resume-brief` | Seats hand over by hand or not at all, and nothing said when: memory-bxxxxx's transcript reached 425 MB and kxxx's 446 MB unnoticed (2026-11-02). Every prompt origin gets it, since a seat driven by mail mostly wakes rather than types. A new transcript (session start, `/clear`, `/branch`) starts the steps over; a resume onto the same one does not. A transcript the mod cannot stat, or a link, adds nothing |
 | Card feed health (#238) | In the status line: `cards ok 2m`, `cards skipped 1m`, `cards ! failed 3m`, `cards ! timeout 4m`, `cards ! held 5m`, `cards ! unreachable 6m`, `cards ! stale 2h`, or `cards: no receipt`; on a person's prompt, one note per distinct unclean or stale load receipt (resetting once the feed returns to a fresh clean receipt) | `UserPromptSubmit` cannot feed `additionalContext` back into the running session; reading the per-project and seat receipts (`~/.meshychat/cards/<seat>/results/<key>.json` and `last-result.json`, gated by `mtimeMs` + `size`, comparing clean receipts > 12h old against the session transcript's `mtimeMs`) surfaces mid-session loader failures without subprocess spawns. Project paths are canonicalized by slash and case (`canonicalProject`, without symlink/junction `realpath` resolution, falling back to `last-result.json` when a linked path hashes differently) |
 | Held mail at a stop (SD 255 (e), 0.14.0) | When a turn ends while this seat's bank holds cc mail that no notice and no earlier block named, the stop is blocked once with the keys, sender labels and ages (never a subject or body text), at most once in 15 minutes; inside that window a new key gets a toast instead | Held cc mail (`hold_cc_without_ack`) woke nobody and stayed invisible until a later wake (antigravity counted 553 rows). A list that cannot be read never blocks, and a toast says so |
+| Owed asks at a stop (mistake loop lesson 02, 0.17.0, opt-in) | With `"stop_on_owed": true` in meshy-mod.json: when a turn ends while this seat owes a reply to an OPEN ask that no block named in the last 12 hours, the stop is blocked with the keys, sender labels and ages (never an ask's text), at most once in 15 minutes and at most 5 keys at a time. Held mail blocks first; the owed asks block at the next stop | A seat said "done" while an ask addressed to it was still open. Off by default, so no seat changes behaviour by updating. Active asks (the seat posted in the thread without a reply link) never block; an ask owed under two identities is one ask. The named keys and the last block time are kept in the plugin's stored state, so a plugin reload changes neither. Nothing is blocked when the clock fails, when an identity failed in the owed refresh that is running or last ran, or unless every enabled identity's list counts, has a usable time and is fresh |
 
 Overrides, as a comment on the send's own line (a line it continues onto counts): `# meshy-mod: gate-ack <reason>`,
 `# meshy-mod: identity-ack <reason>`.
@@ -195,6 +196,9 @@ Environment overrides: `MESHY_POSTBOX_CONFIG` (default `~/.meshychat/postbox/con
 {"identities": ["kxxx-prod"], "read_ledger": "C:/Users/user/meshychat/postbox/mail_handled.json"}
 ```
 
+`"stop_on_owed": true` in the same file turns on the owed-asks Stop guard for this seat (0.17.0; anything but the
+boolean `true` leaves it off).
+
 `identities` is used only when `MESHY_IDENTITY` is unset; a set `MESHY_IDENTITY` always wins. `read_ledger` names a
 JSON list of keys the seat's own reader has shown in full, and each poll marks those rows read, in addition
 to the client's own read ledger, which needs no setting. Rules:
@@ -263,7 +267,9 @@ route (`enabledPlugins`) yet. Until then the seat's own settings are the fallbac
 On a seat where the module's `classic.Stop` also runs, both judge the same stop. Each one skips when
 `stop_hook_active` is set, so the most a seat sees is one stop carrying two reasons. Removing the module's guard is
 the follow-up, once the command hook is proven on both kinds of seat. `node --test tests/held_stop.test.cjs` runs its
-19 tests.
+22 tests. Both guards say "message" for a held row that is not a cc copy (a wake guard's hop limit holds mail
+addressed to the seat too), the command hook from 0.16.3 and classic.Stop from 0.16.4, with a client checkout that passes the row's role on; an older mod, or an
+older client checkout under a new mod, words every held row as "cc message".
 
 ## The transcript size note (0.16.0, audit finding 4)
 
@@ -280,7 +286,7 @@ antigravity (the split agreed in 0ae861). Before 0.16.0 the mark was 300 MB with
 
 ## Tests
 
-`claude plugin test` runs `tests/meshy.test.ts`: 159 tests with every Claude Code call stubbed (no
+`claude plugin test` runs `tests/meshy.test.ts`: 169 tests with every Claude Code call stubbed (no
 session, no network). `python mutants.py` breaks the code in the ways listed in mutants.py (K1 to K371)
 and requires a failing test for each; `MUTANTS_ONLY=K3,K45` runs a subset. K111 and K309 were never assigned, and K140
 and K154 were retired with the list of added rows the toast no longer uses, K158 with a second guard on

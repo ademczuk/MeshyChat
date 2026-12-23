@@ -81,6 +81,9 @@ NOT_PROJECTIONS = {
                                          "derived from nothing",
     "background_job_leases": "the job runner's own lease row (sql_meshychat/002); no RLS, "
                              "written by the runner, derived from nothing",
+    "safe_search_audit": "a PRIMARY record of safe-search requests (sql_meshychat/064, divergence 114): the request "
+                         "is the thing it records, so the request path is its writer; it holds keys and an HMAC, "
+                         "never text, and derives from nothing re-buildable",
     "mesh_route_usage": "a PRIMARY record of requests (sql_meshychat/005): the request "
                         "is the thing it counts, so the request path is its writer",
     "mesh_summary_requests": "a PRIMARY record of summary requests (sql_meshychat/017, "

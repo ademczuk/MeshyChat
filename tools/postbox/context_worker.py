@@ -50,6 +50,21 @@ HELD_REPORT_AGE_S = 3600
 DEFAULT_IDLE_SLEEP_S = 5.0
 DEFAULT_DRAINED_BACKOFF_S = 60.0
 DEFAULT_CHILD_TIMEOUT_S = 180.0
+# A seat whose pass spent its whole cap still has a backlog. Each pass costs a child start plus a wait for every other
+# identity's pass in the same serial round, so a backlog sent a few records per pass moves at the round's pace, not the
+# seat's (codex-bxxxxx-cli on HQB, 12 Dec 2026: bursts of 16 records, then about 120 s for the rest of the round, about
+# 0.11 records/s against its 0.25 seat rate, 6 h behind). Its next pass gets a cap sized from this pass's own measured
+# time per unit to fill about BACKLOG_SLICE_S (at most half the child timeout), growing at most BACKLOG_GROWTH times a
+# pass and never past BACKLOG_MAX_CAP. The seat pace (seat_next_mono) still holds its average to the seat rate, so the
+# slice changes how often the round's cost is paid, not how fast the seat writes. Any pass that is not a clean,
+# cap-spent one returns the seat to its configured cap. Only the existing --max-batches flag is used, so an upload child
+# of any age accepts it.
+BACKLOG_SLICE_S = 90.0
+BACKLOG_GROWTH = 4
+# Each send costs two calls (memory.write and the signed read-back) from the seat's 120-call per-peer bucket, which its
+# mail shares. 48 units is at most 96 calls a pass, so a slice cannot empty the bucket even on a server fast enough to
+# fit more into 90 s (oxxxxxx, the GitHub Codex P2 on #742). HQB's 12 Dec pace fit 37.
+BACKLOG_MAX_CAP = 48
 REPARSE_POINT_ATTR = 0x400
 MAX_LEDGER_BYTES = 16 * 1048576
 MAX_STATE_BYTES = 1048576
@@ -60,7 +75,11 @@ CMDLINE_BUDGET_CHARS = 30000
 UPLOAD_SOURCES_FILE = "upload-sources.json"
 # context.discover (goal 27 Oct, item 1): a seat's new session files are found and enrolled on their own, since every
 # new Claude or Codex session writes a NEW transcript file and a fixed pins list stops at the next session.
-DISCOVER_MAX_PER_ROUND = 8          # new enrollments per identity per discovery, oldest first: a backlog never stalls
+DISCOVER_MAX_PER_ROUND = 8          # new enrollments per identity per discovery: a backlog never stalls (see below)
+# Candidates written within this many hours go first, newest first; the rest follow oldest first. With a long max_age_h
+# (a backfill) and oldest-first alone, a live session file, whose mtime is always the newest, waited behind the whole
+# backlog: oxxxxxx on 11 Dec 2026 had a 66 MB main session in no ledger while 8 old subagent files a walk arrived.
+DISCOVER_LIVE_FIRST_H = 6.0
 DISCOVER_INTERVAL_S = 300.0         # an identity's roots are walked at most this often
 DISCOVER_DEFAULT_MAX_AGE_H = 48.0   # only files written this recently are candidates
 DISCOVER_MAX_ENTRIES = 200_000      # directory entries one root's walk may visit
@@ -70,6 +89,18 @@ DISCOVER_MAX_ENTRIES = 200_000      # directory entries one root's walk may visi
 # first one lands varies by box: within 26 KB in every HQB channel session measured on 2 Nov, at byte 498,395 on HQD
 # (kxxx's 218956a8), behind SessionStart hook output and attachments. 1 MiB covers both with room.
 SEAT_MARKER_PREFIX_BYTES = 1024 * 1024
+# The line that limit cuts is read on to its newline, up to this much more. Half a record does not parse, and the fork
+# rule counts a "channel_open" it could not read as another seat's marker: on 15 Dec 2026 memory-bxxxxx's forked session
+# was refused because the limit fell inside a long record quoting that word (0c46f5). A longer line stays cut.
+SEAT_MARKER_LINE_REST_BYTES = 8 * 1024 * 1024
+# How far the seat marker is looked for (#729). When the prefix above is full and holds no channel_open of this seat,
+# the file is read on, line by line, up to this many bytes from its start, and the search stops at the first match, so
+# a file that qualifies in its prefix costs what it did before. On 10 Dec 2026 HQB's memory-bxxxxx session 564cf499
+# opened its first bxxxxx-prod channel at 1.065 MB, behind a channel_open of another identity ("bxxxxx"), and was never
+# enrolled for four days. The fork rule still reads the prefix alone.
+SEAT_MARKER_REACH_BYTES = 8 * 1024 * 1024
+# Refused forks of a seat's own sessions named in context_discover_problems at most, per round.
+FORK_PROBLEMS_MAX = 10
 _MARKER_WALK_DEPTH = 6
 # Optional Codex session ownership check: one complete JSONL header, including its newline.
 SESSION_META_MAX_LINE_BYTES = 256 * 1024
@@ -104,7 +135,11 @@ _CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 # meshy_channel.py pushes `<channel source="plugin:meshy:meshy" kind="channel_open" identity="<name>" ...>` as the
 # content of a Claude "user" record; attribute order is the client's, so attributes are read by name.
 _CHANNEL_TAG_RE = re.compile(r"<channel\b([^>]*)>")
-_TAG_ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="([^"]*)"')
+#: An attribute name starts only where no name character precedes it: without the look-behind, a long run of name
+#: characters with no '=' is rescanned from every position, quadratic in the tag (Codex on #740: 32 KiB took 11 s).
+_TAG_ATTR_RE = re.compile(r'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)="([^"]*)"')
+#: A real channel tag is a few hundred characters; attributes past this many are not read.
+_TAG_ATTR_SCAN_MAX = 4096
 
 
 def _utc_now() -> str:
@@ -541,34 +576,172 @@ def _marker_texts(rec) -> list[str]:
     return list(_strings(rec, _MARKER_WALK_DEPTH))
 
 
-def seat_marker_in_prefix(path: str, names, *, limit: int = SEAT_MARKER_PREFIX_BYTES) -> bool:
+def seat_marker_in_prefix(path: str, names, *, limit: int = SEAT_MARKER_PREFIX_BYTES,
+                          reach: int = SEAT_MARKER_REACH_BYTES) -> bool:
     """True when the first `limit` bytes of the Claude transcript at `path` hold a record with a string that opens with
-    a meshy `channel_open` tag naming one of `names` (identity names); _marker_texts says which strings count. At most `limit` bytes are read; a line the limit
-    cuts, or one still being written, fails to parse and is skipped, so a young file simply qualifies a round later.
+    a meshy `channel_open` tag naming one of `names` (identity names); _marker_texts says which strings count. _read_prefix
+    says how much is read; a line still being written fails to parse and is skipped, so a young file simply qualifies a round later.
     An empty `names` matches nothing. This attributes a file in a shared root; enroll_file still enforces ownership."""
     if not names:
         return False
-    try:
-        with open(path, "rb") as f:
-            data = f.read(limit)
-    except OSError:
+    names = frozenset(names)            # a one-shot iterable would be consumed by the first `in` (Codex on #740 r3)
+    data = _read_prefix(path, limit)
+    if data is None:
         return False
+    if any(i in names for i in _channel_open_identity_iter(data)):
+        return True
+    return len(data) >= limit and _marker_further_on(path, names, len(data), reach)
+
+
+def _marker_further_on(path: str, names, start: int, reach: int = SEAT_MARKER_REACH_BYTES) -> bool:
+    """True when a line of the regular file at `path` between byte `start` and byte `reach` holds a meshy channel_open
+    naming one of `names` (#729). Read line by line from `start` and stopped at the first match; a line the reach cuts,
+    or one still being written, fails to parse and is skipped. Nothing is opened when `names` is empty, `reach` is 0 or
+    less, or `start` is already at or past it. Opened as _read_prefix opens."""
+    if not names or start >= reach:                 # start is never negative, so a reach of 0 or less stops here
+        return False
+    try:
+        handle, _st = postbox_os.open_regular_read(path)
+        with os.fdopen(handle, "rb") as f:
+            f.seek(start)
+            read = start
+            while read < reach:
+                raw = f.readline(reach - read)
+                if not raw:
+                    break
+                read += len(raw)
+                if b"channel_open" in raw and any(i in names for i in _channel_open_identity_iter(raw)):
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _read_prefix(path: str, limit: int = SEAT_MARKER_PREFIX_BYTES) -> bytes | None:
+    """The first `limit` bytes of the regular file at `path`, and the rest of the line the limit cuts (at most
+    SEAT_MARKER_LINE_REST_BYTES more), or None. Opened through postbox_os.open_regular_read
+    (O_NOFOLLOW and O_NONBLOCK where the platform has them, then fstat): a symlink, FIFO or other non-regular file swapped
+    in after the walk's lstat is refused, never followed and never waited on (Codex on #740). A `limit` of 0 or less
+    reads nothing and opens nothing: b"" (review of #756; read(0) then took the whole first line as the cut one)."""
+    if limit <= 0:
+        return b""
+    try:
+        fd, _info = postbox_os.open_regular_read(path)
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(limit)
+            if len(data) == limit and not data.endswith(b"\n"):
+                data += f.readline(SEAT_MARKER_LINE_REST_BYTES)
+    except (OSError, ValueError):
+        return None
+    return data
+
+
+def _records(data: bytes, needle: bytes, *, unread=None):
+    """The JSON records of a prefix whose line holds `needle`. A line cut short, malformed JSON and nesting too deep
+    for the parser are never raised (a RecursionError would abort the seat's whole discovery pass): they are skipped, or
+    yield `unread` in their place when the caller gives one."""
     for raw in data.split(b"\n"):
-        if b"channel_open" not in raw:
+        if needle not in raw:
             continue
         try:
             rec = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
+            if unread is not None:
+                yield unread
+            continue
+        yield rec
+
+
+#: Yielded by _channel_open_identity_iter in place of an identity it could not read for certain: a record holding
+#: "channel_open" that did not parse, a channel tag with no closing '>', one longer than _TAG_ATTR_SCAN_MAX, one with text
+#: that is not a complete name="value" attribute (a quote never closed), or a meshy channel_open with no identity. It
+#: is never in any seat's names, so the marker check is unchanged; the fork branch treats it as another seat's marker
+#: and fails closed (oxxxxxx: only a prefix whose every channel_open was read completely may pass as markerless).
+UNREAD_IDENTITY = object()
+
+
+def channel_open_identities(data: bytes) -> frozenset:
+    """Every identity a meshy `channel_open` record in `data` names; _marker_texts says which strings count."""
+    return frozenset(i for i in _channel_open_identity_iter(data) if i is not UNREAD_IDENTITY)
+
+
+def _channel_open_identity_iter(data: bytes):
+    """The identities meshy `channel_open` records in `data` name, in file order, so a caller can stop at the first
+    that settles its question instead of parsing the rest of the prefix; UNREAD_IDENTITY for each one it could not read
+    for certain (channel_open_identities leaves those out)."""
+    for rec in _records(data, b"channel_open", unread=UNREAD_IDENTITY):
+        if rec is UNREAD_IDENTITY:
+            yield UNREAD_IDENTITY
             continue
         for text in _marker_texts(rec):
-            m = _CHANNEL_TAG_RE.match(text.lstrip())
-            if m is None:
+            text = text.lstrip()
+            if not text.startswith("<channel"):
                 continue
-            attrs = dict(_TAG_ATTR_RE.findall(m.group(1)))
-            if (attrs.get("kind") == "channel_open" and "meshy" in attrs.get("source", "")
-                    and attrs.get("identity") in names):
-                return True
-    return False
+            m = _CHANNEL_TAG_RE.match(text)
+            if m is None or len(m.group(1)) > _TAG_ATTR_SCAN_MAX:
+                yield UNREAD_IDENTITY
+                continue
+            body = m.group(1)
+            if _TAG_ATTR_RE.sub("", body).strip() not in ("", "/"):
+                yield UNREAD_IDENTITY       # something in the tag is not a complete attribute: kind or identity may hide
+                continue
+            attrs = dict(_TAG_ATTR_RE.findall(body))
+            if attrs.get("kind") == "channel_open" and "meshy" in attrs.get("source", ""):
+                yield attrs["identity"] if isinstance(attrs.get("identity"), str) else UNREAD_IDENTITY
+
+
+#: A forked Claude session (11 Dec 2026). A fork at a compact, or the "fork" of a resumed session, writes a NEW transcript
+#: file whose first records carry a top-level "forkedFrom": {"sessionId": <the session it came from>, "messageUuid": ...}
+#: (from the compact_boundary record on, on every carried-over record; memory-bxxxxx, read on HQB). The new file
+#: holds no channel_open in its prefix: the channel opened in the PARENT session. Under seat_marker it was therefore never
+#: discovered, and on 11 Dec memory-bxxxxx's live session went 10 h without an upload until a hand pin and a restart.
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def forked_from_in_prefix(path: str, *, limit: int = SEAT_MARKER_PREFIX_BYTES) -> str | None:
+    """The session id a Claude transcript was forked from, lower case, or None: the first record in the first `limit`
+    bytes whose TOP-LEVEL "forkedFrom" is an object with a UUID-shaped "sessionId". Only the record's own key counts,
+    never text inside a message (a prompt can quote anything). _read_prefix says how much is read, as for the marker."""
+    data = _read_prefix(path, limit)
+    return None if data is None else forked_from(data)
+
+
+def forked_from(data: bytes) -> str | None:
+    """forked_from_in_prefix for a prefix already read."""
+    for rec in _records(data, b"forkedFrom"):
+        ff = rec.get("forkedFrom") if isinstance(rec, dict) else None
+        sid = ff.get("sessionId") if isinstance(ff, dict) else None
+        if isinstance(sid, str) and _UUID_RE.fullmatch(sid.lower()):
+            return sid.lower()
+    return None
+
+
+def _inodes_of_other_seats(box_enrolled_inodes, seat) -> frozenset:
+    """(dev, ino) keys of `box_enrolled_inodes` held by a seat other than `seat`; an antigravity pair entry holds
+    (seat, path)."""
+    out = set()
+    for key, holder in (box_enrolled_inodes or {}).items():
+        owner = holder[0] if isinstance(holder, tuple) and holder else holder
+        if (isinstance(key, tuple) and len(key) == 2 and all(type(k) is int for k in key)
+                and isinstance(owner, str) and owner != seat):
+            out.add(key)
+    return frozenset(out)
+
+
+def _folder_key(path: str) -> str:
+    """The folder a file sits in, compared case- and separator-insensitively where the platform is."""
+    return os.path.normcase(os.path.dirname(os.path.abspath(path)))
+
+
+def enrolled_session_dirs(files: dict) -> dict:
+    """Session id -> the folders (_folder_key) of a seat's enrolled Claude transcripts named <session id>.jsonl."""
+    out: dict = {}
+    for entry in (files or {}).values():
+        path = str((entry or {}).get("path", ""))
+        stem = os.path.splitext(os.path.basename(path))[0].lower()
+        if path and _UUID_RE.fullmatch(stem):
+            out.setdefault(stem, set()).add(_folder_key(path))
+    return {sid: frozenset(dirs) for sid, dirs in out.items()}
 
 
 def _spec_marker_names(spec: dict, seat_names):
@@ -856,8 +1029,10 @@ def make_antigravity_upgrade_check(discover_specs, *, pins=None, require_session
 
 
 def discover_candidates(specs, *, known: set, known_inodes: set, now_s: float, seat_names=None,
-                        seen: dict | None = None, problems: list | None = None) -> list[str]:
-    """Transcript files under `context.discover` roots that are not yet enrolled, oldest mtime first.
+                        seen: dict | None = None, problems: list | None = None,
+                        fork_parents: dict | None = None, foreign_inodes=None) -> list[str]:
+    """Transcript files under `context.discover` roots that are not yet enrolled: those written within
+    DISCOVER_LIVE_FIRST_H newest first (a live session joins at the next walk), then the rest oldest mtime first.
 
     Each spec is {"root": dir, "pattern": "*.jsonl", "recursive": bool, "max_age_h": number, "exclude_globs": [..],
     "seat_marker": true | [identity names], "session_meta": {"originator": string, "cwd_prefix": path}}.
@@ -869,12 +1044,19 @@ def discover_candidates(specs, *, known: set, known_inodes: set, now_s: float, s
     (os.path.normcase) and files whose (dev, ino) is in `known_inodes` are left out before any cap, so a renamed file is
     never enrolled twice and a backlog converges oldest first. Links and reparse points are skipped here and refused
     again by enroll_file, which keeps every other check (allowed_roots, (dev, ino) identity, one seat per inode). Only a
-    content-filter spec reads file contents, after every non-content check. seat_marker_in_prefix reads at most
-    SEAT_MARKER_PREFIX_BYTES; a true seat_marker means the names in `seat_names`, and an invalid one skips the spec.
+    content-filter spec reads file contents, after every non-content check. _read_prefix reads at most
+    SEAT_MARKER_PREFIX_BYTES and the rest of the line that limit cuts; a true seat_marker means the names in `seat_names`, and an invalid one skips the spec.
     session_meta reads at most SESSION_META_MAX_LINE_BYTES of the first line, requiring a complete newline. Given
     `seen`, the walk also records there, by spec index, every matching file in the age window that is not known by path
-    (mtime, dev, ino, path), before the inode and marker checks, so discover_stall needs no second walk (kxxx on #486)."""
+    (mtime, dev, ino, path), before the inode and marker checks, so discover_stall needs no second walk (kxxx on #486).
+    A file without the seat marker still qualifies under seat_marker when it was forked from a session in
+    `fork_parents` (this seat's own enrolled sessions, each mapped to the folders its files sit in) and sits in one of
+    those folders, its prefix names no identity at all in a channel_open, and its
+    (dev, ino) is not in `foreign_inodes` (held by another seat on this box): the channel opened in the parent.
+    Such a fork refused for one of the last two reasons is named in `problems` with its path (FORK_PROBLEMS_MAX a call):
+    it may be this seat's live session, and until 16 Dec 2026 nothing said that it was left out."""
     found = []
+    refused_forks = 0
     for index, spec in enumerate(specs or ()):
         spec_problems = _discover_spec_problems(index, spec)
         if spec_problems:
@@ -914,15 +1096,49 @@ def discover_candidates(specs, *, known: set, known_inodes: set, now_s: float, s
                 seen.setdefault(index, []).append((st.st_mtime, int(st.st_dev), int(st.st_ino), path))
             if (int(st.st_dev), int(st.st_ino)) in known_inodes:
                 continue
-            if marker_names is not None and not seat_marker_in_prefix(path, marker_names):
-                continue
+            if marker_names is not None:
+                prefix = _read_prefix(path)
+                own = foreign = unread = False
+                for ident in (_channel_open_identity_iter(prefix) if prefix is not None else ()):
+                    if ident in marker_names:
+                        own = True
+                        break           # settled: this seat's marker (the old reader returned here too)
+                    foreign = True      # another seat's identity, or one not read for certain (UNREAD_IDENTITY)
+                    unread = unread or ident is UNREAD_IDENTITY
+                if (not own and prefix is not None and len(prefix) >= SEAT_MARKER_PREFIX_BYTES
+                        and _marker_further_on(path, marker_names, len(prefix))):
+                    own = True          # this seat's marker past the prefix (#729): enrolled as by the marker
+                if not own:
+                    # No marker of this seat. A fork of one of this seat's own sessions qualifies only with a seat proof
+                    # of its own (Codex on #740, P1): no channel_open in its prefix names ANY identity (one naming
+                    # another seat's identity refuses it; one naming this seat's would have passed the marker), and no
+                    # other seat holds its inode. A parent id in this seat's ledger alone proves only that the PARENT
+                    # was ours. The real fork on HQB carries no channel_open at all (memory-bxxxxx). A markerless
+                    # fork carries no identity of its own, so the one local attribution left is WHERE it lives: it
+                    # must sit in the same folder as its enrolled parent, as Claude writes a fork beside its parent
+                    # (oxxxxxx; the real pair checked by memory-bxxxxx). Residual: two seats sharing one
+                    # project folder that fork the same parent cannot be told apart.
+                    if (prefix is None or not fork_parents
+                            or _folder_key(path) not in fork_parents.get(forked_from(prefix), ())):
+                        continue
+                    held = (int(st.st_dev), int(st.st_ino)) in (foreign_inodes or ())
+                    if foreign or held:
+                        refused_forks += 1
+                        if problems is not None and refused_forks <= FORK_PROBLEMS_MAX:
+                            problems.append({"spec_index": index, "key": "seat_marker", "path": path,
+                                             "code": "fork_held_by_another_seat" if held else
+                                             "fork_with_unread_channel_open" if unread else
+                                             "fork_names_another_identity"})
+                        continue
             if "session_meta" in spec and not session_meta_matches(path, spec["session_meta"]):
                 continue
             if ag_filter is not None and not antigravity_session_matches(path, ag_filter):
                 continue
             found.append((st.st_mtime, path))
-    found.sort()
-    return [path for _mtime, path in found]
+    live_s = DISCOVER_LIVE_FIRST_H * 3600.0
+    live = sorted((item for item in found if now_s - item[0] < live_s), reverse=True)
+    backlog = sorted(item for item in found if now_s - item[0] >= live_s)
+    return [path for _mtime, path in live + backlog]
 
 
 def discover_stall(specs, seen: dict, *, enrolled_paths, known: set, known_inodes: set, now_s: float,
@@ -1040,11 +1256,54 @@ def verified_enrolled_sources(
     dialect: str,
     allowed_roots,
     box_enrolled_inodes: dict | None = None,
+    set_aside: list | None = None,
+    activity: dict | None = None,
+    now_s: float | None = None,
+) -> tuple[list[str], str | None]:
+    """_verified_sources with the live-file stops of this ledger read first and written back when they changed.
+
+    With `set_aside` (the passes and the start-up check), a stop is written when a live file's replacement stops the
+    seat, and it holds on every later call, after a restart too, while the ledger still names the identity it was
+    written against. It is lifted when the enrolled file stands at its path again, when nothing stands there any more
+    (the replacement was moved away, for instance to a name of its own that discovery then enrolls), or when the
+    ledger names another identity. Without `set_aside` nothing is read or written: such a caller stops on any change."""
+    stops = read_replacement_stops(ledger_path) if set_aside is not None else None
+    before = None if stops is None else {k: dict(v) for k, v in stops.items()}
+    result = _verified_sources(ledger_path, seat=seat, dialect=dialect, allowed_roots=allowed_roots,
+                               box_enrolled_inodes=box_enrolled_inodes, set_aside=set_aside, activity=activity,
+                               now_s=now_s, stops=stops)
+    if stops is not None and stops != before:
+        _write_replacement_stops(ledger_path, stops)
+    return result
+
+
+def _verified_sources(
+    ledger_path: str,
+    *,
+    seat: str,
+    dialect: str,
+    allowed_roots,
+    box_enrolled_inodes: dict | None = None,
+    set_aside: list | None = None,
+    activity: dict | None = None,
+    now_s: float | None = None,
+    stops: dict | None = None,
 ) -> tuple[list[str], str | None]:
     """Return enrolled file paths for `(seat, dialect)` whose `(dev, ino)` and root safety still match.
 
     A file that no longer exists under a live root is left out, not refused (`_gone_under_a_live_root`). A file
-    that exists with another identity is still `file_identity_changed`."""
+    that exists with another identity is `file_identity_changed`: the whole call fails, unless the caller passes a
+    `set_aside` list and the file is QUIET. Then that one file is left out and named there ({"path", "reason"}), and
+    the rest is returned: on 11 Dec 2026 one old rollout, rewritten by a client that reopened its thread, stopped every
+    upload of a Codex seat for hours. The changed file itself is never uploaded either way.
+
+    Still a failed call, with `set_aside` too (Codex on #736): a replacement whose inode another seat holds
+    (`duplicate_inode_across_seats`, checked before anything else); and a file that is NOT quiet, which is the seat's
+    live file: one this caller saw grow within DISCOVER_LIVE_FIRST_H while its identity still matched, or a
+    replacement that differs in any way (device, inode, size) from what stood there at the call before. `activity` (a
+    dict the caller keeps between passes) holds those observations; without it there are none, and only the cross-seat
+    check applies."""
+    now_s = time.time() if now_s is None else now_s
     _refresh_ag_pair_inodes(box_enrolled_inodes)
     ledger = read_ledger(ledger_path)
     files = ledger["files"]
@@ -1068,6 +1327,8 @@ def verified_enrolled_sources(
             ):
                 continue
         if _gone_under_a_live_root(path, allowed_roots):
+            if stops is not None:
+                stops.pop(norm_key, None)                  # nothing stands at the path any more: the stop is lifted
             continue
         ok_root, _ = _within_allowed_roots(path, allowed_roots)
         if not ok_root:
@@ -1075,9 +1336,28 @@ def verified_enrolled_sources(
         ident_tuple, _ = _file_stat_identity(path)
         if ident_tuple is None:
             return [], "file_identity_changed"
-        dev, ino, _ = ident_tuple
-        if dev != entry.get("dev") or ino != entry.get("ino"):
+        dev, ino, size = ident_tuple
+        changed = (dev, ino) != (entry.get("dev"), entry.get("ino"))
+        held = None if stops is None else stops.get(norm_key)
+        if held is not None and (not changed or held.get("enrolled") != [entry.get("dev"), entry.get("ino")]):
+            stops.pop(norm_key)                            # the enrolled file is back, or the ledger moved on: lifted
+            held = None
+        if changed and set_aside is not None and box_enrolled_inodes is not None:
+            holder = box_enrolled_inodes.get((dev, ino))
+            if holder is not None and holder != seat:      # the replacement is another seat's file: stop, as before
+                return [], "duplicate_inode_across_seats"
+        if changed and held is not None:                   # a live file's replacement stopped the seat before: it holds
             return [], "file_identity_changed"
+        if changed and set_aside is not None and _replacement_is_quiet(activity, path, ident_tuple, now_s):
+            set_aside.append({"path": path, "reason": "file_identity_changed"})
+            continue
+        if dev != entry.get("dev") or ino != entry.get("ino"):
+            if stops is not None:                          # the seat's live file was replaced: written down, so it holds
+                stops[norm_key] = {"path": path, "enrolled": [entry.get("dev"), entry.get("ino")],
+                                   "replacement": [dev, ino, size],
+                                   "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_s))}
+            return [], "file_identity_changed"
+        _note_growth(activity, path, size, now_s)
         if box_enrolled_inodes is not None:
             holder = box_enrolled_inodes.get((dev, ino))
             if holder is not None and holder != seat:
@@ -1085,6 +1365,89 @@ def verified_enrolled_sources(
             box_enrolled_inodes[(dev, ino)] = seat
         out.append(path)
     return out, None
+
+
+#: Live-file stops, written down (#736's restart gap, found by two readers on 17 Dec 2026). A replacement of a file this
+#: worker saw grow stops the seat, but what made the file live was held in memory only: after a restart the still
+#: replacement was first seen, taken for quiet and set aside, and the seat reported ok without its current work. The
+#: stop is kept beside the ledger and read on every check (verified_enrolled_sources).
+REPLACEMENT_STOPS = "replacement_stops.json"
+
+
+def _stops_path(ledger_path: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(ledger_path)), REPLACEMENT_STOPS)
+
+
+def read_replacement_stops(ledger_path: str) -> dict:
+    """{normcase(path): record} of the live-file stops written beside this ledger; {} when there are none. A file that
+    cannot be read is a LedgerError, so the seat stops: a stop nobody can read must not turn into no stop."""
+    path = _stops_path(ledger_path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise LedgerError("replacement stops unreadable: %s (%s)" % (path, exc)) from exc
+    stops = data.get("stops") if isinstance(data, dict) else None
+    if not isinstance(stops, dict) or not all(isinstance(v, dict) for v in stops.values()):
+        raise LedgerError("replacement stops malformed: %s" % path)
+    for rec in stops.values():
+        # A record without the identity it was written against would read as "the ledger moved on" and be dropped,
+        # which reopens the gap (Codex on #764): every record names it, as two whole numbers, and its path.
+        enrolled = rec.get("enrolled")
+        if (not isinstance(rec.get("path"), str) or not isinstance(enrolled, list) or len(enrolled) != 2
+                or not all(type(v) is int for v in enrolled)):
+            raise LedgerError("replacement stop record incomplete: %s" % path)
+    return stops
+
+
+def _write_replacement_stops(ledger_path: str, stops: dict) -> None:
+    """Whole file, written to a temporary name and renamed; removed when no stop is left."""
+    path = _stops_path(ledger_path)
+    if not stops:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"stops": stops}, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as exc:
+        # A stop that cannot be written is a ledger fault, so the seat stops (Codex on #764). As a bare OSError it left
+        # the pass before the conflict was handled; the worker retried, and the next pass took the replacement for quiet.
+        raise LedgerError("replacement stops unwritable: %s (%s)" % (path, exc)) from exc
+
+
+def _note_growth(activity: dict | None, path: str, size: int, now_s: float) -> None:
+    """Record, for a file whose identity matches, when this caller last saw it grow (verified_enrolled_sources)."""
+    if activity is None:
+        return
+    rec = activity.setdefault(os.path.normcase(path), {"size": size, "grew_at": None})
+    if rec["size"] is not None and size > rec["size"]:  # None: only a replacement was seen so far, no growth yet
+        rec["grew_at"] = now_s
+    rec["size"] = size
+    rec.pop("replacement", None)                       # the original identity is back: forget the replacement
+
+
+def _replacement_is_quiet(activity: dict | None, path: str, sample: tuple, now_s: float) -> bool:
+    """False when the file standing at an enrolled path under another identity is the seat's LIVE file: the original
+    grew within DISCOVER_LIVE_FIRST_H while its identity matched, or `sample` (device, inode, size) is not exactly the
+    sample of the call before. Any difference means that someone writes there: it grew, it shrank, or it was saved whole
+    as a new file. Every call stores its own sample, so each is compared with the one right before it, never with the
+    first. Setting a live file aside would drop the seat's current work while it still reports ok (Codex on #736)."""
+    if activity is None:
+        return True
+    rec = activity.setdefault(os.path.normcase(path), {"size": None, "grew_at": None})
+    before, rec["replacement"] = rec.get("replacement"), sample
+    if rec.get("grew_at") is not None and now_s - rec["grew_at"] < DISCOVER_LIVE_FIRST_H * 3600.0:
+        return False
+    return before is None or before == sample
 
 
 def check_interpreter_match(ident: dict, postbox_python: str | None = None,
@@ -1271,6 +1634,18 @@ def writes_in_payload(payload: dict | None) -> int:
     return total
 
 
+def backlog_slice_cap(units_spent, elapsed_s: float, cap, base_cap, more_work: bool,
+                      child_timeout_s: float = DEFAULT_CHILD_TIMEOUT_S):
+    """The next pass's cap for a seat whose clean pass spent its whole cap (units_spent at least cap, counting the budget
+    units the child reported in visited[].batches), else None: back to the configured cap. See BACKLOG_SLICE_S."""
+    if (not more_work or type(cap) is not int or type(base_cap) is not int or type(units_spent) is not int
+            or cap < 1 or units_spent < cap or not elapsed_s > 0.0):
+        return None
+    slice_s = min(BACKLOG_SLICE_S, float(child_timeout_s) / 2.0)
+    fit = int(slice_s * units_spent / elapsed_s)
+    return max(base_cap, min(fit, cap * BACKLOG_GROWTH, BACKLOG_MAX_CAP))
+
+
 def pace_sleep_s(writes_done: int, elapsed_s: float, rate_per_s: float) -> float:
     """Seconds to sleep after a pass so effective write rate stays at or below `rate_per_s`."""
     if writes_done <= 0 or rate_per_s <= 0.0:
@@ -1305,6 +1680,131 @@ def sanitize_f3_deferred(raw) -> dict | None:
         return None
     uniq = sorted({(e["src"] or "", e["gen"]) for e in out})
     return {"count": len(out), "sources": [{"src": s or None, "gen": g} for s, g in uniq][:8]}
+
+
+SECRET_HOLDS_FILE = "secret-holds.json"         # context_upload.SECRET_HOLDS, in the seat's store folder
+SECRET_ALERT_THREAD = "context-secret-hold"
+SECRET_ALERT_TIMEOUT_S = 60.0
+_SECRET_CLASS_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
+def sanitize_secret_holds(raw) -> list[dict] | None:
+    """The uploader's `secret_holds` with nothing but fixed shapes kept: an opaque src, numbers, an E_ code and
+    detector class names. Transcript text or a path can never pass (each field is matched whole or dropped)."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for entry in raw[:64]:
+        if not isinstance(entry, dict):
+            continue
+        src, code, classes = entry.get("src"), entry.get("code"), entry.get("classes")
+        out.append({
+            "src": src if isinstance(src, str) and _HEX32_RE.fullmatch(src) else None,
+            "gen": _clean_int_or_none(entry.get("gen")),
+            "batch": _clean_int_or_none(entry.get("batch")),
+            "code": code if isinstance(code, str) and _CODE_RE.fullmatch(code) else "UNKNOWN_CODE",
+            "classes": sorted({c for c in classes if isinstance(c, str) and _SECRET_CLASS_RE.fullmatch(c)})[:16]
+            if isinstance(classes, list) else [],
+            "items": _clean_int_or_none(entry.get("items")) or 0,
+            "new": entry.get("new") is True,
+        })
+    return out or None
+
+
+def secret_alert_text(name: str, hold: dict) -> str:
+    """One held batch as an alert: the seat, the opaque session id, the batch, the code, the classes, the count."""
+    if hold["code"] == "E_CONTEXT_SECRET":
+        how = ("It goes on only after an omit entry for this batch AND a screen that then runs on it; there is no send "
+               "as written.")
+    elif hold["code"] == "E_CONTEXT_SCREEN_UNAVAILABLE":
+        how = ("The screen could not run. It goes on only after the screen has run on it successfully; an omit entry "
+               "does not lift this.")
+    elif hold["code"] == "E_CONTEXT_SECRET_FROZEN":
+        how = ("A record frozen before this policy was on holds credential-shaped text: it is never sent, and no omit "
+               "entry releases a frozen record. Nothing releases this: this session's upload stays held from here.")
+    elif hold["code"] == "E_CONTEXT_TEXT_ONLY_SOURCE":
+        how = ("This session was enrolled without tool output and the seat now runs with it: read on, it would stay "
+               "text-only, and a key in its tool output would hold nothing. Nothing more of it is read. No omit entry "
+               "lifts this: it goes on when its file is written anew (a new generation), or from a new store.")
+    elif hold["code"] == "E_CONTEXT_TURN_AGED":
+        how = ("A frozen item aged past the seat's bound before it was sent: it is never sent. Nothing releases this: "
+               "this session's upload stays held from here.")
+    else:
+        how = "It goes on only after its cause is fixed; there is no send as written."
+    return ("UPLOAD HELD, seat %s: session %s, generation %s, batch %s: %s; classes: %s; items: %d. Nothing of this batch "
+            "was sent since, and the read position did not move. %s" % (
+                name, hold["src"] or "not known", hold["gen"], hold["batch"], hold["code"],
+                ", ".join(hold["classes"]) or "none named", hold["items"], how))
+
+
+def secret_alert_landed(stdout) -> bool:
+    """Whether a `meshy_node send` printed a completed write with its key: exit 0 alone is not a sent message."""
+    text = (stdout if isinstance(stdout, str) else "").replace("\r\n", "\n")
+    # The client prints its answer as one indented JSON object, after a warning line of its own at times: read the
+    # last object that starts a line.
+    starts = [0] + [i + 1 for i in range(len(text)) if text.startswith("\n{", i)]
+    for start in reversed(starts):
+        try:
+            payload = json.loads(text[start:])
+        except ValueError:
+            continue
+        return (isinstance(payload, dict) and payload.get("status") == "completed"
+                and isinstance(payload.get("key"), str) and payload["key"].startswith("msg/"))
+    return False
+
+
+def alert_secret_holds(name: str, ident: dict, ctx: dict, holds, store_dir: str, note, send, seen: dict | None = None) -> int:
+    """One alert per held batch that has not had one: a line in the postbox log and, when the identity names
+    `secret_alert_to`, one message through `send(recipients, text) -> bool`. A batch is marked alerted in the store's
+    hold ledger only after its send succeeded (or, with no recipient configured, after its log line was taken: a
+    `note` that answers False refused the line, issue #768 item 5), so a failed alert is tried again on the next pass and
+    never changes the hold. Returns the alerts that went out."""
+    done = 0
+    to = ctx.get("secret_alert_to")
+    to = to if isinstance(to, str) and re.fullmatch(r"[a-z0-9][a-z0-9_.,-]{0,199}", to) else None
+    for hold in holds or ():
+        if not hold["new"]:
+            continue
+        # A hold with no batch (the seat ran without its policy: no store was opened, so no ledger): once per worker
+        # run, remembered in `seen`, or every pass would alert again.
+        once = ("secret_alert", name, hold["code"]) if hold["src"] is None else None
+        if once is not None and seen is not None and seen.get(once):
+            continue
+        # A batch whose alert went out but could not be marked in the ledger (the ledger cannot be read or written):
+        # once per worker run too, or every pass would alert again.
+        unmarked = ("secret_alert_batch", name, hold["src"], hold["gen"], hold["batch"], hold["code"])
+        if seen is not None and seen.get(unmarked):
+            continue
+        text = secret_alert_text(name, hold)
+        logged = note("%s: %s" % (name, text))
+        try:
+            # With a recipient the message decides. With none the log line IS the alert, and a log that refused it
+            # (False; None is a caller whose note says nothing) has alerted nobody.
+            ok = bool(send(to, text)) if to else logged is not False
+        except Exception:                                    # noqa: BLE001 - an alert that fails is tried again later
+            ok = False
+        if not ok:
+            continue
+        done += 1
+        if once is not None and seen is not None:
+            seen[once] = True
+        path = os.path.join(os.path.abspath(store_dir), SECRET_HOLDS_FILE)
+        try:
+            with open(path, encoding="utf-8") as f:
+                ledger = json.load(f)
+            key = "%s/%s/%s" % (hold["src"], hold["gen"], hold["batch"])
+            if isinstance(ledger, dict) and isinstance(ledger.get(key), dict):
+                ledger[key]["alerted"] = True
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(ledger, f, sort_keys=True)
+                os.replace(tmp, path)
+            elif once is None and seen is not None:
+                seen[unmarked] = True
+        except (OSError, ValueError):
+            if once is None and seen is not None:
+                seen[unmarked] = True                        # the hold is untouched; this run alerts it no more
+    return done
 
 
 def sanitize_context_held(raw_held) -> list[dict] | None:
@@ -1422,6 +1922,18 @@ def build_upload_argv(
     ctx = ident.get("context") if isinstance(ident.get("context"), dict) else {}
     if ctx.get("f3") is True:
         argv.append("--f3")
+    # Lean upload (oxxxxxx), per identity like f3: "lean": true sends the three rules (trim big tool results,
+    # skip repeated exchanges, no turns older than 72 hours); "max_backfill_h" sets that age, 0 for every age.
+    if ctx.get("lean") is True:
+        argv.append("--lean")
+    hours = ctx.get("max_backfill_h")
+    if type(hours) in (int, float) and math.isfinite(hours) and 0 <= hours < 1e6:
+        argv.extend(["--max-backfill-h", repr(float(hours))])
+    # The seat's upload policy (tools/transcript_cards/secret_policy.py), per identity: "secret_policy": "hold-omit-v1".
+    # Any string is passed on, a wrong one too: the uploader then sends nothing, which is what a mistyped policy must do.
+    policy = ctx.get("secret_policy")
+    if isinstance(policy, str) and policy:
+        argv.extend(["--secret-policy", policy])
     argv.append("--json")
     return argv
 
@@ -1617,15 +2129,21 @@ def seat_identity_names(identities) -> dict[str, frozenset]:
 
 
 def _report_discover_problems(name, problems, *, now_s, set_status, note, seat_notes) -> None:
-    """Keep refused specs visible beside context_stall; log each problem at most once per UTC day."""
+    """Keep refused specs, and refused forks of this seat's own sessions (those carry a path), visible beside
+    context_stall; log each problem at most once per UTC day."""
     set_status(name, context_discover_problems=problems or None)
     day = time.strftime("%Y-%m-%d", time.gmtime(now_s))
     for problem in problems:
-        prob_key = ("discover_spec", name, problem["spec_index"], problem["key"], problem["code"])
+        path = problem.get("path")
+        prob_key = ("discover_spec", name, problem["spec_index"], problem["key"], problem["code"], path)
         if seat_notes is not None and seat_notes.get(prob_key) == day:
             continue
         if seat_notes is not None:
             seat_notes[prob_key] = day
+        if path is not None:
+            note("%s: context discover left out %s, a fork of one of this seat's enrolled sessions (%s). If it is this "
+                 "seat's session, pin it." % (name, path, problem["code"]))
+            continue
         note("%s: context discover spec %d refused: %s (%s)"
              % (name, problem["spec_index"], problem["key"], problem["code"]))
 
@@ -1656,6 +2174,27 @@ def _report_stall(name, specs, walked, ledger_path, *, known, known_inodes, box_
              % (name, s["enrolled"], s["idle_h"], s["newer"], s["newer_age_min"]))
 
 
+def _report_set_aside(name, set_aside, verify_err, *, set_status, note, seat_notes, day: str) -> None:
+    """context_set_aside in the status (None when clear), and one log line per set-aside file per UTC day: the file
+    is named, why it was left out, and what clears it. What it says about the seat's other files depends on
+    `verify_err`: the same pass can stop the seat because of another file (Codex on #736)."""
+    others = ("it does not stop the seat's other files" if verify_err is None
+              else "the seat itself has stopped, because of another file (%s)" % verify_err)
+    shown = [{"file": os.path.basename(e["path"]), "reason": e["reason"]} for e in set_aside[:5]]
+    set_status(name, context_set_aside=shown or None)
+    for e in set_aside:
+        key = ("set_aside", name, os.path.normcase(e["path"]))
+        told_on = None if seat_notes is None else seat_notes.get(key)
+        if told_on == day:                             # once per file per UTC day
+            continue
+        if seat_notes is not None:
+            seat_notes[key] = day
+        note("%s: enrolled file %s is set aside (%s): another file now stands at its path, so it is not uploaded; %s. "
+             "It clears by itself when the original file is back at that path. Do "
+             "NOT delete its enrollment entries to have it picked up again: a file that keeps its session id would be "
+             "sent under wire keys already used." % (name, e["path"], e["reason"], others))
+
+
 def sanitize_visited(raw, sources: list[str]) -> list[dict] | None:
     """context_upload's `visited` ([{"source_index": i, "batches": n}], in visit order) mapped back to `sources`, the
     --source list this worker passed: [{"source": path, "batches": n}]. An index outside the list is dropped."""
@@ -1669,6 +2208,24 @@ def sanitize_visited(raw, sources: list[str]) -> list[dict] | None:
         if type(idx) is int and 0 <= idx < len(sources) and type(batches) is int and batches >= 0:
             out.append({"source": sources[idx], "batches": batches})
     return out
+
+
+def visited_units(raw, n_sources: int) -> int | None:
+    """The budget units a pass spent, summed over EVERY valid entry of context_upload's `visited`. sanitize_visited keeps
+    the first 256 entries, which is enough for the log line; a pass over more sources than that still spent what the
+    later entries say, and counting only the first 256 read a spent cap as an unspent one (review of #742, P2-2).
+    An entry counts under the same checks as there. None when the child reported no usable entry."""
+    if not isinstance(raw, list):
+        return None
+    total, seen = 0, False
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        idx, batches = item.get("source_index"), item.get("batches")
+        if type(idx) is int and 0 <= idx < n_sources and type(batches) is int and batches >= 0:
+            total += batches
+            seen = True
+    return total if seen else None
 
 
 def run_seat_pass(
@@ -1694,6 +2251,7 @@ def run_seat_pass(
     box_pins: list[str] | None = None,
     seat_names=None,
     seat_notes: dict | None = None,
+    slice_state: dict | None = None,
 ) -> dict:
     """Execute one bounded capture/upload pass for `ident`. `box_pins` is every enabled identity's explicit pins on this
     box (_box_pin_paths): discovery never claims one, so a later identity's pin under an earlier identity's discovery
@@ -1711,6 +2269,11 @@ def run_seat_pass(
         due_m = seat_next_mono.get(name, 0.0)
         if now_m < due_m:
             return {"outcome": "paced", "sleep_s": 0.0, "more_work": True, "due_in_s": due_m - now_m}
+
+    # The pending slice is this pass's to use or to lose (review of #742, P2-1). It is taken here: after the pacing guard,
+    # since a paced return is no pass and keeps it, and before every preflight check, so a pass that ends in config_error,
+    # idle, a conflict or a drained back-off cannot leave a grown cap behind for a later pass.
+    pending_slice = slice_state.pop(name, None) if slice_state is not None else None
 
     ok_py, py_err = check_interpreter_match(ident, postbox_python=postbox_python, platform=platform)
     if not ok_py:
@@ -1796,7 +2359,8 @@ def run_seat_pass(
                 problems: list = []
                 candidates = discover_candidates(ctx.get("discover"), known=known, known_inodes=known_inodes,
                                                  now_s=wall_fn(), seat_names=own_names, seen=walked,
-                                                 problems=problems)
+                                                 problems=problems, fork_parents=enrolled_session_dirs(files),
+                                                 foreign_inodes=_inodes_of_other_seats(box_enrolled_inodes, seat))
                 _report_discover_problems(name, problems, now_s=wall_fn(), set_status=set_status,
                                           note=note, seat_notes=seat_notes)
                 ag_disc_upgrade_check = make_antigravity_upgrade_check(
@@ -1847,12 +2411,16 @@ def run_seat_pass(
                        context_error=up_err, context_at=now_fn())
             return {"outcome": "config_error", "sleep_s": 0.0, "more_work": False}
 
+        set_aside: list = []
         sources, verify_err = verified_enrolled_sources(
             ledger_path,
             seat=seat,
             dialect=dialect,
             allowed_roots=allowed_roots,
             box_enrolled_inodes=box_enrolled_inodes,
+            set_aside=set_aside,
+            activity=None if seat_notes is None else seat_notes.setdefault(("activity", name), {}),
+            now_s=wall_fn(),
         )
     except LedgerError as exc:
         quarantined_seats.add(name)
@@ -1860,6 +2428,8 @@ def run_seat_pass(
                    context_error="corrupt_enrollment_ledger", context_at=now_fn())
         note("%s: enrollment ledger error (%s); pausing retries" % (name, exc))
         return {"outcome": "conflict", "sleep_s": 0.0, "more_work": False}
+    _report_set_aside(name, set_aside, verify_err, set_status=set_status, note=note, seat_notes=seat_notes,
+                      day=now_fn()[:10])
 
     if verify_err is not None:
         quarantined_seats.add(name)
@@ -1892,6 +2462,10 @@ def run_seat_pass(
     rate_per_s, default_cap = rate_controller.budget(ident["base_url"])
     cfg_cap = ctx.get("max_batches")
     max_batches = cfg_cap if (type(cfg_cap) is int and cfg_cap >= 1) else default_cap
+    base_cap = max_batches
+    # pending_slice was taken at the top; slice_state gets it again only from a clean pass that spends its whole cap
+    if type(pending_slice) is int and type(max_batches) is int and pending_slice > max_batches:
+        max_batches = pending_slice
     try:
         argv = upload_argv(
             ident,
@@ -1919,6 +2493,14 @@ def run_seat_pass(
             drained_state.pop(name, None)
         set_status(name, context_worker="timeout", context_error="child_timeout", context_at=now_fn())
         note("%s: context_upload timed out after %.1fs" % (name, child_timeout_s))
+        # A child stopped at its timeout reports nothing, so what it wrote is not known: it may have sent every unit of
+        # its cap. The whole attempted cap is held against the seat rate from the child's start, and a later deadline
+        # already set is kept (review of #742, P2-3: 47 of a 48-unit slice written, then a timeout, and the next child
+        # started 185 s after the first where the seat rate asks for 188 s). The slice itself is not set again.
+        t_rate = rate_controller.seat_rate(name, ctx=ctx, ident=ident)
+        if seat_next_mono is not None and type(max_batches) is int and max_batches > 0 and t_rate > 0.0:
+            from_m = t0 if elapsed_s >= 0.0 else t1
+            seat_next_mono[name] = max(seat_next_mono.get(name, 0.0), from_m + (float(max_batches) / float(t_rate)))
         return {"outcome": "timeout", "sleep_s": 0.0, "more_work": False}
 
     if _is_driver_missing(rc, stdout, stderr):
@@ -1932,6 +2514,15 @@ def run_seat_pass(
 
     payload = _parse_json_stdout(stdout)
     held_out = sanitize_context_held(payload.get("context_held") if isinstance(payload, dict) else None)
+    secret_out = sanitize_secret_holds(payload.get("secret_holds") if isinstance(payload, dict) else None)
+    if secret_out:
+        def _send_alert(to, text):
+            alert_rc, alert_out, _e = _invoke_runner(
+                runner, [ident["python"], "-m", "tools.meshy_node", "send", "--base-url", ident["base_url"],
+                         "--state-file", ident["state"], "--to", to, "--thread", SECRET_ALERT_THREAD, "--body", text],
+                launch_dir, SECRET_ALERT_TIMEOUT_S, {"PYTHONPATH": app_root})
+            return alert_rc == 0 and secret_alert_landed(alert_out)
+        alert_secret_holds(name, ident, ctx, secret_out, store_dir, note, _send_alert, seat_notes)
     writes = writes_in_payload(payload)
     sleep_s = pace_sleep_s(writes, elapsed_s, rate_per_s)
     s_rate = rate_controller.seat_rate(name, ctx=ctx, ident=ident)
@@ -1975,22 +2566,35 @@ def run_seat_pass(
             context_f3_deferred=sanitize_f3_deferred(payload.get("f3_deferred") if isinstance(payload, dict) else None),
             context_at=now_fn(),
         )
-        visited = sanitize_visited(payload.get("visited") if isinstance(payload, dict) else None, sources)
-        if visited:
-            # one line naming the sources the pass visited, in order, with each one's batches; repeated only when
-            # that changes, so a long backfill is one line, and a new session overtaking it is the next
-            sig = tuple((v["source"], v["batches"] > 0) for v in visited)
+        raw_visited = payload.get("visited") if isinstance(payload, dict) else None
+        visited = sanitize_visited(raw_visited, sources)
+        sent = [v for v in (visited or ()) if v["batches"] > 0]
+        if sent:
+            # One line only for a pass that SENT something, naming the sources it sent from, in order, and how many it
+            # visited; repeated only when the set of sending sources changes, so a long backfill is one line and a new
+            # session overtaking it is the next. A pass that sent nothing writes nothing: on HQB that line, one per
+            # identity per pass listing every visited file with "0 batches", was 98.5% of postbox.err.log (memory-bxxxxx
+            # e352bb, 11 Dec 2026), which rotates through 16 slots and then refuses new notes.
+            # A SET (Codex on #741): the uploader orders its sources by mtime, so the same senders can swap places.
+            sig = frozenset(v["source"] for v in sent)
             if seat_notes is None or seat_notes.get(("visited", name)) != sig:
-                if seat_notes is not None:
+                written = note("%s: context pass visited %d source%s, sent from %s" % (
+                    name, len(visited), "" if len(visited) == 1 else "s",
+                    ", ".join("%s (%d batches)" % (os.path.basename(v["source"]), v["batches"]) for v in sent)))
+                # Remembered only once written: a saturated log's append returns False, and a set remembered then
+                # would silence that line after the log recovers (Codex on #741). None (list.append) counts as written.
+                if seat_notes is not None and written is not False:
                     seat_notes[("visited", name)] = sig
-                note("%s: context pass visited %s" % (
-                    name, ", ".join("%s (%d batches)" % (os.path.basename(v["source"]), v["batches"])
-                                    for v in visited)))
         items_c = payload.get("items_committed") if isinstance(payload, dict) else 0
         more_work = bool(
             isinstance(payload, dict)
             and (payload.get("status") == "progressed" or (type(items_c) is int and items_c > 0))
         )
+        if slice_state is not None:
+            spent = visited_units(raw_visited, len(sources))      # the whole list, not the 256 entries kept for the log
+            grown = backlog_slice_cap(spent, elapsed_s, max_batches, base_cap, more_work, child_timeout_s)
+            if grown is not None:
+                slice_state[name] = grown
         if drained_state is not None:
             if not more_work and pre_sig is not None:
                 drained_backoff_s = _positive_rate(ctx.get("drained_backoff_s"), DEFAULT_DRAINED_BACKOFF_S)
@@ -2013,6 +2617,7 @@ def run_seat_pass(
             context_error=None,
             context_held=held_out,
             context_at=now_fn(),
+            **({"context_secret_holds": secret_out} if secret_out else {}),
         )
         return {"outcome": "held", "sleep_s": sleep_s, "more_work": False}
 
@@ -2032,12 +2637,23 @@ def run_seat_pass(
         return {"outcome": "conflict", "sleep_s": 0.0, "more_work": False}
 
     if rc == 2:
+        # A usage error (argparse exits 2) is a config error, but it must not be silent: pxx's seat stopped for a day
+        # on "the following arguments are required: --source" (a context app_root older than the installed worker's
+        # --sources-file), and nothing reached the log. One line, with the child's last stderr line, once per change.
         set_status(
             name,
             context_worker="config_error",
             context_config_error=True,
+            context_error="rc=2",
             context_at=now_fn(),
         )
+        # argparse writes its reason to stderr; the uploader's own usage exits print it as JSON on stdout
+        # ({"status": "usage", "error": ...}, context_upload.main), so fall back to that, or a change between two of
+        # those reasons would read "no stderr" twice and the second would be suppressed.
+        detail = stderr
+        if not str(stderr or "").strip() and isinstance(payload, dict) and isinstance(payload.get("error"), str):
+            detail = "stdout: " + payload["error"]
+        _note_error_once(name, "rc=2, usage", detail, note, seat_notes)
         return {"outcome": "config_error", "sleep_s": 0.0, "more_work": False}
 
     if rc == 5:
@@ -2260,8 +2876,12 @@ def _preload_box_inodes(
     set_status,
     note,
     now_fn,
+    seat_notes: dict | None = None,
 ) -> None:
-    """Hydrate `box_enrolled_inodes` from all persisted seat ledgers before processing any pins or uploads."""
+    """Hydrate `box_enrolled_inodes` from all persisted seat ledgers before processing any pins or uploads.
+
+    `seat_notes` is the worker's between-pass memory: a replacement seen here is recorded in it with its size, so one
+    that grows before the first seat pass is the seat's live file and stops the seat there (Codex r2 on #736)."""
     owners_by_inode: dict[tuple[int, int], set[str]] = {}
     enabled_names_by_inode: dict[tuple[int, int], set[str]] = {}
     ag_pairs: dict[tuple[str, str], tuple[set[str], str]] = {}
@@ -2398,6 +3018,8 @@ def _preload_box_inodes(
                 dialect=dialect,
                 allowed_roots=allowed_roots,
                 box_enrolled_inodes=box_enrolled_inodes,
+                set_aside=[],                 # one changed file does not quarantine the seat at start either
+                activity=None if seat_notes is None else seat_notes.setdefault(("activity", name), {}),
             )
         except LedgerError as exc:
             quarantined_seats.add(name)
@@ -2443,6 +3065,7 @@ def run_context_worker(
     seat_next_mono: dict[str, float] = {}
     drained_state: dict[str, tuple[float, tuple]] = {}
     discover_state: dict[str, float] = {}
+    slice_state: dict[str, int] = {}
 
     for bad_name in sorted(clashes):
         quarantined_seats.add(bad_name)
@@ -2450,6 +3073,7 @@ def run_context_worker(
                    context_error="shared_store_dir", context_at=now_fn())
         note("%s: refuses shared context store_dir; each identity requires its own store" % bad_name)
 
+    seat_notes: dict = {}                     # made before the preload: what it sees of a replacement must reach the passes
     _preload_box_inodes(
         enabled,
         ownership_identities,
@@ -2461,11 +3085,11 @@ def run_context_worker(
         set_status=set_status,
         note=note,
         now_fn=now_fn,
+        seat_notes=seat_notes,
     )
 
     box_pins = _box_pin_paths(enabled)
     names_by_seat = seat_identity_names(ownership_identities)
-    seat_notes: dict = {}
     rounds = 0
     while max_rounds is None or rounds < max_rounds:
         rounds += 1
@@ -2497,6 +3121,7 @@ def run_context_worker(
                     box_pins=box_pins,
                     seat_names=names_by_seat.get(resolve_seat(ident), frozenset()) | {name},
                     seat_notes=seat_notes,
+                    slice_state=slice_state,
                 )
             except Exception as exc:
                 note("%s: context worker seat pass crashed: %s\n%s"

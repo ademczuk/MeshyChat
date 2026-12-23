@@ -619,11 +619,13 @@ does not deliver held lines: they wait for the next postbox wake or a bound chec
 
 Checkpoints with held work or a release in progress use schema version 2, which older consumers refuse. Version 2
 requires a `held` list of objects with `token`, `routing` (routing fields only), `held_at` (UTC), and `rx_at` and
-`requires_ack` when present. Ack intent stays outside `routing`, so notices retain their original bytes and budgets.
+`requires_ack` when present, and `reason` when a named rule holds the line (the wake guards' hop limit; a line the cc
+hold banked has none). Ack intent stays outside `routing`, so notices retain their original bytes and budgets.
 Optional `held_releasing: true` keeps a partial release draining across restart, even when `held` is empty and the
 remaining lines are still in the spool. The reader accepts versions 1 and 2. With nothing held or releasing, both
 fields are omitted and the checkpoint is byte-identical to the original schema version 1. Turning the setting off releases
-previously held work on the next pass. The general bank API uses a spool-position token for a held line without
+previously held work on the next pass, also when another rule (the hop limit) still holds lines of its own: a hold
+predicate may say which rules are on (`rules`), and a held line whose rule is not among them starts release. The general bank API uses a spool-position token for a held line without
 a valid message token, preserving it without deduplicating unrelated unknown identities.
 
 **Rolling a seat back to a pre-#199 client.** First set `hold_cc_without_ack` to false and let that seat's consumer
@@ -632,6 +634,127 @@ checkpoint, with the message "delivery checkpoint identity/consumer mismatch" (i
 that seat's delivery stops until the checkpoint is back to schema 1. Never delete a schema 2 `.bank.json` to get past
 that refusal: held mail exists only there (the compatibility offset already points past it), so either reader would
 start after it and the held mail would never be delivered.
+
+**Wake guards (C4, wake_guards.py; Claude channel only).** Three more per-identity settings, each **off unless set**.
+They are read once, when the channel opens. Unlike `hold_cc_without_ack` they are NOT re-read when `config.json`
+changes: a change takes a channel restart (a new session), and a rule that is gone after the restart releases what it
+held on the first pass. A malformed value is one `[PROBLEM]` event and that guard stays off; a malformed
+`operator_peer_ids` turns both guards off, because guarding without the peers it meant to exempt would hold their mail. A guard that fails while
+the channel runs is logged once to `<log>.channel.err` and the mail is delivered as if no guard were set. One case
+delivers EARLIER than that: with a cooldown set and a state file that cannot be read or saved, mail is not deferred at
+all, so it skips the settle window too (a wait nobody can count is no wait; earlier delivery, never later).
+- `"wake_cooldown_s": <seconds, above 0, up to 3600>`: after a push, ordinary mail waits until the cooldown ends and
+  then goes as one batch. Nothing waits that `settle_bypass` wakes at once for (an edit, a listener or supervisor
+  problem, a seat directive, an urgent message outside quiet hours, a recovered message), nor a message addressed
+  `to` this seat that has `requires_ack: true`, that carries no `requires_ack` at all (absent frame data keeps
+  today's wake rule), or that comes from an operator voice (below). With a guard on, these exemptions come before the
+  settle window too: an exempt message does not wait for `channel_settle_s`. Deferral cap: `"wake_max_defer_s"`
+  (default 180, up to 900), counted from the oldest FRESH message's own arrival (`rx_at`), so a steady stream cannot
+  starve an ask; it ends a settle wait as well when it is the shorter of the two. A line released from an earlier
+  hold (a cc copy the cc hold banked) is not counted, so it cannot end the wait of the mail it comes out with, and a
+  batch with nothing fresh in it is never held by the cooldown (the settle window treats it as it always did). Like
+  the settle window the cooldown only delays the notice: nothing is committed while it waits. A batch that stopped at
+  the bank's cap, or an arrival time that is missing or in the future, is delivered at once.
+- `"wake_hop_limit": <1..1000>`: wakes caused by one sender (only the senders whose mail woke the seat; a copy that
+  rode along on someone else's wake charges nobody) (the server-assigned `from_peer_id`; spool routing has no
+  thread) in a rolling hour. Past the limit, that sender's further ordinary mail is held through the #199 hold above,
+  so it wakes nobody and is delivered at the seat's next wake (or when the hold's own age or size bound starts
+  release). Only a line whose `requires_ack` is an explicit `false` is held, addressed `to` this seat or copied
+  to it: a line that asks for a reply, or carries no `requires_ack`, always wakes. The held line keeps its reason,
+  `hop_limit:<generation of the state file>.<the rule>`, and is released at once when that rule is gone or
+  different: the setting was removed or changed, a peer was added to `operator_peer_ids`, the state file was
+  deleted, or its times can no longer be trusted. A cc edit of a hop-held copy wakes like
+  any edit and brings the copy with it; only a copy the cc hold banked makes its edit wait. The count resets with
+  time, by hand (next point), or when a message from a peer id in `"operator_peer_ids": [...]` is delivered, whether
+  it woke the seat or rode along; never on message text.
+- Reset by hand: create the empty file `<log>.channel.guards.reset`. On its next pass, idle passes included, the channel
+  starts a new history under a new generation, releases what the hop limit held, and removes the file. It must be a
+  regular file: anything else at that path is ignored and said once as a `[PROBLEM]`, as is a reset that cannot be
+  completed (until it is, the hop limit holds nothing and the cooldown defers nothing; it is tried again once a
+  pass). Deleting the state file resets too, but a save in flight at that instant may not notice; the marker cannot
+  be lost that way, because a save is skipped while it exists and it is removed only after the new history is saved.
+  The same instant applies to a state file put back by hand while the channel runs: a save in flight can write over
+  it. To start again by hand, use the marker.
+  With a cooldown set, a message that was waiting for the cap when the reset came is due at once: the reset keeps a
+  mark for it (a wait record that has already waited the cap) and drops the mark only when the message is pushed or
+  the spool is quiet, so a push that fails, or a new session, still delivers it at once. Mail that arrives after the
+  reset waits as usual, settle window included. Only a message a window really deferred is marked: one that was
+  pushed at once (a batch the bank cut short, or one that was due) and whose push failed is not; it keeps the time
+  it has waited instead, carried into the new history (when the old clocks no longer agree, it is marked). A batch
+  the bank cut short forgets nothing for being absent from it: the mail behind it keeps its mark (within the twelve
+  records a cut pass keeps; see the ordering below). A reset over a state file that cannot be read (or the deletion
+  of one) marks the messages of the next WHOLE batch the channel collects (what had arrived by then), until a push
+  or a quiet pass, in a new session too; by message, never by a time, so a clock step cannot move mail across it.
+  Until that whole batch is collected (while collections fail, are skipped or are cut), mail that arrives after the
+  reset is marked with it and can go EARLY, past its settle window; mail after that waits as usual. Rows the reset releases from the hop hold
+  are not cooldown waits: they wait for the settle window like any released row. In a running channel a reset can
+  therefore only end a wait early, never lengthen it. Two cases are left, each needing an operator's reset and a
+  clock step: a state file deleted while the channel is not running (nothing is there to notice it), and what a
+  reset owes when the session ends before any later pass could write it (a full disk; each counting pass tries again,
+  and never over a file that is there: the marks are written into it). Either way a wait that was in progress is
+  counted again from the message's arrival stamp, and if the wall clock stepped back in between, that wait is longer
+  by the step. No sender and no message content can cause it. A state file that cannot be reached (a parent folder
+  that cannot be searched) is read as unknown, not as deleted: nothing is held or deferred while it lasts, and the
+  history is kept; a file that is there but cannot be read still counts as there, so its deletion is a reset.
+  Upgrading from an earlier build of this change: every state file it wrote has a version other than 5, so it is read
+  once as unknown (what is waiting is delivered at once) and replaced by the next save. A batch the bank cut short
+  keeps the records and marks of the mail queued behind it (across a clock step over the tolerance those waits are
+  not re-based but marked due, so they go with the next pass, earlier than their caps), and a reset over an
+  unreadable file stays owed until a whole batch is collected.
+- Named residuals of the reset paths. None loses or repeats a message, and each needs a reset by hand together
+  with a failed write, a failed or skipped collection, a failed push or a restart. The first six deliver LATER by at
+  most the wall-clock step, except the second, which delivers EARLIER; the seventh, like the stale marks below, is
+  inert (neither later nor earlier):
+  - a reset whose own save fails, with the push failing and a clock step: the wait counts from the stamp (34 s on a
+    30 s cap with a 4 s step);
+  - a failed rewrite of the deferral list after a batch went at once, then a failed push, a restart and a marker:
+    that batch is treated as deferred and delivered EARLIER than its settle window;
+  - a second session's reset by deletion does not carry the waits the first session wrote but never read back
+    (34 s on 30 s);
+  - a reset whose marker cannot be removed (a full disk) carries no waits in that pass (34 s on 30 s);
+  - a restart between a reset over an unreadable file and the first WHOLE collection (while collections failed,
+    were skipped or were cut): what the reset owed is lost with the session, and those waits count from their stamps
+    (34 s on 30 s; 50 s on a 45 s cap when the batch was cut);
+  - a wait that had already reached the longest cap is not re-based by a reset across a step larger than the
+    tolerance, and counts from its stamp;
+  - a mark written back for mail that was delivered just before a restart (inert: the message is gone, and the mark
+    goes at the next whole batch or quiet pass).
+  Also inert: a mark left for mail fetched by a signed read, and a mark set across a step for mail behind a cut
+  that has since left; each goes at the next whole batch or quiet pass.
+  When a cut pass trims its records to twelve, the records of the mail queued behind the cut go first (its marks,
+  then its other records), and the batch's own records after them, its own marks and its records of mail 900 s or
+  more old included, since the batch is being pushed at once. So a full cut no longer drops what is kept behind it
+  (#728). A batch's own records are what a trim drops then: if that push fails and the channel restarts, such a wait
+  counts from its stamp, later by at most the step, and nothing is lost.
+- Operator voices: an operator_relay frame has no directive flag in the spool, so the guards cannot tell the
+  operator's relayed words from a voice's ordinary mail. Mail from a voice is therefore never held by the hop limit,
+  and mail addressed `to` this seat from a voice never waits for the cooldown. The voices are the peer ids pinned in
+  `tools/meshy_node/node.py` (`OPERATOR_VOICES`; `wake_guards.PINNED_OPERATOR_PEER_IDS` is a tested copy) plus the
+  ids in `operator_peer_ids`, which must be UUIDs and are matched in the server's lowercase spelling. The setting
+  can add to the pinned set and cannot take a voice out of it. The cost, stated: a voice's chatter is exempt too.
+  Only a LISTED peer resets the counts.
+- Time: waits are counted in time elapsed within one boot (an anchor of wall clock and monotonic clock in the state
+  file), so a wall clock that steps back cannot lengthen a cooldown, a deferral or a sender's hour. With a cooldown
+  set, the deferral cap is counted that way from the first pass that sees the mail, so it also bounds a settle wait
+  whose own rule is the wall clock. When the two clocks disagree by more than 5 seconds (a large step, a suspend, a
+  reboot) the saved times are not trusted: nothing is held on them, what the hop limit held is released, mail that
+  was already waiting goes at once past both windows, and the history starts again. Without a cooldown the settle
+  window keeps its own wall-clock rule, unchanged.
+- State and reasons: `<log>.channel.guards.json` (one per identity; version 5) holds the anchor, the last push time,
+  one record per message that is waiting for the cap (so a message that joins or leaves a waiting batch cannot move
+  another's deadline), which of them a window really deferred (`held`),
+  one row per push of the last hour (its time and the senders it was charged to) and, while a pass holds or defers,
+  the reason (`cooldown` or `hop_limit`, with keys); a wake clears the reason. The rows are bounded (3,600 pushes of
+  at most 12 senders, 256 sender names), so the file stays under the reader's 256 KiB limit whatever the hop limit,
+  and the writer checks the size before it replaces the file. It is written after a push returns and before the
+  cursor commits, so a failed push records nothing. A corrupt, oversized or unreadable file holds nothing (whatever
+  it contains, reading it never raises; it is read again only when the opened file's signature changes, and only a good read is remembered) and `wake_guards.status_row(ident)` reports it as `unknown`, never as
+  `listening`. Nothing calls `status_row` yet: the status command is a follow-up. It reads the guard state only, so
+  it can say `listening` while the bank still holds a hop-held message: after a reset, or once the hour that counted
+  the sender has run out with no wake since. The bank's held list (the `held:` line, the Stop guard) is where held
+  mail is shown.
+- Without `wake_guards.py` beside `meshy_channel.py` the channel delivers exactly as before, and says so in one
+  `[PROBLEM]` event when a `wake_*` setting is present.
 
 The checkpoint says which notices went out, not when. So each committed batch that carries events also appends one
 line to `<offset-file>.dispatch.jsonl`: `at` (UTC, when `codex queue` returned 0, the channel pipe flushed or the

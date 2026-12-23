@@ -94,9 +94,10 @@ def _lexical_rank(idx, word):
     return idx.rank([word], [1], limit=5)[0]
 
 
-def _force_full_load(idx):
-    """The next refresh does a full load: the reconcile is due, and over the ceiling it refuses."""
-    idx.loaded_mono, idx.over_ceiling = -1e12, True
+def _force_full_load(idx, monkeypatch):
+    """The next refresh does a full load: the reconcile is due, and it answers False, "load in full"."""
+    idx.loaded_mono = -1e12
+    monkeypatch.setattr(type(idx), "_reconcile", lambda self, cur, ceiling: False)
 
 
 def _in_thread(fn):
@@ -113,7 +114,7 @@ def _in_thread(fn):
 
 
 @pytest.mark.parametrize("kind", ["vector", "lexical"])
-def test_a_search_during_a_slow_full_load_serves_the_old_load_and_never_waits(kind):
+def test_a_search_during_a_slow_full_load_serves_the_old_load_and_never_waits(kind, monkeypatch):
     if kind == "vector":
         idx = search.VectorIndex(_Space, "shared/mesh-chat")
         old, new = [_vec_row("a", 1, 0, 0, 0)], [_vec_row("c", 1, 0, 0, 0, s=5)]
@@ -125,7 +126,7 @@ def test_a_search_during_a_slow_full_load_serves_the_old_load_and_never_waits(ki
     idx.refresh(_Conn(_Cur(old)), ceiling=10)
     assert ranked() == ["a"]                                                # control: the first load serves
 
-    _force_full_load(idx)
+    _force_full_load(idx, monkeypatch)
     gate, entered = threading.Event(), threading.Event()
     worker, out = _in_thread(lambda: idx.refresh(_Conn(_Cur(new, gate, entered)), ceiling=10))
     assert entered.wait(WAIT_S), "the full load never started"
@@ -179,7 +180,7 @@ def test_index_warming_becomes_a_temporary_503_with_retry_after():
 
 
 @pytest.mark.parametrize("kind", ["vector", "lexical"])
-def test_a_full_load_that_fails_leaves_the_old_load_serving(kind):
+def test_a_full_load_that_fails_leaves_the_old_load_serving(kind, monkeypatch):
     """Before, the full load reset the index first, so a failed read left it empty until the next refresh."""
     if kind == "vector":
         idx = search.VectorIndex(_Space, "shared/mesh-chat")
@@ -189,7 +190,7 @@ def test_a_full_load_that_fails_leaves_the_old_load_serving(kind):
         idx = lexical.LexicalIndex(_Space.name, "shared/mesh-chat")
         idx.refresh(_Conn(_Cur([_lex_row("a", "alpha")])), ceiling=10)
         ranked = lambda: _lexical_rank(idx, "alpha")                        # noqa: E731
-    _force_full_load(idx)
+    _force_full_load(idx, monkeypatch)
     with pytest.raises(RuntimeError):
         idx.refresh(_Conn(_Cur([], fail=True)), ceiling=10)
     assert ranked() == ["a"]

@@ -103,8 +103,9 @@ def owner():
         yield c
 
 
-def _mint(peer_id, ttl=300) -> str:
-    now = int(_dt.datetime.now(_dt.timezone.utc).timestamp())
+def _mint(peer_id, ttl=300, *, issued_at=None) -> str:
+    now = (int(_dt.datetime.now(_dt.timezone.utc).timestamp())
+           if issued_at is None else issued_at)
     return pyjwt.encode({"sub": str(peer_id), "iss": ISSUER, "iat": now, "exp": now + ttl,
                          "aud": "peer", "scopes": []}, JWT_PRIVATE_PEM, algorithm="EdDSA")
 
@@ -636,10 +637,12 @@ def test_wait_with_a_malformed_cursor_starts_at_now_not_at_the_beginning(client,
         past["key"]]
 
 
-def test_wait_answers_204_at_once_when_the_token_is_about_to_expire(client, owner):
-    """The effective timeout is capped by the token's life minus
-    5 s, and a zero timeout is 204 BEFORE any row is read, even with a row pending. The
-    control is the same row and cursor under a long-lived token: 200."""
+def test_wait_answers_204_at_once_when_the_token_is_about_to_expire(client, owner, monkeypatch):
+    """With less than 5 s of token life left, skip the row read and park.
+    With a longer budget the same row and cursor answer 200."""
+    from jwt import api_jwt
+
+    views = _mod("views")
     W = _mod("wait")
     ns, sender = _private_ns(owner, "expiring")
     receiver = _peer(owner, "exp-recv")
@@ -647,10 +650,45 @@ def test_wait_answers_204_at_once_when_the_token_is_about_to_expire(client, owne
     pending = _row(owner, sender, {"to": "x"}, ns=ns,
                    created_at=_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=5))
     since = W.encode_cursor(W.micros_of(pending["created_at"]) - 1, uuid.UUID(int=0))
-    r, took = _wait(client, receiver["peer_id"], since=since, timeout=50, ttl=4)
-    assert r.status_code == 204 and took < 1.5, (r.status_code, took)
-    r, _ = _wait(client, receiver["peer_id"], since=since, timeout=50, ttl=300)
+    issued_at = int(_dt.datetime.now(_dt.timezone.utc).timestamp())
+
+    class TokenClock(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _dt.datetime.fromtimestamp(issued_at, tz)
+
+    class WaitClock:
+        def time(self):
+            return issued_at
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    # Real signatures and JWT lifetime validation, with the same fixed wall
+    # time in the verifier and view. Monotonic time and other APIs stay real.
+    monkeypatch.setattr(api_jwt, "datetime", TokenClock)
+    monkeypatch.setattr(views, "time", WaitClock())
+    short = _mint(receiver["peer_id"], ttl=4, issued_at=issued_at)
+    long = _mint(receiver["peer_id"], ttl=300, issued_at=issued_at)
+    assert views.verify_token(short)["exp"] == issued_at + 4
+    assert views.verify_token(long)["exp"] == issued_at + 300
+    url = f"/v1/mesh/wait?since={since}&timeout=50"
+
+    def unexpected_park(*_args, **_kwargs):
+        pytest.fail("a zero budget or a pending row must never park")
+
+    def unexpected_row_read(*_args, **_kwargs):
+        pytest.fail("the zero-budget path must skip the first row read")
+
+    monkeypatch.setattr(W, "park", unexpected_park)
+    with monkeypatch.context() as short_budget:
+        short_budget.setattr(W, "first_read", unexpected_row_read)
+        r = client.get(url, HTTP_AUTHORIZATION=f"Bearer {short}")
+    assert r.status_code == 204 and r.content == b""
+
+    r = client.get(url, HTTP_AUTHORIZATION=f"Bearer {long}")
     assert r.status_code == 200
+    assert pending["key"] in {m["key"] for m in json.loads(r.content)["messages"]}
 
 
 def test_the_effective_timeout_honors_the_configured_cap():

@@ -33,7 +33,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import board_claim, board_dispatch, board_queue, board_tasks, cards, converse, custody, docshare, errors, files, hints, node, offer, orient, recipientwarn, resume_brief, sendguard, transcript_graph, verdicts, wire
+from . import board_claim, board_dispatch, board_queue, board_tasks, cards, converse, custody, docshare, errors, files, hints, node, offer, orient, recipientwarn, resume_brief, sendguard, transcript_graph, usage_errors, verdicts, wire
 
 
 def _labels(raw: list[str] | str | None) -> list[str] | None:
@@ -128,6 +128,14 @@ def _stderr_line(record: dict) -> None:
 ASK_TYPES = ("request", "question")
 #: The message types that answer one.
 ANSWER_TYPES = ("answer", "ack")
+#: The types that never ask: an answer, an ack, a report or a status. `requires_ack` puts an owes_ack edge on EVERY `to`
+#: recipient whatever the type (apps/mesh/normalize.py), and only that recipient's own linked reply or a close ends it, so
+#: such a message stayed in `owed` long after it was handled: on 7 Nov 34 of ~100 open asks on one seat were answers sent
+#: this way (oxxxxxx, SD 255 item 15 (b), which only hinted after the send), and on 27 Nov four of one seat's
+#: active rows were reports answered by other seats (oxxxxxx). `send` refuses the flag for these types before
+#: anything is read or written. An ask goes as --type request or question. A plain note keeps the flag: it is the default
+#: type, and tools/postbox/codex_wake_alert.py sends its alerts that way.
+NOT_ASK_TYPES = ANSWER_TYPES + ("report", "status")
 
 
 def _send_hints(msg_type, requires_ack: bool, in_reply_to, closes=None, declines=None) -> list[dict]:
@@ -152,14 +160,7 @@ def _send_hints(msg_type, requires_ack: bool, in_reply_to, closes=None, declines
             "note": "sent without --in-reply-to, so it creates no replies_to edge and cannot mark "
                     "the message it answers as answered in `owed`. Name the message you are "
                     "answering with --in-reply-to <its key>, or --closes <its key> when this ends it"})
-    if msg_type in ANSWER_TYPES and requires_ack:
-        # SD 255 item 15 (b), 7 Nov 2026: 34 of the ~100 asks still open on one seat were answers sent this way
-        # (oxxxxxx). An answer that expects a reply is an ask, and stays in every recipient's `owed`.
-        hints.append({
-            "hint": "answer_expects_reply", "type": msg_type,
-            "note": "sent with --expects-reply (--requires-ack), so this answer now sits in each recipient's "
-                    "`owed` until they reply to it or close it. Leave the flag off an answer unless it asks "
-                    "something back, and then send it as --type question or request"})
+    # An answer, ack, report or status with --requires-ack never gets here: `send` refuses it (NOT_ASK_TYPES).
     return hints
 
 
@@ -814,9 +815,9 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--state-file", required=True, type=Path,
                         help="this node's state file (holds its PRIVATE key)")
 
-    ap = argparse.ArgumentParser(prog="python -m tools.meshy_node",
-                                 description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = usage_errors.Parser(prog="python -m tools.meshy_node",
+                             description=__doc__,
+                             formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     mint = sub.add_parser("mint", parents=[common], help="redeem a pairing code")
@@ -1218,13 +1219,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     tx_search = sub.add_parser(
         "transcript-search", parents=[common],
-        help="GET /v1/mesh/search over shared/transcript-context: session turns across seats (untrusted, may hold secrets)")
+        help="GET /v1/mesh/search over shared/transcript-context: session turns of your own seat unless you pass "
+             "--seat, --src, --since, --until or --unfiltered (untrusted, may hold secrets)")
     tx_search.add_argument("--q", required=True)
     tx_search.add_argument("--seat", default=None)
     tx_search.add_argument("--src", default=None)
-    tx_search.add_argument("--since", default=None)
+    tx_search.add_argument("--since", default=None,
+                           help=f"ISO time or 'all'; without --since, --until or --unfiltered the search covers the last "
+                                f"{transcript_graph.DEFAULT_SEARCH_WINDOW_DAYS} days")
     tx_search.add_argument("--until", default=None)
     tx_search.add_argument("--collapse", default="chunk", help="chunk|item|session (default chunk)")
+    tx_search.add_argument("--unfiltered", action="store_true",
+                           help="search every seat and all time; without it and without --seat, --src, --since or "
+                                "--until, the search is filtered to your own seat")
     tx_search.add_argument("--k", type=int, default=10)
     tx_search.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=True,
                            help="rerank the fused candidate pool (default; --no-rerank sends rerank=0)")
@@ -1237,6 +1244,11 @@ def build_parser() -> argparse.ArgumentParser:
         "transcript-usage", parents=[common],
         help="GET /v1/mesh/transcript-usage: how often each seat searched shared/transcript-context, per UTC day and seat")
     tx_usage.add_argument("--days", type=int, help="1..90, default 7")
+    tx_usage.add_argument("--rates", action="store_true",
+                          help="print error rates summed over seats instead: per route, and per UTC day for the "
+                               "interactive route (no per-seat figures)")
+    tx_usage.add_argument("--since-day", default=None,
+                          help="with --rates: count only this UTC day (YYYY-MM-DD) and later, e.g. from a deploy")
 
     rb = sub.add_parser(
         "resume-brief", parents=[common],
@@ -1542,7 +1554,9 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--min-families", type=int, default=1,
                       help="minimum distinct model families required (default: 1)")
     gate.add_argument("--require-cross-family", action="store_true",
-                      help="refuse same-family reviews with O2_FAMILY_MATCH")
+                      help="count only a GO from another model family than the builder's. Not the default: in the test "
+                           "of 16 Dec 2026 a fresh reader of the same family found as much. A rejection from any seat but "
+                           "the builder blocks, whatever its family")
     gate.add_argument("--require-operator-ruling", action="store_true",
                       help="require an active operator Ruling card in the thread")
     gate.add_argument("--expected-peer", action="append", default=None, metavar="LABEL=PEER_ID",
@@ -1594,7 +1608,7 @@ def build_parser() -> argparse.ArgumentParser:
     claim_p.add_argument("verb", choices=("take", "renew", "register", "re-register", "adopt", "release", "reopen",
                                           "hand-back", "done", "show", "check", "reserve", "decline", "pause", "resume"))
     claim_p.add_argument("--issue", default=None,
-                         help="the board issue, e.g. TKT-3526 (every verb but pause and resume, which act on the "
+                         help="the board issue, e.g. TKT-3333 (every verb but pause and resume, which act on the "
                               "claim-pause document of the queue issue: new takes and reservations stop while paused; "
                               "queue owners only)")
     claim_p.add_argument("--project-id", default=None,
@@ -1640,7 +1654,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="closed issues are probed when active in this many days (default %d)"
                               % board_queue.DEFAULT_DAYS)
     queue_p.add_argument("--item", action="append", default=None,
-                         help="probe this issue too, e.g. TKT-4770; repeatable")
+                         help="probe this issue too, e.g. TKT-4629; repeatable")
     queue_p.add_argument("--queue-doc", default=board_queue.QUEUE_DOC_KEY,
                          help="the queue document on the target issue whose FREE rows the view lists (default %s; "
                               "read only)" % board_queue.QUEUE_DOC_KEY)
@@ -1650,6 +1664,22 @@ def build_parser() -> argparse.ArgumentParser:
     queue_p.add_argument("--state-file", type=Path, default=None,
                          help="this seat's state file; only its label is read, for the Codex board guard")
     queue_p.add_argument("--json", action="store_true", help="emit the structured report")
+
+    windows_p = sub.add_parser(
+        "board-claim-windows",
+        help="READ ONLY: one claim-window/1 JSON line per claimed board item (who held it, from when to when), the "
+             "claim side of the cost report's session-to-claim join (decisions rows 1650-1652). Writes nothing to "
+             "the board, not even the lazy expiry",
+    )
+    windows_p.add_argument("--seat", required=True, help="the seat running it (for the Codex board guard)")
+    windows_p.add_argument("--item", action="append", default=None, help="an issue id like TKT-7911; repeatable")
+    windows_p.add_argument("--from-view", action="store_true",
+                           help="also every item the queue view lists in its machine data (on --target-issue)")
+    windows_p.add_argument("--target-issue", default=board_queue.DEFAULT_TARGET,
+                           help="the issue that holds the queue-view document (default %s)" % board_queue.DEFAULT_TARGET)
+    windows_p.add_argument("--out", type=Path, default=None, help="write the lines to this file (default: stdout)")
+    windows_p.add_argument("--state-file", type=Path, default=None,
+                           help="this seat's state file; only its label is read, for the Codex board guard")
 
     dispatch_p = sub.add_parser(
         "board-dispatch",
@@ -1697,6 +1727,33 @@ def build_parser() -> argparse.ArgumentParser:
                            help="with --comments-file only: saved messages, believed as written")
     receipt_p.add_argument("--author-seat", default=None, help="with --comments-file only: the author's seat")
     receipt_p.add_argument("--json", action="store_true", help="emit the verdict as JSON")
+
+    run_p = sub.add_parser(
+        "review-run",
+        help="let a Codex, or a fresh Claude, that can only read review a PR's current head: it exports that one "
+             "commit, checks the form of the answer and writes the report. When this helper may review this author it "
+             "prints the receipt line review-receipt reads. It posts nothing and merges nothing. Uses model quota",
+    )
+    run_p.add_argument("--repo", required=True, help="OWNER/REPO, read with `gh api` (GET only)")
+    run_p.add_argument("--pr", type=int, required=True, help="the PR number")
+    run_p.add_argument("--reviewer", required=True, help="the review helper this computer runs, e.g. codex-kxxx-cli; "
+                       "with --advisory any name for the report")
+    run_p.add_argument("--reader", choices=("codex", "claude"), default="codex",
+                       help="codex (default), or claude: a fresh session that gives an opinion only, so with --advisory")
+    run_p.add_argument("--out", type=Path, required=True,
+                       help="a NEW folder for the report; on Windows one the Codex sandbox users may be given")
+    run_p.add_argument("--checkout", type=Path, default=Path("."), help="a clone of the repository (default: here)")
+    run_p.add_argument("--advisory", action="store_true",
+                       help="an opinion without a receipt: the only way to review a PR of this helper's own session")
+    run_p.add_argument("--model", default=None, help="the reader's model (default: review_run.DEFAULT_MODELS)")
+    run_p.add_argument("--codex", default=None, metavar="PATH",
+                       help="the Codex program itself (default: the one on PATH). A script in front of it is refused: "
+                            "it can add switches of its own")
+    run_p.add_argument("--effort", default=None, help="its reasoning effort (default: high)")
+    run_p.add_argument("--timeout", type=float, default=None, help="seconds for the one turn (default: 900)")
+    run_p.add_argument("--max-used-percent", type=int, default=None,
+                       help="do not start at this share of the Codex quota or above (default: 90)")
+    run_p.add_argument("--json", action="store_true", help="emit the result as JSON")
 
     orient_p = sub.add_parser(
         "orient",
@@ -2918,6 +2975,33 @@ def _review_receipt(args: argparse.Namespace) -> int:
     return 0 if v.get("clean") is True else 1
 
 
+def _review_run(args: argparse.Namespace) -> int:
+    """`review-run`: one read-only review of a PR's head. Exit 0 a CLEAN review, 1 a review with findings or BLOCKED,
+    2 refused before a model started, no review that counts, or a head that moved meanwhile. Nothing is posted."""
+    import subprocess
+
+    from . import review_run
+    given = {"reader": args.reader, "model": args.model, "effort": args.effort, "timeout": args.timeout,
+             "max_used_percent": args.max_used_percent, "program": args.codex}
+    if args.codex and args.reader != "codex":
+        _emit({"refused": "--codex names the Codex program, and the reader is %s" % args.reader})
+        return 2
+    try:
+        result = review_run.review_pr(args.repo, args.pr, args.checkout, args.out, reviewer=args.reviewer,
+                                      advisory=args.advisory, **{k: v for k, v in given.items() if v is not None})
+    except (review_run.ReviewError, OSError, subprocess.SubprocessError) as exc:
+        _emit({"refused": str(exc) if isinstance(exc, review_run.ReviewError) else type(exc).__name__})
+        return 2
+    if args.json:
+        _emit(result)
+    else:
+        # a reviewer writes arrows and such; a cp1252 console must not turn a finished review into a crash
+        _write_text(Path(result["report"]).read_text(encoding="utf-8") + chr(10) + review_run.next_steps(result))
+    if not result["current"]:
+        return 2
+    return 0 if result["verdict"] == "CLEAN" else 1
+
+
 def _queue(args: argparse.Namespace) -> int:
     """`board-queue`: the queue view (board_queue.py). `refresh` can write expiry marks and the view document."""
     refusal = board_tasks.codex_refusal(args.seat, state_file=args.state_file)
@@ -2969,6 +3053,57 @@ def _queue(args: argparse.Namespace) -> int:
     return board_queue.EXIT_OK
 
 
+def _claim_windows(args: argparse.Namespace) -> int:
+    """`board-claim-windows`: READ ONLY (claim_windows.py). Exit board_queue.EXIT_OK (0) lines written,
+    EXIT_USAGE (2) usage, EXIT_BOARD (4) the board."""
+    from . import claim_windows
+    refusal = board_tasks.codex_refusal(args.seat, state_file=args.state_file)
+    if refusal:
+        _emit({"refused": refusal})
+        return board_queue.EXIT_USAGE
+    items = list(dict.fromkeys(args.item or []))
+    bad = [x for x in [args.target_issue, *items] if not board_queue.is_id(x)]
+    if bad:
+        _emit({"refused": "--target-issue and --item must be issue ids like TKT-998"})
+        return board_queue.EXIT_USAGE
+    if not items and not args.from_view:
+        _emit({"refused": "name the items: --item (repeatable) and/or --from-view"})
+        return board_queue.EXIT_USAGE
+    try:
+        mcp = board_tasks.McpBoard(board_tasks.plugin_root(), tools=board_tasks.READ_TOOLS | board_tasks.CLAIM_TOOLS)
+    except (board_tasks.BoardUnavailable, OSError) as exc:
+        _emit({"error": "board_unavailable", "detail": str(exc)})
+        return board_queue.EXIT_BOARD
+    view_items: list[str] = []
+    try:
+        if args.from_view:
+            doc = board_queue.ViewBoard(claim_windows.get_only(mcp.call)).read(args.target_issue)
+            view_items = claim_windows.items_from_view((doc or {}).get("body"))
+            if not view_items:
+                _emit({"error": "board", "detail": "the queue view on %s has no readable machine data; nothing taken "
+                                                   "from it" % args.target_issue})
+                return board_queue.EXIT_BOARD
+        for x in view_items:
+            if x not in items:
+                items.append(x)
+        lines = claim_windows.windows(board_claim.ClaimBoard(claim_windows.get_only(mcp.call)), items,
+                                      board_claim._now())
+    except (board_tasks.BoardUnavailable, LookupError, ValueError) as exc:
+        _emit({"error": "board", "detail": board_queue.safe_text(exc)})
+        return board_queue.EXIT_BOARD
+    finally:
+        mcp.close()
+    text = "".join(json.dumps(ln, sort_keys=True) + chr(10) for ln in lines)
+    if args.out is not None:
+        args.out.write_text(text, encoding="utf-8")
+        _emit({"written": str(args.out), "lines": len(lines), "items_asked": len(items),
+               "unreadable": sum(1 for ln in lines if "unreadable" in ln)})
+    else:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    return board_queue.EXIT_OK
+
+
 def run(args: argparse.Namespace) -> int:
     """Dispatch one command. The op lock a send with attachments takes (args.op_hold) is released however the
     command ends, a raise included (pxx INFO a)."""
@@ -2995,8 +3130,12 @@ def _run(args: argparse.Namespace) -> int:
         return _queue(args)
     if args.cmd == "board-dispatch":                       # a dry run: one board read at most
         return _dispatch(args)
+    if args.cmd == "board-claim-windows":                  # reads only: claim documents and the queue view
+        return _claim_windows(args)
     if args.cmd == "review-receipt":                       # reads only: GitHub GETs, verified message reads
         return _review_receipt(args)
+    if args.cmd == "review-run":                           # GitHub GETs, one read-only Codex; no server, no identity
+        return _review_run(args)
     if args.cmd == "tasks":                                # no node identity and no MeshyChat server: the board only
         return _tasks(args)
     if args.cmd == "lookup-help":                          # no node identity and no server: it prints a text
@@ -3071,6 +3210,10 @@ def _run(args: argparse.Namespace) -> int:
     if args.cmd == "send":
         if args.done_when is not None and not args.requires_ack:
             raise node.Refused("--done-when requires --requires-ack or --expects-reply")
+        if args.requires_ack and args.msg_type.strip().casefold() in NOT_ASK_TYPES:
+            raise node.Refused(f"--requires-ack (--expects-reply) is for asks: a --type {args.msg_type} message that "
+                               "needs a reply is a question or request, so send it as --type question or --type "
+                               "request, or drop the flag; nothing was sent")
         for close in args.closes or ():
             if not _is_mesh_key(close):
                 raise node.Refused("--closes values must be in-band epoch-ms msg/ keys")
@@ -3590,17 +3733,34 @@ def _run(args: argparse.Namespace) -> int:
         _emit(node.search(args.state_file, state, q=args.q, k=args.k, rerank=args.rerank))
         return 0
     if args.cmd == "transcript-search":
+        tx_since, tx_window = transcript_graph.default_search_since(args.since, args.until,
+                                                                     unfiltered=args.unfiltered)
+        tx_seat, tx_default = transcript_graph.default_search_filter(
+            state, seat=args.seat, src=args.src, since=tx_since if tx_window is None else None, until=args.until,
+            unfiltered=args.unfiltered)
         tx_res = transcript_graph.search_transcripts(
             args.state_file, state, q=args.q, k=args.k, rerank=args.rerank,
-            ns=args.namespace, seat=args.seat, src=args.src, since=args.since,
+            ns=args.namespace, seat=tx_seat, src=args.src, since=tx_since,
             until=args.until, collapse=args.collapse)
+        if tx_default is not None:
+            tx_res = {**tx_res, "default_filter": tx_default}
+        if tx_window is not None:
+            tx_res = {**tx_res, "default_window": tx_window}
         if args.as_json:
             _emit(tx_res)
         else:
             _write_text(transcript_graph.format_transcript_search(tx_res) + "\n")
         return 0
     if args.cmd == "transcript-usage":
-        _emit(node.transcript_usage(args.state_file, state, args.days))
+        if args.since_day is not None and not args.rates:
+            raise node.Refused("--since-day goes with --rates")
+        tx_days = args.days
+        if args.rates and args.since_day is not None:
+            tx_days = transcript_graph.usage_days_to_cover(args.since_day, days=args.days)
+        tx_usage_body = node.transcript_usage(args.state_file, state, tx_days)
+        if args.rates:
+            tx_usage_body = transcript_graph.usage_rates(tx_usage_body, since_day=args.since_day)
+        _emit(tx_usage_body)
         return 0
     if args.cmd == "transcript-read":
         try:

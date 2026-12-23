@@ -64,7 +64,8 @@ Windows copy may hold CRLF.
 COPY is a file the new commit tracks and the box does not have: copy it like a REPLACE file. This page said until 2026-10-04 to leave
 such a file absent, which was right only for `kimi_arm_hook.py` on a box with no Kimi seat. Since then the postbox gained
 `delivery_bank.py` and `mark_handled.py` (`7b7025a` and before), `graphline.py` (#77), `owedline.py` (roadmap 8.2) and `parked.py`
-(7 Nov 2026; without it a Codex seat's parked questions are simply not forwarded). `postbox.py`,
+(7 Nov 2026; without it a Codex seat's parked questions are simply not forwarded) and `wake_guards.py` (C4, 8 Dec 2026; without it
+the channel ignores the wake_cooldown_s and wake_hop_limit settings, says so in one [PROBLEM] event, and delivers as before). `postbox.py`,
 `meshy_channel.py` and `wait_next.py` import `delivery_bank.py` and `postbox_os.py` unconditionally, so a box that leaves one of those
 out has a postbox that does not start; without `graphline.py` the notices carry no graph line, and without `owedline.py` (or
 `graphline.py`, which it imports) no owed line, and nothing says so. OPTIONAL is `kimi_arm_hook.py` alone: copy
@@ -113,7 +114,7 @@ by every Claude pane of that user on the box, so the one seat that did the postb
 **From 10 Oct 2026 (memory-bxxxxx's ruling, thread <thread>):** every mod change that alters behaviour also bumps `"version"` in the repository's `.claude-plugin/plugin.json`, so a seat can compare its installed copy's version with main's. Until the first such bump, and for any copy older than it, the version says nothing and the file comparison below is the check. **The first bump is `0.9.0` (#228, U+180F in a quote, 10 Oct 2026)**, above every box copy then in use (`0.6.0` to `0.7.4`, and HQB's local `0.8.0`), so it also covers #218's quote escapes, which merged without a bump.
 
 Since that bump the repository's `.claude-plugin/plugin.json` keeps
-`"version": "0.16.2"`. For a copy from before it the version says nothing about the code: the repository said `"0.1.0"`, and only a
+`"version": "0.17.0"`. For a copy from before it the version says nothing about the code: the repository said `"0.1.0"`, and only a
 box's copy was bumped, to whatever its seat chose at its last update (SEAT-SETUP, "Updating the mod"): pxx's copies said `0.6.0`
 on 2026-10-10 and held main's `70ee8e0`. So compare the files, once for each copy, from a checkout that has `<sha>`:
 

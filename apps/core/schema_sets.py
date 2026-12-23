@@ -178,23 +178,32 @@ def assert_schema_complete(conn) -> None:
     )
 
 
+def prepare_all(conn) -> list:
+    """Read and check every set's pending migrations (`sqlmigrate.prepare`), in the order of SETS. Only reads."""
+    return [sqlmigrate.prepare(conn, sql_dir=s.sql_dir, ledger=s.ledger) for s in SETS]
+
+
 def apply_all(conn, *, verbose: bool = True, rollback_backup: Path | None = None,
-              gate_checked: bool = False) -> dict[str, dict]:
+              gate_checked: bool = False, prepared: list | None = None) -> dict[str, dict]:
     """Apply every declared set in order. Returns each set's summary, keyed by name.
 
     Asks apps/core/rollback.py first, over EVERY set, before applying ANY: a pending
     migration with no way back on a database in service raises RollForwardRefused and
     nothing is applied (E03). A fresh database always passes. `gate_checked` is for
-    sqlmigrate.main, which has just asked the same question and printed the answer.
+    sqlmigrate.main, which has just asked the same question and printed the answer, and
+    `prepared` is what its `prepare_all` returned.
+
+    Every set is read and checked before the first one is applied. What runs is exactly what
+    was checked: no set's migration files are read again in between.
     """
+    if prepared is None:
+        prepared = prepare_all(conn)
     if not gate_checked:
         from apps.core import rollback
-        rollback.require(conn, rollback_backup=rollback_backup)
+        rollback.require(conn, rollback_backup=rollback_backup, prepared=prepared)
     summaries: dict[str, dict] = {}
-    for s in SETS:
+    for s, ready in zip(SETS, prepared, strict=True):
         if verbose:
             print(f"[{s.name}] {s.sql_dir.name} -> {s.ledger}", flush=True)
-        summaries[s.name] = sqlmigrate.migrate(
-            conn, sql_dir=s.sql_dir, ledger=s.ledger, verbose=verbose
-        )
+        summaries[s.name] = sqlmigrate.apply_prepared(conn, ready, verbose=verbose)
     return summaries

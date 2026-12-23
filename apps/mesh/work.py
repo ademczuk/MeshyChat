@@ -33,7 +33,7 @@ LAST_SENT_SQL = ("SELECT max(created_at) FROM shared_memory WHERE namespace = %s
 #: statement, a constant for its scan, so the (namespace, key) index range stays the plan.
 ACTIVE_WINDOW_SECS = 30 * 60
 BEAT_WINDOW_SECS = 65 * 60
-DAEMON_THREADS = ("wake-alerts",)
+DAEMON_THREADS = ("wake-alerts", "context-secret-hold")
 ACTIVE_SENT_SQL = ("SELECT created_by_peer_id::text, max(created_at) FROM shared_memory "
                    "WHERE namespace = %s AND is_head "
                    "AND key >= 'msg/' || floor(extract(epoch FROM now() - make_interval(secs => %s)) * 1000)::bigint "

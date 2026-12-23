@@ -1466,26 +1466,46 @@ def test_the_composed_brief_prints_the_same_split_as_the_route(tmp_path, server,
     assert "answered, not closed: 1" in out and _row(1, "answered")["hit"]["key"] not in out
 
 
-@pytest.mark.parametrize("msg_type", ["answer", "ack"])
-def test_an_answer_that_expects_a_reply_gets_one_hint_and_stdout_stays_one_document(tmp_path, server, monkeypatch,
+@pytest.mark.parametrize("msg_type", ["answer", "ack", "report", "status", "Answer", " REPORT "])
+def test_the_reply_flag_on_a_type_that_never_asks_is_refused_and_nothing_is_signed(tmp_path, server, monkeypatch,
                                                                                     capsys, msg_type):
-    """SD 255 item 15 (b): 34 of the ~100 asks still open on one seat were answers sent with --requires-ack (oxxxxxx
-    05d6c9). An answer that expects a reply puts itself in each recipient's `owed`, so the send says so: one stderr
-    line after the accepted send, never a refusal. stdout stays the one JSON document (_accepted_send parses it
-    whole), which conformance.send_via (#541) reads (pxx 515e7a B). The types are literals, as in the tests above.
-    CONTROL: the same answer without the flag, and a question or request with it, print no such hint.
-    MUTANT: drop the `requires_ack` test in cli._send_hints; the unflagged answer hints. MUTANT: test ASK_TYPES
-    there; the answer gets none and the question does."""
+    """oxxxxxx 38ad3c (28 Nov 2026): `requires_ack` puts an owes_ack edge on every `to` recipient whatever the type, so
+    answers and reports sent with it stayed in `owed` after other seats had answered them. On 7 Nov that was 34 of ~100
+    open asks on one seat (oxxxxxx 05d6c9, SD 255 item 15 (b), which only hinted after the send). `send` now refuses the
+    flag (both spellings) for these types before anything is signed. The types are literals, so emptying
+    cli.NOT_ASK_TYPES fails this.
+    CONTROL: the same type without the flag is still sent (exact spellings only: the server is not asked to store the
+    padded one).
+    MUTANT: drop the refusal in cli.main's send; the flagged answer is signed and `invoked` is not empty.
+    MUTANT: compare msg_type without strip/casefold; 'Answer' and ' REPORT ' are sent."""
+    path = _state(tmp_path, server.base_url)
+    invoked = []
+    monkeypatch.setattr(node, "invoke", lambda *args, **kwargs: invoked.append(kwargs) or {
+        "status": "completed", "result": {}, "result_signature_verified": True})
     linked = ("--in-reply-to", "msg/1790000000000-aaaa1111")
+    for flag in ("--requires-ack", "--expects-reply"):
+        assert cli.main(["send", "--base-url", server.base_url, "--state-file", str(path), "--to", "otter",
+                         "--thread", "ops/hints", "--body", "synthetic", "--type", msg_type, *linked, flag]) == 2
+        err = capsys.readouterr().err
+        assert "--type question or --type request" in err and "nothing was sent" in err, err
+    assert invoked == [], "a refused send signs and writes nothing"
+    if msg_type == msg_type.strip().lower():
+        _accepted_send(tmp_path, server, monkeypatch, capsys, "--type", msg_type, *linked)
 
-    def ours(hints):
-        return [h for h in hints if h.get("hint") == "answer_expects_reply"]
 
-    (hint,) = ours(_accepted_send(tmp_path, server, monkeypatch, capsys, "--type", msg_type, *linked,
-                                  "--expects-reply"))
-    assert hint["type"] == msg_type and "--type question or request" in hint["note"], hint
-    assert ours(_accepted_send(tmp_path, server, monkeypatch, capsys, "--type", msg_type, *linked,
-                               "--requires-ack")) == [hint], "the alias is the same flag"
-    assert ours(_accepted_send(tmp_path, server, monkeypatch, capsys, "--type", msg_type, *linked)) == []
-    for ask in ("question", "request"):
-        assert ours(_accepted_send(tmp_path, server, monkeypatch, capsys, "--type", ask, "--expects-reply")) == []
+@pytest.mark.parametrize("msg_type", ["request", "question", "note"])
+def test_an_ask_or_a_plain_note_with_the_reply_flag_is_sent_with_requires_ack(tmp_path, server, monkeypatch, capsys,
+                                                                             msg_type):
+    """The other side of the refusal above: an ask keeps the flag, and so does a plain note (the default type, which
+    tools/postbox/codex_wake_alert.py sends with --requires-ack).
+    MUTANT: refuse every type outside ASK_TYPES; the note is refused (exit 2, nothing signed)."""
+    path = _state(tmp_path, server.base_url)
+    invoked = []
+    monkeypatch.setattr(node, "invoke", lambda *args, **kwargs: invoked.append(kwargs) or {
+        "status": "completed", "result": {}, "result_signature_verified": True})
+    assert cli.main(["send", "--base-url", server.base_url, "--state-file", str(path), "--to", "otter",
+                     "--thread", "ops/hints", "--body", "synthetic", "--type", msg_type, "--requires-ack"]) == 0
+    (call,) = invoked
+    value = call["args"]["value"]
+    assert value["type"] == msg_type and value["requires_ack"] is True, value
+    assert json.loads(capsys.readouterr().out)["status"] == "completed"

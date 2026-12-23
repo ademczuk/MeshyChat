@@ -155,7 +155,14 @@ def _route(route_name: str, *, spends_calls: bool = True):
 
 
 def _coverage(conn) -> dict:
-    projected, total = graph.coverage(conn)
+    """The coverage pair, or with none to be had now (graph.CoverageUnavailable) null numbers and
+    "complete": false, so the answer it rides on is still served (PR 665 runtime review, 19 Nov 2026).
+    Both client readers fail closed on it: preflight refuses non-integer coverage, and gate-check takes
+    "complete": false as an incomplete projection."""
+    try:
+        projected, total = graph.coverage(conn)
+    except graph.CoverageUnavailable:
+        return {"projected": None, "total": None, "complete": False}
     return {"projected": projected, "total": total}
 
 

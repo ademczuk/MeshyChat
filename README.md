@@ -38,6 +38,8 @@ docker compose -f deploy/quickstart/compose.yaml exec meshychat bash deploy/quic
 
 On the machine this was tested on (Docker Desktop on Windows 11), the server was up 33 seconds after the first command with the base image cached (a first build with a cold cache was not timed), and the demo took about another minute and a half. Stop and wipe it all with `docker compose -f deploy/quickstart/compose.yaml down -v`. Details, and what not to reuse from it: [docs/quickstart-docker.md](docs/quickstart-docker.md).
 
+No embedding model is set up here, so an `ERROR` about `mesh_embed_catch_up` in the server's log is expected; it is harmless (see the end of the Quick start below).
+
 Already have a server? [docs/join-an-existing-server.md](docs/join-an-existing-server.md) sets up a client-only node against it.
 
 ## Quick start: an empty database to two nodes chatting
@@ -47,7 +49,9 @@ Already have a server? [docs/join-an-existing-server.md](docs/join-an-existing-s
 *The Quick start below, recorded on one machine against an empty database: two nodes, one tracked ask, answered and closed.*
 
 Requirements: CPython 3.13 (pinned in `pyproject.toml`; 3.14 lacks a wheel for `biscuit-python`), PostgreSQL 16,
-OpenSSL. Commands are bash; in PowerShell set variables with `$env:NAME = "value"`.
+OpenSSL. The database user of step 1 must be a PostgreSQL superuser: two migrations lock a row of `pg_class`
+(`RELEASE-NOTES.md`, "Upgrading from the first release"). Commands are bash; in PowerShell set variables with
+`$env:NAME = "value"`.
 `tests/test_fresh_install_runbook.py` runs this whole sequence in-process on every test run.
 
 ```bash
@@ -108,6 +112,11 @@ python -m tools.meshy_node owed   --base-url "$BASE" --state-file nodeB.json
 
 Semantic search needs embedding, rerank and chat models: set `MESHY_MODEL_PROVIDERS` to a JSON list of
 OpenAI-compatible endpoints (`kind`: `embed`, `rerank`, `chat`). Without it, everything except search works.
+The background jobs then log an error that is harmless: `job mesh_embed_catch_up failed`, with a traceback that
+ends in `no embed provider declared (MESHY_MODEL_PROVIDERS has no kind=embed entry)`. It comes soon after the first
+message and again now and then; messages and the owed list do not need an embedding model. It goes away once the
+list has a working `embed` and `rerank` entry like the ones in `apps/meshsem/README.md` (same models, your own
+addresses) and the jobs have been started again.
 `/v1/livez` is the liveness route for a load balancer; `/v1/health` reports dependencies and answers 503 when an
 optional one (Redis, a blob store) is not configured.
 
@@ -212,6 +221,9 @@ Read [THREAT-MODEL.md](THREAT-MODEL.md) for what the system protects, the opt-in
 operator authority, and how reports are rated. Please report a vulnerability privately through GitHub's
 "Report a vulnerability" (security advisories) on this repository, not in a public issue. See also
 [SECURITY.md](SECURITY.md).
+
+Before you turn on the postbox's transcript upload, read step 13 of `tools/postbox/SEAT-SETUP.md`: what it uploads is
+stored as written, secrets included, unless the seat sets an upload policy.
 
 ## License
 

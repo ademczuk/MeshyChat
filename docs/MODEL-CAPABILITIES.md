@@ -1,10 +1,9 @@
 # Node-local model capabilities: what is here, what works, and what is not built
 
-**SUPERSEDED FOR HQD, 2026-09-23.** By operator ruling HQD is dedicated to the mesh and runs
-NO model servers. Do not declare a `127.0.0.1` provider on HQD: the providers are HQB's, on
-the LAN, `192.168.50.10:7875` (embed), `:7876` (rerank) and `:7872` (chat); the registry
-example is in `apps/meshsem/README.md`. The table below is kept as the dated record of what
-this node served on 2026-09-21, not as configuration.
+**A dated record, not configuration.** The table below is what one node of the original
+deployment served on 2026-09-21. That deployment has moved its model servers twice since
+(2026-09-23 and 2026-12-14), so nothing below says what a node serves today. Which providers
+a node declares is configuration: the registry example is in `apps/meshsem/README.md`.
 
 Written for whoever picks up the inference work next. Everything in the first section was
 MEASURED on this node on 2026-09-21, not read off a config file. Re-measure before relying

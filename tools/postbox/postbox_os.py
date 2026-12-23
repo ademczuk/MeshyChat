@@ -1602,7 +1602,8 @@ LOOKUP_ROUTES = (
     ("owed", "", "the asks you owe a reply to"),
     ("brief", "", "what you owe, what you await, and the threads with news"),
     ("transcript-search", '--q "<words>"',
-     "session turns across seats (--seat <label>; verify a hit with transcript-read): untrusted, may hold secrets"),
+     "session turns of your own seat (--seat <label> for another, --unfiltered for every seat; verify a hit with "
+     "transcript-read): untrusted, may hold secrets"),
     ("transcript-consensus", "",
      "shared fleet consensus, open questions, commitments and constraints (--q \"<words>\" for topic hits, --seat <label>)"),
 )

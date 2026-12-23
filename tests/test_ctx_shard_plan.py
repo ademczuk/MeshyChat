@@ -322,12 +322,14 @@ def test_retention_takes_the_space_lock_before_it_deletes_a_row(small):
     holder = psycopg.connect(DSN)
     holder.execute("SELECT pg_advisory_xact_lock(1835233134, hashtext(%s))", (w["space"].name,))
     done = threading.Event()
+    pid = {}
 
     class Job:
         max_batch = 100
 
     def run():
         app = dbconn.connect(DSN)
+        pid["retention"] = app.info.backend_pid
         try:
             ctxindex.run_retention_job(app, Job())
         finally:
@@ -337,10 +339,26 @@ def test_retention_takes_the_space_lock_before_it_deletes_a_row(small):
     t.start()
     try:
         assert not done.wait(1.5), "retention ran while ctxjob held the space lock"
+        # Count only the retention connection's own locks. Other backends in the run's database (a connection an
+        # earlier test left open, a background writer) also hold RowExclusiveLock on mesh_ctx_chunks at times, and
+        # counting them made this test flaky (fg697 on HQB). First wait until retention is queued on the space lock,
+        # so the count is taken at the moment the test is about, not after a fixed sleep.
+        import time
+        deadline = time.monotonic() + 15
+        rp, queued = None, 0
+        while not queued and time.monotonic() < deadline:
+            rp = pid.get("retention")
+            if rp:
+                queued = w["owner"].execute("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' "
+                                            "AND NOT granted", (rp,)).fetchone()[0]
+            if not queued:
+                time.sleep(0.05)
+        assert rp, "control: the retention connection is open"
+        assert queued == 1, "control: retention is waiting on the space lock"
         locked = w["owner"].execute("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
-                                    "WHERE c.relname = 'mesh_ctx_chunks' AND l.mode = 'RowExclusiveLock' "
-                                    "AND l.pid <> pg_backend_pid() AND l.pid <> %s",
-                                    (holder.info.backend_pid,)).fetchone()[0]
+                                    "WHERE c.relname = 'mesh_ctx_chunks' "
+                                    "AND l.mode IN ('RowExclusiveLock', 'RowShareLock') AND l.pid = %s",
+                                    (rp,)).fetchone()[0]
         assert locked == 0, "retention took row locks before the space lock"
     finally:
         holder.rollback()

@@ -451,9 +451,15 @@ def test_the_code_lives_five_minutes(server, owner_conn):
     _, owner = signed_in_owner(owner_conn, "ttl")
     before = dt.datetime.now(dt.timezone.utc)
     r = post(owner, "/v1/auth/onetime", HTTP_X_CSRF_TOKEN=csrf_for(owner))
+    after = dt.datetime.now(dt.timezone.utc)
     assert r.status_code == 201, r.content
     expires = dt.datetime.fromisoformat(r.json()["expires_at"].replace("Z", "+00:00"))
-    assert 299 <= (expires - before).total_seconds() <= 301
+    # The expiry is the SERVER's now plus 300 s, and the server's now lies between `before` and `after`, so
+    # expires - before >= 300 and expires - after <= 300 however long the POST took. The old window (299 to 301 s from
+    # `before`) failed when a loaded gate box took 1.1 s: 301.145 s. 0.5 s of slack covers clock resolution and rounding.
+    # A TTL of 240 s or of 360 s still fails one of the two.
+    assert (expires - before).total_seconds() >= 299.5, (before, after, expires)
+    assert (expires - after).total_seconds() <= 300.5, (before, after, expires)
     stored = owner_conn.execute("SELECT expires_at FROM pairing_codes WHERE code = %s",
                                 (r.json()["code"],)).fetchone()[0]
     assert abs((stored - expires).total_seconds()) < 0.001

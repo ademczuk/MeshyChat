@@ -470,6 +470,45 @@ def validate_verdict(parsed_or_text: dict | str) -> list[str]:
     return problems
 
 
+#: A line that says what a reviewer read, and one that says what not. A header field READ / NOT-READ counts as well.
+_READ_LINE_RE = re.compile(r"[ \t*_#-]*(?:READ|RAN|CHECKED|REVIEWED|TRACED)\b", re.IGNORECASE)
+_NOT_READ_LINE_RE = re.compile(r"[ \t*_#-]*NOT[ _-](?:READ|RUN|CHECKED|REVIEWED)\b", re.IGNORECASE)
+_ACCEPTED_LINE_RE = re.compile(r"[ \t*_#-]*ACCEPTED\b", re.IGNORECASE)
+
+
+def evidence_gaps(parsed: dict, body: str) -> list[str]:
+    """What a GO leaves open, as warnings. They refuse nothing: verdicts written before this rule have no such lines.
+
+    A GO that names neither what was read nor what was not cannot be told from one that was not a review, and an open
+    P2 beside a GO is a decision that somebody made and should be able to see (after chaseai-yt/council, whose runner
+    refuses a review without coverage and an approval beside a medium finding). Quoted and fenced lines are somebody
+    else's words and answer nothing."""
+    if parsed.get("decision") not in POSITIVE_DECISIONS:
+        return []
+    fields, gaps = parsed.get("raw_fields") or {}, []
+    own = [line for line in _unquoted_unfenced_lines(body) if line.strip()]
+
+    def says(pattern: re.Pattern[str]) -> bool:
+        """A heading counts with its text on the same line, or with a list item as the next thing below it that is not
+        another heading of an unfilled form."""
+        for line, below in zip(own, own[1:] + [""]):
+            m = pattern.match(line)
+            if m and (line[m.end():].strip(" \t:*_") or (
+                    re.match(r"[ \t]*(?:[-*+]|\d+[.)])[ \t]+\S", below)
+                    and not any(p.match(below) for p in (_READ_LINE_RE, _NOT_READ_LINE_RE, _ACCEPTED_LINE_RE)))):
+                return True
+        return False
+    if not fields.get("READ") and not says(_READ_LINE_RE):
+        gaps.append("W_VERDICT_NO_READ: the GO does not say what was read")
+    if not (fields.get("NOT_READ") or fields.get("NOT READ")) and not says(_NOT_READ_LINE_RE):
+        gaps.append("W_VERDICT_NO_NOT_READ: the GO does not say what was not read or not run")
+    p2 = parsed.get("p2")
+    if isinstance(p2, int) and not isinstance(p2, bool) and p2 > 0 and not (
+            fields.get("ACCEPTED") or says(_ACCEPTED_LINE_RE)):
+        gaps.append("W_VERDICT_OPEN_P2: a GO beside %d open P2 and no ACCEPTED line that names them" % p2)
+    return gaps
+
+
 def check_verifier_standing(
     verifier: str,
     builder: str | None,
@@ -741,7 +780,12 @@ def evaluate_quorum(
        `"do not merge"`, `HOLD`), drops that seat to `HOLD` until it posts a new structured header.
     3. Quorum looks only at the seats that count (`required_seats` when specified, otherwise verifier
        seats that posted a verdict header; `builder` is excluded by `SELF_VERIFY`).
-    4. In `--messages-file` inputs where any message carries a timestamp, untimestamped messages sort
+    4. With `require_cross_family`, only a GO from another model family than the builder's counts towards the quorum.
+       A GO from the builder's own family stands as `NOT_INDEPENDENT_GO`: it clears that seat's own block and answers
+       for a seat named in `required_seats`, and nothing more. A rejection or a HOLD from any seat but the builder
+       blocks whatever the family, and so does a signed GO whose header is wrong (an open P1, a short HEAD, a field
+       twice) or a decision this module does not know: that seat has to say it again, rightly.
+    5. In `--messages-file` inputs where any message carries a timestamp, untimestamped messages sort
        before timestamped ones; an untimestamped block latches across timestamped messages only when
        explicitly bound to `target_sha` (or when no message in the list has a timestamp).
     """
@@ -776,7 +820,7 @@ def evaluate_quorum(
             if (
                 (not req_folded or folded in req_folded)
                 and folded in seat_latest
-                and seat_latest[folded]["status"] == "VERIFIED_GO"
+                and seat_latest[folded]["status"] in ("VERIFIED_GO", "NOT_INDEPENDENT_GO")
                 and _has_prose_negative_token(body)
             ):
                 prose_withdrawal = True
@@ -820,7 +864,8 @@ def evaluate_quorum(
                 "decision": decision,
                 "key": msg.get("key"),
             })
-            continue
+            if decision in POSITIVE_DECISIONS:            # a wrong family makes no GO; a fault it names stays a fault
+                continue
 
         standing = check_verifier_standing(
             author,
@@ -830,15 +875,18 @@ def evaluate_quorum(
             verifier_family=None,
             builder_family=builder_family,
         )
+        not_independent = standing["code"] == "O2_FAMILY_MATCH"
         if not standing["ok"]:
-            standing_refusals.append({
-                "seat": author,
-                "code": standing["code"],
-                "reason": standing["reason"],
-                "decision": decision,
-                "key": msg.get("key"),
-            })
-            continue
+            if not not_independent or decision in POSITIVE_DECISIONS:
+                standing_refusals.append({
+                    "seat": author,
+                    "code": standing["code"],
+                    "reason": standing["reason"],
+                    "decision": decision,
+                    "key": msg.get("key"),
+                })
+            if not not_independent:
+                continue
 
         sig_ok = (
             msg.get("signature_verified") is True
@@ -878,6 +926,8 @@ def evaluate_quorum(
         bound_shas = _verdict_target_shas(parsed)
         cited = list(parsed.get("cited_shas") or [])
         matches_target = _verdict_matches_target(parsed, target)
+        if not_independent and decision in POSITIVE_DECISIONS and not (sig_ok and signer_ok):
+            continue                      # nobody's word: it could not have counted, so it takes nothing away either
 
         if decision in POSITIVE_DECISIONS:
             if problems:
@@ -885,7 +935,7 @@ def evaluate_quorum(
             elif not (sig_ok and signer_ok):
                 status = "UNVERIFIED_SIGNATURE"
             elif matches_target:
-                status = "VERIFIED_GO"
+                status = "NOT_INDEPENDENT_GO" if not_independent else "VERIFIED_GO"
             else:
                 status = "STALE_GO"
         elif decision in NEGATIVE_DECISIONS:
@@ -915,7 +965,7 @@ def evaluate_quorum(
 
         entry = {
             "seat": author,
-            "family": standing["verifier_family"],
+            "family": standing.get("verifier_family") or roster_fam,
             "status": status,
             "decision": decision,
             "head": parsed.get("head"),
@@ -924,6 +974,7 @@ def evaluate_quorum(
             "cited_shas": cited,
             "matches_target": matches_target,
             "problems": problems,
+            "warnings": evidence_gaps(parsed, body),
             "reason": parsed.get("reason"),
             "causes": parsed.get("causes", []),
             "key": msg.get("key"),
@@ -946,7 +997,7 @@ def evaluate_quorum(
         # from the same seat, so neither a later positive verdict nor an intermediate HOLD / STALE_FIX_FIRST
         # may clear it; and a verdict bound to a different SHA (STALE_GO / STALE_FIX_FIRST) must never clear
         # an active BLOCKED_FIX_FIRST, HOLD, or INVALID_VERDICT on the target.
-        if status in ("VERIFIED_GO", "STALE_GO", "STALE_FIX_FIRST"):
+        if status in ("VERIFIED_GO", "NOT_INDEPENDENT_GO", "STALE_GO", "STALE_FIX_FIRST"):
             if folded in seat_unverifiable_block:
                 seat_display[folded] = author
                 seat_latest[folded] = seat_unverifiable_block[folded]
@@ -1024,14 +1075,14 @@ def evaluate_quorum(
         )
 
     seats_ok = all(
-        seat_latest[s.casefold()]["status"] == "VERIFIED_GO" for s in req_seats
+        seat_latest[s.casefold()]["status"] in ("VERIFIED_GO", "NOT_INDEPENDENT_GO") for s in req_seats
     )
     families_ok = (
         len(missing_families) == 0
         and len(all_participating_families if builder else verified_families_set) >= min_distinct_families
     )
     all_statuses_allowed = all(
-        info["status"] in ("VERIFIED_GO", "STALE_GO", "STALE_FIX_FIRST")
+        info["status"] in ("VERIFIED_GO", "NOT_INDEPENDENT_GO", "STALE_GO", "STALE_FIX_FIRST")
         for info in counted_infos
     )
     quorum_met = (
@@ -1052,6 +1103,10 @@ def evaluate_quorum(
         "verified_families": sorted(verified_families_set),
         "participating_families": sorted(all_participating_families),
         "missing_families": missing_families,
+        "not_independent_go_seats": sorted(
+            info["seat"] for info in counted_infos if info["status"] == "NOT_INDEPENDENT_GO"
+        ),
+        "warnings": ["%s: %s" % (info["seat"], w) for info in counted_infos for w in info.get("warnings", [])],
         "stale_go_seats": stale_go_seats,
         "blocked_seats": blocked_seats,
         "missing_seats": missing_seats,

@@ -26,6 +26,7 @@ import shutil
 import socket
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -187,6 +188,27 @@ def app_conn():
 def _get_health(client=None):
     resp = (client or Client()).get("/v1/health")
     return resp, json.loads(resp.content.decode())
+
+
+def _get_health_through_a_slow_moment(health_log, tries=3):
+    """/v1/health, asked again (at most `tries` times) when a probe missed its 2 s deadline. The blob result depends on a
+    database read under urls.PROBE_TIMEOUT; on a loaded gate box that read has timed out ("blob probe exceeded 2s", or
+    "could not compare the ready file rows ... connection timeout expired"), and `blob` was false for the box's latency,
+    not for what the test asks. A refusal that PERSISTS across every try still fails the caller's assertions.
+
+    Returns (response, body, first_mark, asked): `health_log[first_mark:]` holds the records of every try, and a probe that
+    finished after its deadline, or one that had already logged before a LATER probe timed out, leaves more than one
+    record of the same kind, so a caller that retried (asked > 1) must not require exactly one."""
+    first_mark = len(health_log)
+    for asked in range(1, tries + 1):
+        mark = len(health_log)
+        resp, body = _get_health()
+        slow = [r.getMessage() for r in health_log[mark:]
+                if "probe exceeded" in r.getMessage() or "could not compare the ready file rows" in r.getMessage()]
+        if not slow:
+            return resp, body, first_mark, asked
+        time.sleep(0.5)
+    return resp, body, first_mark, tries
 
 
 # --------------------------------------------------------------------------- shape
@@ -409,19 +431,22 @@ def test_blob_is_false_when_a_ready_rows_file_is_missing(healthy_env, ready_rows
     _cfg, store = blobmod.active()
     for key in ready_rows:
         store.put_bytes(key, b"x")
-    resp, body = _get_health()
+    resp, body, _first, _asked = _get_health_through_a_slow_moment(health_log)
     assert (resp.status_code, body["status"], body["blob"]) == (200, "ok", True), body
 
     os.remove(store.safe_path(ready_rows[0]))
-    resp, body = _get_health()
+    resp, body, first_mark, asked = _get_health_through_a_slow_moment(health_log)
     assert (resp.status_code, body["status"], body["blob"]) == (503, "degraded", False), body
     assert (body["db"], body["redis"]) == (True, True), body
     assert list(body) == HEALTH_FIELDS + B9_FIELDS, list(body)
-    counts = [r.args for r in health_log if r.msg == urls.BLOB_FILES_MISSING_LOG]
-    assert len(counts) == 1, [r.getMessage() for r in health_log]
-    missing, read, cap = counts[0]
-    assert (missing, cap) == (1, urls.BLOB_READY_ROWS_CAP) and 2 <= read <= cap, counts
-    assert all(type(a) is int for a in counts[0]), counts
+    counts = [r.args for r in health_log[first_mark:] if r.msg == urls.BLOB_FILES_MISSING_LOG]
+    # Exactly one record per request when nothing was retried; when a try was asked again, an earlier try may already
+    # have logged it (or a probe may have finished after its deadline), so at least one, every record the same.
+    assert len(counts) == 1 or (asked > 1 and len(counts) >= 1), [r.getMessage() for r in health_log]
+    for record in counts:
+        missing, read, cap = record
+        assert (missing, cap) == (1, urls.BLOB_READY_ROWS_CAP) and 2 <= read <= cap, counts
+        assert all(type(a) is int for a in record), counts
 
 
 def test_blob_is_false_when_the_ready_rows_cannot_be_read(healthy_env):

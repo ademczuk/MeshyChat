@@ -258,3 +258,42 @@ test('held_peek.py: an unknown identity reports an error and exits 0', () => {
   assert.match(out.error, /identity not in the postbox config/)
   assert.deepStrictEqual(out.held, [])
 })
+
+test('heldText says "cc message" only while every held row is a cc copy (a review finding, P2)', () => {
+  assert.match(hs.heldText([row('msg/a'), { ...row('msg/b'), role: 'cc' }], NOW), /^2 cc messages are held/)
+  assert.match(hs.heldText([{ ...row('msg/a'), role: 'cc' }, { ...row('msg/b'), role: 'to' }], NOW), /^2 messages are held/)
+  assert.match(hs.heldText([{ ...row('msg/c'), role: 'to' }], NOW), /^1 message is held/)
+})
+
+test('main: a held "to" row in a real bank reads "message" through held_peek.py, and a cc copy "cc message" (#726 r1)', (t) => {
+  // The test above hands heldText its roles directly, so it stays green when held_peek.py or peekIdent stops passing
+  // the role on. This one starts at the bank's checkpoint file: a row the hop limit holds (role "to", with its reason),
+  // read by the real held_peek.py, through main().
+  const py = process.env.MESHY_TEST_PYTHON || 'python'
+  if (spawnSync(py, ['--version']).error) return t.skip('no python on this box')
+  const client = path.resolve(__dirname, '..', '..', '..', '..', '..')
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'held-to-'))
+  const log = path.join(home, 'spool.jsonl')
+  const state = path.join(home, 'state.json')
+  const cfgPath = path.join(home, 'config.json')
+  fs.writeFileSync(log, '')
+  fs.writeFileSync(state, JSON.stringify({ peer_id: 'me' }))
+  fs.writeFileSync(cfgPath, JSON.stringify({ identities: [{ name: 'kxxx-prod', log, state, client, python: py }] }))
+  const bank = (role) => {
+    const p = log + '.channel.offset.bank.json'
+    fs.rmSync(p, { force: true })
+    fs.writeFileSync(p, JSON.stringify({
+      schema_version: 2, identity: 'kxxx-prod', consumer: 'claude-channel', offset: 0, delivered: [],
+      held: [{ token: '["message","msg/7-pxx-dddddd",1]', routing: { event: 'message', key: 'msg/7-pxx-dddddd', version: 1, role, from: 'pxx' },
+        held_at: new Date(NOW - 10 * 60_000).toISOString(), requires_ack: false, reason: 'hop_limit:ab12cd34' }],
+    }), { mode: 0o600 })
+  }
+  const env = { USERPROFILE: home, HOME: home, MESHY_IDENTITY: 'kxxx-prod', MESHY_POSTBOX_CONFIG: cfgPath, MESHY_MOD_CONFIG: path.join(home, 'meshy-mod.json') }
+  bank('to')
+  const to = hs.main({ session_id: 's-1' }, env, spawnSync, NOW)
+  assert.ok(to, 'the held row was not found: ' + JSON.stringify(hs.peekIdent({ name: 'kxxx-prod', log, client, python: py }, cfgPath, ['claude-channel'])))
+  assert.match(to.reason, /^meshy-mod: 1 message is held for this seat without a wake: msg\/7-pxx-dddddd \(pxx, 10m\)\./)
+  bank('cc')
+  const cc = hs.main({ session_id: 's-2' }, env, spawnSync, NOW)
+  assert.match(cc.reason, /^meshy-mod: 1 cc message is held for this seat without a wake: msg\/7-pxx-dddddd/)
+})

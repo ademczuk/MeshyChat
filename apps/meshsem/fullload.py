@@ -1,7 +1,8 @@
 """The statement timeout of a FULL in-process index load (search.VectorIndex, lexical.LexicalIndex, and through them
 graphsearch.ChunkIndex and related.py, which reads search.index_for).
 
-A full load is one SELECT of the newest `ceiling` rows: the first use after a restart, or a refill past the ceiling.
+A full load is one SELECT of the newest `ceiling` rows: the first use after a restart (until 15 Dec 2026 also
+every refill past the ceiling), or one step with more new rows than the ceiling.
 On 7 Nov 2026 the mail index's full load (57,740 vectors, about 177 MB) hit the request's 30 s statement timeout
 three times in 15 minutes on a HQD short of memory (QueryCanceled on /v1/mesh/search at 10:31 and (time withheld), and
 on /v1/mesh/context at 10:43). The index stays empty after a failed load, so every search started it again, and mail
